@@ -50,6 +50,7 @@ pub fn build_app(state: AppState) -> Router {
     let limiter = rate_limit::RateLimiter::new();
 
     Router::new()
+        .nest_service("/static/embed/avatars", ServeDir::new("static/avatars"))
         .nest_service("/static", ServeDir::new("static"))
         .merge(routes::router())
         .route("/gateway", axum::routing::get(gateway::handler))

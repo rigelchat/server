@@ -404,3 +404,25 @@ async fn discovery_endpoints_validate_well_known_queries_auth_and_rate_limits() 
     let body: Value = serde_json::from_slice(&join_throttled.bytes().await.unwrap()).unwrap();
     assert_eq!(body["code"], "RATE_LIMITED");
 }
+
+#[tokio::test]
+async fn static_avatar_routes_share_single_directory() {
+    let base = spawn_test_server(RegistrationMode::Open, vec!["*".to_string()]).await;
+    let client = reqwest::Client::new();
+
+    let direct = client
+        .get(format!("{base}/static/avatars/0.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct.status(), StatusCode::OK);
+    let direct_bytes = direct.bytes().await.unwrap();
+
+    let aliased = client
+        .get(format!("{base}/static/embed/avatars/0.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(aliased.status(), StatusCode::OK);
+    assert_eq!(aliased.bytes().await.unwrap(), direct_bytes);
+}
