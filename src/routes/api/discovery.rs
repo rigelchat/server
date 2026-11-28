@@ -8,9 +8,10 @@ use axum::{
 use crate::AppState;
 use crate::constants::guild::DiscoveryCategory;
 use crate::error::AppError;
-use crate::extractors::AuthUser;
+use crate::extractors::{AuthUser, FluxerFeatures};
 use crate::models::rest::discovery::{
-    DiscoveryCategoryResponse, DiscoverySearchQuery, GuildDiscoveryResponse,
+    DiscoveryCategoryResponse, DiscoveryChannelPreviewResponse, DiscoverySearchQuery,
+    GuildDiscoveryResponse,
 };
 use crate::services::discovery_service;
 
@@ -18,6 +19,10 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/guilds", get(get_discovery_guilds))
         .route("/guilds/{guild_id}/join", post(join_discovery_guild))
+        .route(
+            "/guilds/{guild_id}/channels/{channel_id}",
+            get(preview_discovery_channel),
+        )
         .route("/categories", get(get_discovery_categories))
 }
 
@@ -36,6 +41,22 @@ async fn join_discovery_guild(
 ) -> Result<StatusCode, AppError> {
     discovery_service::join_guild(&state, &auth.user_id, &guild_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn preview_discovery_channel(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    features: FluxerFeatures,
+    Path((guild_id, channel_id)): Path<(String, String)>,
+) -> Result<Json<DiscoveryChannelPreviewResponse>, AppError> {
+    let preview = discovery_service::preview_discovery_channel(
+        &state,
+        &guild_id,
+        &channel_id,
+        features.has_channel_threads(auth.is_bot),
+    )
+    .await?;
+    Ok(Json(preview))
 }
 
 async fn get_discovery_categories() -> Json<Vec<DiscoveryCategoryResponse>> {

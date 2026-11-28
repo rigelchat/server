@@ -460,6 +460,63 @@ pub(super) async fn apply(pool: &MySqlPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS discovery_applications (
+            guild_id VARCHAR(20) NOT NULL PRIMARY KEY,
+            status VARCHAR(16) NOT NULL DEFAULT 'pending',
+            description VARCHAR(300) NOT NULL,
+            category_type TINYINT UNSIGNED NOT NULL DEFAULT 8,
+            primary_language VARCHAR(16) NOT NULL DEFAULT 'en-US',
+            applied_at BIGINT UNSIGNED NOT NULL,
+            reviewed_at BIGINT UNSIGNED DEFAULT NULL,
+            review_reason TEXT DEFAULT NULL,
+            removed_at BIGINT UNSIGNED DEFAULT NULL,
+            removal_reason TEXT DEFAULT NULL,
+            INDEX idx_discovery_apps_status_cat (status, category_type),
+            INDEX idx_discovery_apps_status_lang (status, primary_language),
+            FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE CASCADE
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS discovery_application_tags (
+            guild_id VARCHAR(20) NOT NULL,
+            tag VARCHAR(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+            position TINYINT UNSIGNED NOT NULL DEFAULT 0,
+            PRIMARY KEY (guild_id, tag),
+            INDEX idx_discovery_tags_tag (tag),
+            FOREIGN KEY (guild_id) REFERENCES discovery_applications(guild_id) ON DELETE CASCADE
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        INSERT IGNORE INTO discovery_applications (
+            guild_id, status, description, category_type, primary_language, applied_at, reviewed_at
+        )
+        SELECT
+            g.id,
+            'approved',
+            COALESCE(NULLIF(TRIM(g.description), ''), g.name),
+            8,
+            'en-US',
+            g.created_at,
+            g.created_at
+        FROM guilds g
+        WHERE g.discoverable = TRUE
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     Ok(())
 }
 

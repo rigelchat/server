@@ -30,6 +30,9 @@ pub enum BucketKind {
     AuthStrict,
     AuthProbe,
     ReadStateAckBulk,
+    DiscoveryApply,
+    DiscoveryJoin,
+    DiscoverySearch,
     ApiWrite,
     ApiRead,
 }
@@ -40,6 +43,9 @@ impl BucketKind {
             Self::AuthStrict => (15, Duration::from_secs(60)),
             Self::AuthProbe => (30, Duration::from_secs(60)),
             Self::ReadStateAckBulk => (20, Duration::from_secs(10)),
+            Self::DiscoveryApply => (5, Duration::from_secs(60)),
+            Self::DiscoveryJoin => (10, Duration::from_secs(60)),
+            Self::DiscoverySearch => (30, Duration::from_secs(10)),
             Self::ApiWrite => (60, Duration::from_secs(10)),
             Self::ApiRead => (120, Duration::from_secs(10)),
         }
@@ -123,6 +129,31 @@ fn classify_route(method: &Method, path: &str) -> Option<BucketKind> {
         && (stripped == "/read-states/ack" || stripped == "/read-states/ack-bulk")
     {
         return Some(BucketKind::ReadStateAckBulk);
+    }
+
+    if *method == Method::GET && stripped == "/discovery/guilds" {
+        return Some(BucketKind::DiscoverySearch);
+    }
+
+    let mut segs = stripped.trim_start_matches('/').split('/');
+    match (
+        segs.next(),
+        segs.next(),
+        segs.next(),
+        segs.next(),
+        segs.next(),
+    ) {
+        (Some("discovery"), Some("guilds"), Some(_), Some("join"), None)
+            if *method == Method::POST =>
+        {
+            return Some(BucketKind::DiscoveryJoin);
+        }
+        (Some("guilds"), Some(_), Some("discovery"), None, None)
+            if matches!(*method, Method::POST | Method::PATCH | Method::DELETE) =>
+        {
+            return Some(BucketKind::DiscoveryApply);
+        }
+        _ => {}
     }
 
     if matches!(
@@ -239,6 +270,30 @@ mod tests {
         assert_eq!(
             classify_route(&Method::POST, "/api/v9/read-states/ack-bulk"),
             Some(BucketKind::ReadStateAckBulk)
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/discovery/guilds"),
+            Some(BucketKind::DiscoverySearch)
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/v9/discovery/guilds/123/join"),
+            Some(BucketKind::DiscoveryJoin)
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/guilds/123/discovery"),
+            Some(BucketKind::DiscoveryApply)
+        );
+        assert_eq!(
+            classify_route(&Method::PATCH, "/api/v9/guilds/123/discovery"),
+            Some(BucketKind::DiscoveryApply)
+        );
+        assert_eq!(
+            classify_route(&Method::DELETE, "/api/guilds/123/discovery"),
+            Some(BucketKind::DiscoveryApply)
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/guilds/123/discovery"),
+            Some(BucketKind::ApiRead)
         );
         assert_eq!(
             classify_route(&Method::GET, "/api/ping"),

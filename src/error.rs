@@ -58,6 +58,13 @@ pub enum ApiErrorCode {
     MaxThreadMembers,
     InvalidThreadNotificationSettings,
     SlowmodeRateLimited,
+    DiscoveryDisabled,
+    DiscoveryNotDiscoverable,
+    DiscoveryInsufficientMembers,
+    DiscoveryApplicationNotFound,
+    DiscoveryAlreadyApplied,
+    DiscoveryApplicationAlreadyReviewed,
+    ContentBlocked,
     ResourceLocked,
     InternalServerError,
 }
@@ -113,6 +120,13 @@ impl ApiErrorCode {
             Self::MaxThreadMembers => "MAX_THREAD_MEMBERS",
             Self::InvalidThreadNotificationSettings => "INVALID_THREAD_NOTIFICATION_SETTINGS",
             Self::SlowmodeRateLimited => "SLOWMODE_RATE_LIMITED",
+            Self::DiscoveryDisabled => "DISCOVERY_DISABLED",
+            Self::DiscoveryNotDiscoverable => "DISCOVERY_NOT_DISCOVERABLE",
+            Self::DiscoveryInsufficientMembers => "DISCOVERY_INSUFFICIENT_MEMBERS",
+            Self::DiscoveryApplicationNotFound => "DISCOVERY_APPLICATION_NOT_FOUND",
+            Self::DiscoveryAlreadyApplied => "DISCOVERY_ALREADY_APPLIED",
+            Self::DiscoveryApplicationAlreadyReviewed => "DISCOVERY_APPLICATION_ALREADY_REVIEWED",
+            Self::ContentBlocked => "CONTENT_BLOCKED",
             Self::ResourceLocked => "RESOURCE_LOCKED",
             Self::InternalServerError => "INTERNAL_SERVER_ERROR",
         }
@@ -632,6 +646,54 @@ impl AppError {
             StatusCode::BAD_REQUEST,
             ApiErrorCode::SlowmodeRateLimited,
             "You are sending messages or creating posts too quickly.",
+        )
+    }
+
+    pub fn discovery_disabled() -> Self {
+        Self::coded(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::DiscoveryDisabled,
+            "Discovery is disabled on this instance.",
+        )
+    }
+
+    pub fn discovery_not_discoverable() -> Self {
+        Self::coded(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::DiscoveryNotDiscoverable,
+            "This community is not discoverable.",
+        )
+    }
+
+    pub fn discovery_insufficient_members(min_members: u64) -> Self {
+        Self::coded(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::DiscoveryInsufficientMembers,
+            format!("This community needs at least {min_members} members to apply for discovery."),
+        )
+    }
+
+    pub fn discovery_application_not_found() -> Self {
+        Self::coded(
+            StatusCode::NOT_FOUND,
+            ApiErrorCode::DiscoveryApplicationNotFound,
+            "Discovery application not found.",
+        )
+    }
+
+    pub fn discovery_already_applied() -> Self {
+        Self::coded(
+            StatusCode::CONFLICT,
+            ApiErrorCode::DiscoveryAlreadyApplied,
+            "This community already has an active discovery application.",
+        )
+    }
+
+    pub fn discovery_application_already_reviewed() -> Self {
+        Self::coded(
+            StatusCode::CONFLICT,
+            ApiErrorCode::DiscoveryApplicationAlreadyReviewed,
+            "This discovery application has already been reviewed and cannot be edited.",
         )
     }
 

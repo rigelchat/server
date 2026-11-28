@@ -72,6 +72,12 @@ pub const MAX_LAZY_SUBSCRIBED_MEMBERS: usize = 1000;
 
 pub const DEFAULT_DISCOVERY_LIMIT: u64 = 24;
 pub const MAX_DISCOVERY_LIMIT: u64 = 48;
+pub const DISCOVERY_MIN_MEMBER_COUNT: u64 = 1;
+pub const MIN_DISCOVERY_DESCRIPTION_LENGTH: usize = 10;
+pub const MAX_DISCOVERY_DESCRIPTION_LENGTH: usize = 300;
+pub const MAX_DISCOVERY_CUSTOM_TAGS: usize = 10;
+pub const MIN_DISCOVERY_TAG_LENGTH: usize = 2;
+pub const MAX_DISCOVERY_TAG_LENGTH: usize = 30;
 
 pub const MAX_MESSAGE_LENGTH: usize = 2000;
 pub const MAX_MESSAGE_NONCE_LENGTH: usize = 32;

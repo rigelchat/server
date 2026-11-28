@@ -5,6 +5,7 @@ use axum::{Json, Router, extract::State, routing::get};
 use crate::AppState;
 use crate::config::{GuildCreationPolicy, LoginMode, RegistrationMode, TagStyle};
 use crate::constants::API_VERSION;
+use crate::constants::guild::DISCOVERY_ENABLED;
 use crate::constants::limits::{
     MAX_ATTACHMENT_SIZE_BYTES, MAX_BIO_LENGTH, MAX_CHANNELS_PER_GUILD, MAX_GUILDS_PER_USER,
     MAX_INVITES_PER_GUILD, MAX_MESSAGE_LENGTH,
@@ -87,7 +88,7 @@ async fn get_config(State(state): State<AppState>) -> Json<fluxer::InstanceRespo
             proxy_attachments_through_api: Some(false),
             emails_enabled: false,
             phone_verification_enabled: false,
-            discovery_enabled: Some(true),
+            discovery_enabled: Some(DISCOVERY_ENABLED),
             desktop_modules_enabled: None,
             account_deletion_grace_period_hours: None,
             max_background_gateway_connections: None,
