@@ -86,38 +86,15 @@ openssl rand -base64 32
 | `DATABASE_URL` | **Yes** | — | MySQL/MariaDB connection string (`mysql://user:password@host:3306/rigel`). |
 | `DB_MAX_CONNECTIONS` | No | `16` | Maximum number of pooled database connections. |
 
-### Authentication
+### Security
 
 | Variable | Required | Default | Values / Description |
 | --- | --- | --- | --- |
 | `AUTH_SECRET` | **Yes** | — | Secret key (>= 32 chars) used to sign session tokens (HMAC-SHA256). Rotating it invalidates all existing sessions; sessions expire after 30 days of inactivity. |
-| `AUTH_LOGIN_MODE` | No | `username` | `username` (email-less accounts) or `email` (requires and stores unique email addresses). |
-| `AUTH_TAG_STYLE` | No | `none` | `none` (fixed `0000` discriminator) or `random` (assigns a random 4-digit tag on registration). |
-| `AUTH_REGISTRATION_MODE` | No | `open` | `open` (anyone can register) or `closed` (disables registration). |
 
-### Instance Branding & Legal
+### Runtime Instance Settings (Database)
 
-| Variable | Required | Default | Description |
-| --- | --- | --- | --- |
-| `INSTANCE_NAME` | No | `Rigel` | Public display name of your instance. |
-| `INSTANCE_DESCRIPTION` | No | — | Short instance description returned by `/api/ping`. |
-| `INSTANCE_IMAGE` | No | — | Public URL to the instance logo/icon (returned by `/api/ping` and `/.well-known/fluxer`). |
-| `INSTANCE_COLOR` | No | — | Brand accent color in `#rrggbb` format. |
-| `INSTANCE_COUNTRY_CODE` | No | `FR` | Two-letter ISO 3166-1 alpha-2 country code sent in Gateway `READY`. |
-| `INSTANCE_CONTACT_EMAIL` | No | — | Public operator contact email returned by `/api/ping`. |
-| `INSTANCE_OWNER_ID` | No | — | User ID of the instance operator returned by `/api/ping`. |
-| `INSTANCE_WEBSITE_URL` | No | — | Public website / marketing URL (returned by `/api/ping` and `/.well-known/fluxer`). |
-| `INSTANCE_TERMS_URL` | No | — | Terms of Service URL. |
-| `INSTANCE_PRIVACY_URL` | No | — | Privacy Policy URL. |
-| `INSTANCE_GUIDELINES_URL` | No | — | Community Guidelines URL. |
-| `INSTANCE_WEBAPP_URL` | No | — | Hosted web client URL. |
-
-### Features
-
-| Variable | Required | Default | Values / Description |
-| --- | --- | --- | --- |
-| `GUILD_CREATION_POLICY` | No | `staff` | `staff` (only users with the `STAFF` flag can create guilds) or `everyone` (any registered user can create guilds). |
-| `ENABLE_ATTACHMENTS` | No | `false` | Advertises attachment upload capability in `/.well-known/fluxer` metadata (upload endpoints are not yet implemented). |
+Instance policy (authentication mode, discovery, guild creation policy, and branding) is stored in the `instance_settings` MySQL table with built-in defaults (`username` login, open registration, `staff` guild creation, discovery enabled with 1-member minimum and auto-approve) and reloads live without restarting the server.
 
 ---
 

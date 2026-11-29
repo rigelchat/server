@@ -24,20 +24,6 @@ pub(super) async fn apply(pool: &MySqlPool) -> Result<(), sqlx::Error> {
 
     sqlx::query(
         r#"
-        CREATE TABLE IF NOT EXISTS instance_locks (
-            name VARCHAR(64) NOT NULL PRIMARY KEY
-        )
-        "#,
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query("INSERT IGNORE INTO instance_locks (name) VALUES ('bootstrap_staff')")
-        .execute(pool)
-        .await?;
-
-    sqlx::query(
-        r#"
         CREATE TABLE IF NOT EXISTS user_profiles (
             id VARCHAR(20) NOT NULL PRIMARY KEY,
             bio VARCHAR(320) DEFAULT NULL,
@@ -348,49 +334,6 @@ pub(super) async fn apply(pool: &MySqlPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    ensure_column(
-        pool,
-        "messages",
-        "mention_everyone",
-        "BOOLEAN NOT NULL DEFAULT FALSE",
-    )
-    .await?;
-    ensure_column(
-        pool,
-        "messages",
-        "referenced_message_id",
-        "VARCHAR(20) DEFAULT NULL",
-    )
-    .await?;
-    ensure_column(
-        pool,
-        "messages",
-        "referenced_channel_id",
-        "VARCHAR(20) DEFAULT NULL",
-    )
-    .await?;
-    ensure_column(
-        pool,
-        "messages",
-        "referenced_guild_id",
-        "VARCHAR(20) DEFAULT NULL",
-    )
-    .await?;
-    ensure_column(
-        pool,
-        "messages",
-        "reference_type",
-        "TINYINT UNSIGNED DEFAULT NULL",
-    )
-    .await?;
-    ensure_index(
-        pool,
-        "messages",
-        "idx_messages_ref_id",
-        "(referenced_message_id)",
-    )
-    .await?;
-
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS message_mentions (
@@ -499,65 +442,21 @@ pub(super) async fn apply(pool: &MySqlPool) -> Result<(), sqlx::Error> {
 
     sqlx::query(
         r#"
-        INSERT IGNORE INTO discovery_applications (
-            guild_id, status, description, category_type, primary_language, applied_at, reviewed_at
+        CREATE TABLE IF NOT EXISTS instance_settings (
+            setting_key VARCHAR(64) NOT NULL PRIMARY KEY,
+            setting_value VARCHAR(2048) DEFAULT NULL,
+            updated_at BIGINT UNSIGNED NOT NULL
         )
-        SELECT
-            g.id,
-            'approved',
-            COALESCE(NULLIF(TRIM(g.description), ''), g.name),
-            8,
-            'en-US',
-            g.created_at,
-            g.created_at
-        FROM guilds g
-        WHERE g.discoverable = TRUE
         "#,
     )
     .execute(pool)
     .await?;
 
-    Ok(())
-}
-
-async fn ensure_column(
-    pool: &MySqlPool,
-    table: &str,
-    column: &str,
-    definition: &str,
-) -> Result<(), sqlx::Error> {
-    let exists: Option<(i32,)> = sqlx::query_as(
-        "SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ? LIMIT 1",
+    sqlx::query(
+        "INSERT IGNORE INTO instance_settings (setting_key, setting_value, updated_at) VALUES ('_version', '1', 0)",
     )
-    .bind(table)
-    .bind(column)
-    .fetch_optional(pool)
+    .execute(pool)
     .await?;
 
-    if exists.is_none() {
-        let sql = format!("ALTER TABLE `{table}` ADD COLUMN `{column}` {definition}");
-        sqlx::query(&sql).execute(pool).await?;
-    }
-    Ok(())
-}
-
-async fn ensure_index(
-    pool: &MySqlPool,
-    table: &str,
-    index: &str,
-    definition: &str,
-) -> Result<(), sqlx::Error> {
-    let exists: Option<(i32,)> = sqlx::query_as(
-        "SELECT 1 FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ? LIMIT 1",
-    )
-    .bind(table)
-    .bind(index)
-    .fetch_optional(pool)
-    .await?;
-
-    if exists.is_none() {
-        let sql = format!("ALTER TABLE `{table}` ADD INDEX `{index}` {definition}");
-        sqlx::query(&sql).execute(pool).await?;
-    }
     Ok(())
 }

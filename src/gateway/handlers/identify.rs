@@ -39,7 +39,7 @@ pub async fn handle(session_id: &str, state: &AppState, payload: IdentifyPayload
     let TokenClaims {
         user_id,
         session_id: auth_session_id,
-    } = match verify(raw_token, &state.config.auth.secret) {
+    } = match verify(raw_token, &state.config.auth_secret) {
         Ok(claims) => claims,
         Err(err) => {
             error!(error = %err, "Identify token validation failed");
@@ -253,7 +253,7 @@ pub async fn handle(session_id: &str, state: &AppState, payload: IdentifyPayload
     let ready = ReadyData {
         auth_session_id_hash: hash_session_id(&auth_session_id),
         session_id: session_id.to_string(),
-        country_code: state.config.instance.country_code.clone(),
+        country_code: state.settings().branding.country_code.clone(),
         version: READY_VERSION,
         guilds,
         private_channels: vec![],

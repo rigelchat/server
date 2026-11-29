@@ -8,16 +8,18 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn get_instance_info(State(state): State<AppState>) -> Json<PingResponse> {
+    let settings = state.settings();
+    let branding = &settings.branding;
     Json(PingResponse {
         ping: "pong!".to_string(),
         instance: Instance {
-            name: state.config.instance.name.clone(),
-            description: state.config.instance.description.clone(),
-            image: state.config.instance.image.clone(),
-            correspondence_email: state.config.instance.contact_email.clone(),
-            correspondence_user_id: state.config.instance.owner_id.clone(),
-            front_page: state.config.instance.website_url.clone(),
-            tos_page: state.config.instance.terms_url.clone(),
+            name: branding.name.clone(),
+            description: branding.description.clone(),
+            image: branding.image.clone(),
+            correspondence_email: branding.contact_email.clone(),
+            correspondence_user_id: branding.owner_id.clone(),
+            front_page: branding.website_url.clone(),
+            tos_page: branding.terms_url.clone(),
         },
     })
 }

@@ -7,18 +7,13 @@ use tokio::net::TcpListener;
 
 use rigel_server::{
     build_app,
-    config::{
-        AppConfig, AuthConfig, FeatureConfig, GuildCreationPolicy, InstanceConfig, LoginMode,
-        RegistrationMode, TagStyle,
-    },
+    config::AppConfig,
     gateway::hub::GatewayHub,
+    settings::{RegistrationMode, RuntimeSettings, SettingsStore},
     state::AppState,
 };
 
-fn test_config(
-    registration_mode: RegistrationMode,
-    cors_allowed_origins: Vec<String>,
-) -> AppConfig {
+fn test_config(cors_allowed_origins: Vec<String>) -> AppConfig {
     AppConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
@@ -27,43 +22,31 @@ fn test_config(
         cors_allowed_origins,
         database_url: "mysql://rigel:rigel@127.0.0.1:3306/rigel".to_string(),
         db_max_connections: 1,
-        auth: AuthConfig {
-            secret: "test_secret_with_at_least_32_characters_for_hmac".to_string(),
-            login_mode: LoginMode::Username,
-            tag_style: TagStyle::None,
-            registration_mode,
-        },
-        instance: InstanceConfig {
-            name: "Rigel Test".to_string(),
-            description: Some("Test instance".to_string()),
-            image: None,
-            color: Some("#112233".to_string()),
-            country_code: "FR".to_string(),
-            contact_email: None,
-            owner_id: None,
-            website_url: None,
-            terms_url: None,
-            privacy_url: None,
-            guidelines_url: None,
-            webapp_url: None,
-        },
-        features: FeatureConfig {
-            guild_creation_policy: GuildCreationPolicy::Staff,
-            enable_attachments: false,
-        },
+        auth_secret: "test_secret_with_at_least_32_characters_for_hmac".to_string(),
     }
 }
 
-async fn spawn_test_server(
-    registration_mode: RegistrationMode,
+fn test_settings(registration_mode: RegistrationMode) -> RuntimeSettings {
+    let mut settings = RuntimeSettings::default();
+    settings.auth.registration_mode = registration_mode;
+    settings.branding.name = "Rigel Test".to_string();
+    settings.branding.description = Some("Test instance".to_string());
+    settings.branding.color = Some("#112233".to_string());
+    settings
+}
+
+async fn spawn_test_server_with_settings(
     cors_allowed_origins: Vec<String>,
-) -> String {
-    let cfg = test_config(registration_mode, cors_allowed_origins);
+    settings: RuntimeSettings,
+) -> (String, SettingsStore) {
+    let cfg = test_config(cors_allowed_origins);
     let db = MySqlPoolOptions::new()
         .connect_lazy(&cfg.database_url)
         .expect("valid lazy mysql url");
+    let store = SettingsStore::new(settings);
     let state = AppState {
         config: Arc::new(cfg),
+        settings: store.clone(),
         db,
         hub: GatewayHub::new(),
     };
@@ -78,7 +61,16 @@ async fn spawn_test_server(
         let _ = axum::serve(listener, app).await;
     });
 
-    format!("http://{addr}")
+    (format!("http://{addr}"), store)
+}
+
+async fn spawn_test_server(
+    registration_mode: RegistrationMode,
+    cors_allowed_origins: Vec<String>,
+) -> String {
+    spawn_test_server_with_settings(cors_allowed_origins, test_settings(registration_mode))
+        .await
+        .0
 }
 
 #[tokio::test]
@@ -317,8 +309,12 @@ async fn read_states_endpoints_require_auth_and_enforce_ack_bulk_rate_limit() {
 }
 
 #[tokio::test]
-async fn discovery_endpoints_validate_well_known_queries_auth_and_rate_limits() {
-    let base = spawn_test_server(RegistrationMode::Open, vec!["*".to_string()]).await;
+async fn discovery_endpoints_validate_live_settings_queries_auth_and_rate_limits() {
+    let (base, store) = spawn_test_server_with_settings(
+        vec!["*".to_string()],
+        test_settings(RegistrationMode::Open),
+    )
+    .await;
     let client = reqwest::Client::new();
 
     let well_known = client
@@ -329,6 +325,37 @@ async fn discovery_endpoints_validate_well_known_queries_auth_and_rate_limits() 
     assert_eq!(well_known.status(), StatusCode::OK);
     let wk_json: Value = serde_json::from_slice(&well_known.bytes().await.unwrap()).unwrap();
     assert_eq!(wk_json["features"]["discovery_enabled"], true);
+
+    let mut disabled = (*store.get()).clone();
+    disabled.discovery.enabled = false;
+    disabled.branding.name = "Rigel Live Reloaded".to_string();
+    store.replace(2, disabled);
+
+    let wk_reloaded = client
+        .get(format!("{base}/.well-known/fluxer"))
+        .send()
+        .await
+        .unwrap();
+    let wk_reloaded_json: Value =
+        serde_json::from_slice(&wk_reloaded.bytes().await.unwrap()).unwrap();
+    assert_eq!(wk_reloaded_json["features"]["discovery_enabled"], false);
+    assert_eq!(
+        wk_reloaded_json["app_public"]["branding"]["product_name"],
+        "Rigel Live Reloaded"
+    );
+
+    let search_off = client
+        .get(format!("{base}/api/discovery/guilds"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(search_off.status(), StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(&search_off.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["code"], "DISCOVERY_DISABLED");
+
+    let mut enabled = (*store.get()).clone();
+    enabled.discovery.enabled = true;
+    store.replace(3, enabled);
 
     for query in ["category=99", "language=xx-YY", "sort_by=invalid"] {
         let res = client

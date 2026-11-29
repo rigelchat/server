@@ -6,15 +6,20 @@ use sqlx::mysql::MySqlPool;
 use crate::config::AppConfig;
 use crate::gateway::hub::GatewayHub;
 use crate::gateway::session::GatewaySession;
+use crate::settings::{RuntimeSettings, SettingsStore};
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
+    pub settings: SettingsStore,
     pub db: MySqlPool,
     pub hub: GatewayHub,
 }
 
 impl AppState {
+    pub fn settings(&self) -> Arc<RuntimeSettings> {
+        self.settings.get()
+    }
     pub async fn count_guild_online(&self, guild_id: &str) -> u64 {
         self.hub.count_guild_online(guild_id)
     }

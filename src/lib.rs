@@ -1,3 +1,4 @@
+pub mod cli;
 pub mod config;
 pub mod constants;
 pub mod db;
@@ -8,7 +9,9 @@ pub mod models;
 pub mod rate_limit;
 pub mod routes;
 pub mod services;
+pub mod settings;
 pub mod state;
+pub mod tui;
 pub mod utils;
 
 use axum::{Router, http::HeaderValue};

@@ -58,7 +58,7 @@ where
         let TokenClaims {
             user_id,
             session_id,
-        } = token::verify(token, &state.config.auth.secret).map_err(AppError::invalid_token)?;
+        } = token::verify(token, &state.config.auth_secret).map_err(AppError::invalid_token)?;
 
         let Some(is_bot) =
             crate::services::auth_service::is_session_active(&state, &session_id, &user_id).await?

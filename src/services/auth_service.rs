@@ -6,7 +6,6 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::config::{LoginMode, RegistrationMode, TagStyle};
 use crate::constants::flags::UserFlags;
 use crate::constants::limits::{
     MAX_GLOBAL_NAME_LENGTH, MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH,
@@ -17,6 +16,7 @@ use crate::constants::user::{DEFAULT_DISCRIMINATOR, DEFAULT_THEME, VALID_THEMES}
 use crate::error::{AppError, ValidationCode};
 use crate::models::rest::auth::{LoginRequest, LoginResponse, RegisterRequest};
 use crate::models::user::{PartialUser, UserRow};
+use crate::settings::{LoginMode, RegistrationMode, TagStyle};
 use crate::utils::validation::{is_valid_email, reject_control_chars};
 use crate::utils::{snowflake::DISCORD_SNOWFLAKE, token};
 
@@ -222,9 +222,10 @@ pub async fn login(state: &AppState, payload: LoginRequest) -> Result<LoginRespo
             "Invalid username or password.",
         )
     })?;
-    let normalized = normalize_login_identifier(raw_identifier, state.config.auth.login_mode);
+    let settings = state.settings();
+    let normalized = normalize_login_identifier(raw_identifier, settings.auth.login_mode);
 
-    let user = match state.config.auth.login_mode {
+    let user = match settings.auth.login_mode {
         LoginMode::Email => {
             sqlx::query_as::<_, UserRow>(&format!(
                 "SELECT {} FROM users WHERE email = ? OR username = ? ORDER BY (email = ?) DESC LIMIT 1",
@@ -309,7 +310,7 @@ pub async fn login(state: &AppState, payload: LoginRequest) -> Result<LoginRespo
         .execute(&mut *tx)
         .await?;
 
-    let signed = token::sign(&user.id, &state.config.auth.secret).map_err(AppError::internal)?;
+    let signed = token::sign(&user.id, &state.config.auth_secret).map_err(AppError::internal)?;
 
     sqlx::query("INSERT INTO user_sessions (id, user_id, created_at) VALUES (?, ?, ?)")
         .bind(&signed.session_id)
@@ -341,13 +342,14 @@ pub async fn register(
     state: &AppState,
     payload: RegisterRequest,
 ) -> Result<LoginResponse, AppError> {
-    if state.config.auth.registration_mode == RegistrationMode::Closed {
+    let settings = state.settings();
+    if settings.auth.registration_mode == RegistrationMode::Closed {
         return Err(AppError::registration_closed(
             "Registration is closed on this instance.",
         ));
     }
 
-    let email_to_store: Option<String> = match state.config.auth.login_mode {
+    let email_to_store: Option<String> = match settings.auth.login_mode {
         LoginMode::Email => {
             let raw = payload.email.as_deref().map(str::trim).unwrap_or("");
             if raw.is_empty() {
@@ -487,16 +489,18 @@ pub async fn register(
 
     let public_flags = if any_human.is_none() {
         let lock_row: Option<(String,)> = sqlx::query_as(
-            "SELECT name FROM instance_locks WHERE name = 'bootstrap_staff' FOR UPDATE",
+            "SELECT setting_key FROM instance_settings WHERE setting_key = '_version' FOR UPDATE",
         )
         .fetch_optional(&mut *tx)
         .await?;
         if lock_row.is_none() {
-            sqlx::query("INSERT IGNORE INTO instance_locks (name) VALUES ('bootstrap_staff')")
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "INSERT IGNORE INTO instance_settings (setting_key, setting_value, updated_at) VALUES ('_version', '1', 0)",
+            )
+            .execute(&mut *tx)
+            .await?;
             let _: Option<(String,)> = sqlx::query_as(
-                "SELECT name FROM instance_locks WHERE name = 'bootstrap_staff' FOR UPDATE",
+                "SELECT setting_key FROM instance_settings WHERE setting_key = '_version' FOR UPDATE",
             )
             .fetch_optional(&mut *tx)
             .await?;
@@ -517,7 +521,7 @@ pub async fn register(
 
     let user_id = DISCORD_SNOWFLAKE.generate(None).to_string();
     let created_at = Utc::now().timestamp_millis() as u64;
-    let discriminator = match state.config.auth.tag_style {
+    let discriminator = match settings.auth.tag_style {
         TagStyle::None => DEFAULT_DISCRIMINATOR.to_string(),
         TagStyle::Random => {
             let bytes = Uuid::new_v4();
@@ -593,7 +597,7 @@ pub async fn register(
         .execute(&mut *tx)
         .await?;
 
-    let signed = token::sign(&user_id, &state.config.auth.secret).map_err(AppError::internal)?;
+    let signed = token::sign(&user_id, &state.config.auth_secret).map_err(AppError::internal)?;
 
     sqlx::query("INSERT INTO user_sessions (id, user_id, created_at) VALUES (?, ?, ?)")
         .bind(&signed.session_id)

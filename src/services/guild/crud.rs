@@ -4,7 +4,6 @@ use chrono::Utc;
 use sqlx::{MySql, QueryBuilder};
 
 use crate::AppState;
-use crate::config::GuildCreationPolicy;
 use crate::constants::channel::{ChannelType, OverwriteType};
 use crate::constants::flags::{PermissionFlags, UserFlags};
 use crate::constants::gateway::events;
@@ -20,6 +19,7 @@ use crate::models::guild::{Guild, GuildRow};
 use crate::models::rest::guilds::{CreateGuildRequest, ListGuildsQuery, UpdateGuildRequest};
 use crate::models::role::RolePerm;
 use crate::services::{channel, member_service, permission_service, queries, role};
+use crate::settings::GuildCreationPolicy;
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
 use crate::utils::validation::{reject_control_chars, validate_asset_opt};
 
@@ -41,6 +41,7 @@ pub async fn create_guild(
     }
     reject_control_chars("name", name)?;
 
+    let settings = state.settings();
     let guild_id = DISCORD_SNOWFLAKE.generate(None).to_string();
     let prepared_template = payload
         .template
@@ -56,7 +57,7 @@ pub async fn create_guild(
             .await?
             .ok_or_else(AppError::unauthorized)?;
 
-    if state.config.features.guild_creation_policy == GuildCreationPolicy::Staff
+    if settings.community.guild_creation_policy == GuildCreationPolicy::Staff
         && !UserFlags::from_bits_truncate(owner_flags).contains(UserFlags::STAFF)
     {
         return Err(AppError::missing_permissions_with(

@@ -7,7 +7,7 @@ Lightweight, self-hosted chat backend in Rust (`edition = 2024`, Axum 0.8, SQLx 
 - **Source of truth**: **Fluxer** HTTP/Gateway specification first; keep secondary compatibility with Discord/Spacebar where structs align naturally.
 - **Included / Planned**: Guilds, channels, forums/threads, messages (replies, mentions), discovery, moderation (kick/ban/audit logs), local dynamic media storage (avatars, banners, icons, emojis, GIFs), simple `.env` premium perk toggle, future bot support (`Bot ` token), and future admin CLI/TUI subcommands (e.g. `rigel-server update`).
 - **Out of Scope**: DMs / Group DMs, Voice / WebRTC, Stripe / billing, third-party OAuth2, quests, web admin panel, protobuf.
-- **Configuration**: Instance policy lives in `.env` (`src/config.rs`); protocol limits live in `src/constants/limits.rs`.
+- **Configuration**: Infrastructure bootstrap lives in `.env` (`src/config.rs`); mutable instance policy and branding live in MySQL `instance_settings` (`src/settings.rs` + `src/services/settings_service.rs`, hot-reloaded into `AppState`); fixed protocol limits live in `src/constants/limits.rs`.
 
 ## Architecture & Sizing
 
@@ -16,7 +16,8 @@ Keep `1 file ≈ 1 clear responsibility`. Split growing domains into sub-modules
 - `src/routes/` — Axum handlers using extractors (`AuthUser`, `FluxerFeatures`, `AppJson`, `AppError`). **Zero SQL.**
 - `src/services/` — Business logic & typed SQL (`sqlx::query_as` / `QueryBuilder`), split by domain (`channel/`, `guild/`, `role/`, `thread/`, `user/`, plus focused single-file services and `queries.rs`). **Zero raw `StatusCode`** — always use semantic `AppError::*` constructors from `src/error.rs`.
 - `src/models/` — Typed request/response/DB structs. Avoid raw `serde_json::Value` / `json!()` blobs where a struct fits.
-- `src/db/` — Pool setup (`mod.rs`) and MySQL 8.0+ idempotent schema/migrations (`schema.rs`).
+- `src/db/` — Pool setup (`mod.rs`), baseline schema (`schema.rs`), and versioned `schema_migrations` runner (`migrations.rs`).
+- `src/cli.rs` & `src/tui/` — Minimal `clap` CLI (`serve` default, `tui`) and `ratatui` admin TUI built over `src/services/admin_service.rs`.
 - `src/gateway/` — WebSocket lifecycle, rate limiting, and 1 handler file per opcode under `src/gateway/handlers/`.
 - `src/rate_limit.rs` — Bounded in-memory HTTP rate limiter middleware.
 - `src/constants/` — Domain constants (`channel`, `flags`, `gateway`, `guild`, `invite`, `limits`, `message`, `user`).

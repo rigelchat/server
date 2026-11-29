@@ -113,7 +113,7 @@ jobs:
           tar: unix
           zip: windows
           checksum: sha256
-          include: README.md,LICENSE,.env.example
+          include: README.md,INSTALL.md,LICENSE,.env.example,static/avatars
           token: ${{ secrets.GITHUB_TOKEN }}
 
   # --------------------------------------------------------------------------

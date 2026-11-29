@@ -3,14 +3,13 @@ use std::collections::BTreeMap;
 use axum::{Json, Router, extract::State, routing::get};
 
 use crate::AppState;
-use crate::config::{GuildCreationPolicy, LoginMode, RegistrationMode, TagStyle};
 use crate::constants::API_VERSION;
-use crate::constants::guild::DISCOVERY_ENABLED;
 use crate::constants::limits::{
     MAX_ATTACHMENT_SIZE_BYTES, MAX_BIO_LENGTH, MAX_CHANNELS_PER_GUILD, MAX_GUILDS_PER_USER,
     MAX_INVITES_PER_GUILD, MAX_MESSAGE_LENGTH,
 };
 use crate::models::rest::well_known::fluxer;
+use crate::settings::{GuildCreationPolicy, LoginMode, RegistrationMode, TagStyle};
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/", get(get_config))
@@ -18,23 +17,24 @@ pub fn router() -> Router<AppState> {
 
 async fn get_config(State(state): State<AppState>) -> Json<fluxer::InstanceResponse> {
     let cfg = &state.config;
+    let settings = state.settings();
 
-    let account_identity = match cfg.auth.login_mode {
+    let account_identity = match settings.auth.login_mode {
         LoginMode::Username => fluxer::AccountIdentity::Username,
         LoginMode::Email => fluxer::AccountIdentity::Email,
     };
 
-    let tag_style = match cfg.auth.tag_style {
+    let tag_style = match settings.auth.tag_style {
         TagStyle::None => fluxer::TagStyle::None,
         TagStyle::Random => fluxer::TagStyle::Random,
     };
 
-    let email_delivery_state = match cfg.auth.login_mode {
+    let email_delivery_state = match settings.auth.login_mode {
         LoginMode::Username => fluxer::EmailDeliveryState::OffUsernameMode,
         LoginMode::Email => fluxer::EmailDeliveryState::OffDisabled,
     };
 
-    let registration_mode = match cfg.auth.registration_mode {
+    let registration_mode = match settings.auth.registration_mode {
         RegistrationMode::Open => fluxer::RegistrationModes::Open,
         RegistrationMode::Closed => fluxer::RegistrationModes::Closed,
     };
@@ -68,12 +68,12 @@ async fn get_config(State(state): State<AppState>) -> Json<fluxer::InstanceRespo
             media: format!("{}/media", cfg.public_http_url),
             upload_relay: None,
             static_cdn: format!("{}/static", cfg.public_http_url),
-            marketing: cfg.instance.website_url.clone().unwrap_or_default(),
+            marketing: settings.branding.website_url.clone().unwrap_or_default(),
             docs: None,
             admin: format!("{}/admin", cfg.public_http_url),
             invite: format!("{}/invite", cfg.public_http_url),
             gift: format!("{}/gifts", cfg.public_http_url),
-            webapp: cfg.instance.webapp_url.clone().unwrap_or_default(),
+            webapp: settings.branding.webapp_url.clone().unwrap_or_default(),
         },
         captcha: fluxer::Captcha {
             provider: fluxer::CaptchaProviders::None,
@@ -84,11 +84,11 @@ async fn get_config(State(state): State<AppState>) -> Json<fluxer::InstanceRespo
             premium_enabled: false,
             stripe_serviceable: false,
             self_hosted: true,
-            presigned_attachment_uploads: cfg.features.enable_attachments,
+            presigned_attachment_uploads: false,
             proxy_attachments_through_api: Some(false),
             emails_enabled: false,
             phone_verification_enabled: false,
-            discovery_enabled: Some(DISCOVERY_ENABLED),
+            discovery_enabled: Some(settings.discovery.enabled),
             desktop_modules_enabled: None,
             account_deletion_grace_period_hours: None,
             max_background_gateway_connections: None,
@@ -127,7 +127,7 @@ async fn get_config(State(state): State<AppState>) -> Json<fluxer::InstanceRespo
             direct_messages_disabled: true,
             friends_disabled: Some(true),
             personal_notes_enabled: Some(false),
-            guild_create_access: cfg.features.guild_creation_policy
+            guild_create_access: settings.community.guild_creation_policy
                 == GuildCreationPolicy::Everyone,
         },
         services: fluxer::Services {
@@ -155,14 +155,14 @@ async fn get_config(State(state): State<AppState>) -> Json<fluxer::InstanceRespo
         },
         app_public: fluxer::AppPublic {
             branding: fluxer::Branding {
-                product_name: cfg.instance.name.clone(),
-                icon_url: cfg.instance.image.clone(),
+                product_name: settings.branding.name.clone(),
+                icon_url: settings.branding.image.clone(),
                 symbol_url: None,
-                logo_url: cfg.instance.image.clone(),
+                logo_url: settings.branding.image.clone(),
                 wordmark_url: None,
-                favicon_url: cfg.instance.image.clone(),
+                favicon_url: settings.branding.image.clone(),
                 favicon_dark_url: None,
-                theme_color: cfg.instance.color.clone(),
+                theme_color: settings.branding.color.clone(),
                 status_page_url: None,
                 status_page_instatus: false,
                 status_page_incident_history_url: None,
@@ -184,9 +184,9 @@ async fn get_config(State(state): State<AppState>) -> Json<fluxer::InstanceRespo
                 account_identity_locked: Some(true),
             },
             legal: fluxer::Legal {
-                terms_url: cfg.instance.terms_url.clone(),
-                privacy_url: cfg.instance.privacy_url.clone(),
-                guidelines_url: cfg.instance.guidelines_url.clone(),
+                terms_url: settings.branding.terms_url.clone(),
+                privacy_url: settings.branding.privacy_url.clone(),
+                guidelines_url: settings.branding.guidelines_url.clone(),
             },
             registration: fluxer::AppRegistration {
                 collect_date_of_birth: false,

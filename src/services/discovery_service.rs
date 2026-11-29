@@ -8,14 +8,13 @@ use crate::constants::channel::{ChannelType, OverwriteType};
 use crate::constants::flags::PermissionFlags;
 use crate::constants::gateway::events;
 use crate::constants::guild::{
-    DEFAULT_PRIMARY_LANGUAGE, DISCOVERY_AUTO_APPROVE, DISCOVERY_ENABLED,
-    DiscoveryApplicationStatus, DiscoveryCategory, FEATURE_DISCOVERABLE, VerificationLevel,
-    normalize_primary_language,
+    DEFAULT_PRIMARY_LANGUAGE, DiscoveryApplicationStatus, DiscoveryCategory, FEATURE_DISCOVERABLE,
+    VerificationLevel, normalize_primary_language,
 };
 use crate::constants::limits::{
-    DEFAULT_DISCOVERY_LIMIT, DISCOVERY_MIN_MEMBER_COUNT, MAX_DISCOVERY_CUSTOM_TAGS,
-    MAX_DISCOVERY_DESCRIPTION_LENGTH, MAX_DISCOVERY_LIMIT, MAX_DISCOVERY_TAG_LENGTH,
-    MAX_SEARCH_QUERY_LENGTH, MIN_DISCOVERY_DESCRIPTION_LENGTH, MIN_DISCOVERY_TAG_LENGTH,
+    DEFAULT_DISCOVERY_LIMIT, MAX_DISCOVERY_CUSTOM_TAGS, MAX_DISCOVERY_DESCRIPTION_LENGTH,
+    MAX_DISCOVERY_LIMIT, MAX_DISCOVERY_TAG_LENGTH, MAX_SEARCH_QUERY_LENGTH,
+    MIN_DISCOVERY_DESCRIPTION_LENGTH, MIN_DISCOVERY_TAG_LENGTH,
 };
 use crate::error::{AppError, ValidationCode};
 use crate::models::channel::PermissionOverwrite;
@@ -123,8 +122,8 @@ struct DiscoveryFilters {
     tag: Option<String>,
 }
 
-fn require_discovery_enabled() -> Result<(), AppError> {
-    if !DISCOVERY_ENABLED {
+fn require_discovery_enabled(state: &AppState) -> Result<(), AppError> {
+    if !state.settings().discovery.enabled {
         return Err(AppError::discovery_disabled());
     }
     Ok(())
@@ -354,7 +353,7 @@ pub async fn get_discovery_guilds(
     state: &AppState,
     params: DiscoverySearchQuery,
 ) -> Result<GuildDiscoveryResponse, AppError> {
-    require_discovery_enabled()?;
+    require_discovery_enabled(state)?;
 
     let category_filter = params
         .category
@@ -526,7 +525,7 @@ pub async fn get_discovery_guilds(
 pub async fn get_discoverable_guilds(
     state: &AppState,
 ) -> Result<DiscoverableGuildsResponse, AppError> {
-    if !DISCOVERY_ENABLED {
+    if !state.settings().discovery.enabled {
         return Ok(DiscoverableGuildsResponse {
             limit: 0,
             offset: 0,
@@ -589,7 +588,7 @@ pub async fn preview_discovery_channel(
     channel_id: &str,
     can_use_threads: bool,
 ) -> Result<DiscoveryChannelPreviewResponse, AppError> {
-    require_discovery_enabled()?;
+    require_discovery_enabled(state)?;
     if validate_snowflake("guild_id", guild_id).is_err()
         || validate_snowflake("channel_id", channel_id).is_err()
     {
@@ -678,7 +677,7 @@ pub async fn preview_discovery_channel(
 }
 
 pub async fn join_guild(state: &AppState, user_id: &str, guild_id: &str) -> Result<(), AppError> {
-    require_discovery_enabled()?;
+    require_discovery_enabled(state)?;
     if validate_snowflake("guild_id", guild_id).is_err() {
         return Err(AppError::discovery_not_discoverable());
     }
@@ -729,8 +728,9 @@ pub async fn get_discovery_status(
         None => None,
     };
 
-    let min_member_count = DISCOVERY_MIN_MEMBER_COUNT;
-    let eligible = if DISCOVERY_ENABLED {
+    let discovery = state.settings().discovery.clone();
+    let min_member_count = discovery.min_member_count;
+    let eligible = if discovery.enabled {
         let member_count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM guild_members WHERE guild_id = ?")
                 .bind(guild_id)
@@ -754,7 +754,7 @@ pub async fn apply_for_discovery(
     user_id: &str,
     payload: ApplyDiscoveryRequest,
 ) -> Result<DiscoveryApplicationResponse, AppError> {
-    require_discovery_enabled()?;
+    require_discovery_enabled(state)?;
 
     let description = validate_description(&payload.description)?;
     let category = validate_category("category_type", payload.category_type)?;
@@ -770,8 +770,9 @@ pub async fn apply_for_discovery(
         return Err(AppError::missing_permissions());
     }
 
-    let auto_approve = DISCOVERY_AUTO_APPROVE;
-    let min_member_count = DISCOVERY_MIN_MEMBER_COUNT;
+    let discovery = state.settings().discovery.clone();
+    let auto_approve = discovery.auto_approve;
+    let min_member_count = discovery.min_member_count;
 
     let mut tx = state.db.begin().await?;
 
@@ -892,7 +893,7 @@ pub async fn edit_discovery_application(
     user_id: &str,
     payload: EditDiscoveryApplicationRequest,
 ) -> Result<DiscoveryApplicationResponse, AppError> {
-    require_discovery_enabled()?;
+    require_discovery_enabled(state)?;
 
     let next_description = payload
         .description
@@ -990,7 +991,7 @@ pub async fn withdraw_discovery_application(
     guild_id: &str,
     user_id: &str,
 ) -> Result<(), AppError> {
-    require_discovery_enabled()?;
+    require_discovery_enabled(state)?;
 
     let perms = permission_service::compute_guild_permissions(state, guild_id, user_id).await?;
     if !perms.contains(PermissionFlags::MANAGE_GUILD) {

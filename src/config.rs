@@ -1,59 +1,5 @@
 use std::env;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LoginMode {
-    Username,
-    Email,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TagStyle {
-    None,
-    Random,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RegistrationMode {
-    Open,
-    Closed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GuildCreationPolicy {
-    Staff,
-    Everyone,
-}
-
-#[derive(Clone, Debug)]
-pub struct InstanceConfig {
-    pub name: String,
-    pub description: Option<String>,
-    pub image: Option<String>,
-    pub color: Option<String>,
-    pub country_code: String,
-    pub contact_email: Option<String>,
-    pub owner_id: Option<String>,
-    pub website_url: Option<String>,
-    pub terms_url: Option<String>,
-    pub privacy_url: Option<String>,
-    pub guidelines_url: Option<String>,
-    pub webapp_url: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct AuthConfig {
-    pub secret: String,
-    pub login_mode: LoginMode,
-    pub tag_style: TagStyle,
-    pub registration_mode: RegistrationMode,
-}
-
-#[derive(Clone, Debug)]
-pub struct FeatureConfig {
-    pub guild_creation_policy: GuildCreationPolicy,
-    pub enable_attachments: bool,
-}
-
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub host: String,
@@ -63,9 +9,7 @@ pub struct AppConfig {
     pub cors_allowed_origins: Vec<String>,
     pub database_url: String,
     pub db_max_connections: u32,
-    pub auth: AuthConfig,
-    pub instance: InstanceConfig,
-    pub features: FeatureConfig,
+    pub auth_secret: String,
 }
 
 impl AppConfig {
@@ -80,45 +24,9 @@ impl AppConfig {
             })
             .unwrap_or_default();
 
-        let login_mode = match optional_env("AUTH_LOGIN_MODE")
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("email") => LoginMode::Email,
-            _ => LoginMode::Username,
-        };
-
-        let tag_style = match optional_env("AUTH_TAG_STYLE")
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("random") => TagStyle::Random,
-            _ => TagStyle::None,
-        };
-
-        let registration_mode = match optional_env("AUTH_REGISTRATION_MODE")
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("closed") => RegistrationMode::Closed,
-            _ => RegistrationMode::Open,
-        };
-
-        let guild_creation_policy = match optional_env("GUILD_CREATION_POLICY")
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("everyone") => GuildCreationPolicy::Everyone,
-            _ => GuildCreationPolicy::Staff,
-        };
-
-        let secret = require_env("AUTH_SECRET");
+        let auth_secret = require_env("AUTH_SECRET");
         assert!(
-            secret != "replace_with_a_secure_random_secret" && secret.trim().len() >= 32,
+            auth_secret != "replace_with_a_secure_random_secret" && auth_secret.trim().len() >= 32,
             "AUTH_SECRET must be changed from the example placeholder and be at least 32 characters long"
         );
 
@@ -134,32 +42,7 @@ impl AppConfig {
             cors_allowed_origins,
             database_url: require_env("DATABASE_URL"),
             db_max_connections: env_parse("DB_MAX_CONNECTIONS", 16),
-            auth: AuthConfig {
-                secret,
-                login_mode,
-                tag_style,
-                registration_mode,
-            },
-            instance: InstanceConfig {
-                name: optional_env("INSTANCE_NAME").unwrap_or_else(|| "Rigel".to_string()),
-                description: optional_env("INSTANCE_DESCRIPTION"),
-                image: optional_env("INSTANCE_IMAGE"),
-                color: optional_env("INSTANCE_COLOR").map(|c| c.trim().to_ascii_lowercase()),
-                country_code: optional_env("INSTANCE_COUNTRY_CODE")
-                    .unwrap_or_else(|| "FR".to_string())
-                    .to_ascii_uppercase(),
-                contact_email: optional_env("INSTANCE_CONTACT_EMAIL"),
-                owner_id: optional_env("INSTANCE_OWNER_ID"),
-                website_url: optional_env("INSTANCE_WEBSITE_URL"),
-                terms_url: optional_env("INSTANCE_TERMS_URL"),
-                privacy_url: optional_env("INSTANCE_PRIVACY_URL"),
-                guidelines_url: optional_env("INSTANCE_GUIDELINES_URL"),
-                webapp_url: optional_env("INSTANCE_WEBAPP_URL"),
-            },
-            features: FeatureConfig {
-                guild_creation_policy,
-                enable_attachments: env_bool("ENABLE_ATTACHMENTS", false),
-            },
+            auth_secret,
         }
     }
 }
@@ -170,18 +53,6 @@ fn optional_env(key: &str) -> Option<String> {
 
 fn require_env(key: &str) -> String {
     optional_env(key).unwrap_or_else(|| panic!("Environment variable '{key}' must be set"))
-}
-
-fn env_bool(key: &str, default: bool) -> bool {
-    match optional_env(key)
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("true" | "1" | "yes") => true,
-        Some("false" | "0" | "no") => false,
-        _ => default,
-    }
 }
 
 fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {

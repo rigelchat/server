@@ -1,17 +1,34 @@
 use std::sync::Arc;
 
+use clap::Parser;
 use tokio::net::TcpListener;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use rigel_server::{
-    build_app, config::AppConfig, db, gateway::hub::GatewayHub, state::AppState, utils,
+    build_app,
+    cli::{Cli, Command},
+    config::AppConfig,
+    db,
+    gateway::hub::GatewayHub,
+    services::settings_service,
+    state::AppState,
+    tui, utils,
 };
 
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
 
+    let cli = Cli::parse();
+
+    match cli.command.unwrap_or(Command::Serve) {
+        Command::Serve => run_server().await,
+        Command::Tui => run_tui().await,
+    }
+}
+
+async fn run_server() {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -26,11 +43,21 @@ async fn main() {
         .await
         .expect("Failed to connect to the database");
 
+    let settings = settings_service::load_or_seed(&db)
+        .await
+        .expect("Failed to load runtime instance settings");
+    settings_service::spawn_reloader(settings.clone(), db.clone());
+
     let addr = format!("{}:{}", config.host, config.port);
     let hub = GatewayHub::new();
     hub.spawn_heartbeat_reaper();
 
-    let state = AppState { config, db, hub };
+    let state = AppState {
+        config,
+        settings,
+        db,
+        hub,
+    };
     let app = build_app(state);
 
     let listener = TcpListener::bind(&addr).await.unwrap();
@@ -42,6 +69,31 @@ async fn main() {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .unwrap();
+}
+
+async fn run_tui() {
+    let config = Arc::new(AppConfig::from_env());
+
+    let db = match db::init(&config.database_url, config.db_max_connections).await {
+        Ok(pool) => pool,
+        Err(err) => {
+            eprintln!("Failed to connect to the database: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let settings = match settings_service::load_or_seed(&db).await {
+        Ok(store) => store,
+        Err(err) => {
+            eprintln!("Failed to load runtime instance settings: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(err) = tui::run(config, settings, db).await {
+        eprintln!("TUI error: {err}");
+        std::process::exit(1);
+    }
 }
 
 async fn shutdown_signal() {
