@@ -11,7 +11,8 @@ use rigel_server::{
     config::AppConfig,
     db,
     gateway::hub::GatewayHub,
-    services::settings_service,
+    metrics::ServerMetrics,
+    services::{settings_service, updater_service},
     state::AppState,
     tui, utils,
 };
@@ -25,6 +26,11 @@ async fn main() {
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => run_server().await,
         Command::Tui => run_tui().await,
+        Command::Update {
+            check,
+            prerelease,
+            force,
+        } => run_update(check, prerelease, force).await,
     }
 }
 
@@ -55,6 +61,7 @@ async fn run_server() {
     let state = AppState {
         config,
         settings,
+        metrics: ServerMetrics::new(),
         db,
         hub,
     };
@@ -93,6 +100,57 @@ async fn run_tui() {
     if let Err(err) = tui::run(config, settings, db).await {
         eprintln!("TUI error: {err}");
         std::process::exit(1);
+    }
+}
+
+async fn run_update(check_only: bool, include_prerelease: bool, force: bool) {
+    println!(
+        "Checking for updates (current: v{}, target: {})...",
+        env!("CARGO_PKG_VERSION"),
+        updater_service::current_target_triple().unwrap_or("unsupported")
+    );
+
+    let res = match updater_service::check_for_updates(include_prerelease).await {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("Update check failed: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    println!(
+        "Latest release: {} ({})",
+        res.release.tag_name, res.release.html_url
+    );
+
+    if !res.update_available && !force {
+        println!("rigel-server is already up to date.");
+        return;
+    }
+
+    if check_only {
+        if res.update_available {
+            println!("Update available! Run `rigel-server update` to install.");
+        }
+        return;
+    }
+
+    println!("Downloading and verifying SHA-256 checksum...");
+    match updater_service::apply_update(&res.release).await {
+        Ok(exe_path) => {
+            println!(
+                "Successfully updated {} to {}.",
+                exe_path.display(),
+                res.release.tag_name
+            );
+            println!(
+                "Restart rigel-server to run the new version (any DB migrations apply automatically on boot)."
+            );
+        }
+        Err(err) => {
+            eprintln!("Update failed: {err}");
+            std::process::exit(1);
+        }
     }
 }
 

@@ -1,8 +1,5 @@
-use chrono::Utc;
-use sqlx::{FromRow, mysql::MySqlPool};
+use sqlx::mysql::MySqlPool;
 
-use crate::constants::limits::SESSION_TTL_MS;
-use crate::db;
 use crate::error::{AppError, ValidationCode};
 use crate::services::settings_service;
 use crate::settings::{
@@ -11,78 +8,6 @@ use crate::settings::{
 };
 use crate::utils::snowflake::validate_snowflake;
 use crate::utils::validation::{is_valid_email, reject_control_chars};
-
-#[derive(Debug, Clone, Default)]
-pub struct DashboardStats {
-    pub human_users: i64,
-    pub bot_users: i64,
-    pub guilds: i64,
-    pub discoverable_guilds: i64,
-    pub channels: i64,
-    pub messages: i64,
-    pub active_sessions: i64,
-    pub pending_discovery_apps: i64,
-    pub schema_version: u32,
-    pub settings_version: u64,
-}
-
-#[derive(FromRow)]
-struct DashboardCountsRow {
-    human_users: i64,
-    bot_users: i64,
-    guilds: i64,
-    discoverable_guilds: i64,
-    channels: i64,
-    messages: i64,
-    active_sessions: i64,
-    pending_discovery_apps: i64,
-}
-
-pub async fn fetch_dashboard_stats(
-    db: &MySqlPool,
-    store: &SettingsStore,
-) -> Result<DashboardStats, AppError> {
-    let cutoff = (Utc::now().timestamp_millis().max(0) as u64).saturating_sub(SESSION_TTL_MS);
-
-    let counts = sqlx::query_as::<_, DashboardCountsRow>(
-        r#"
-        SELECT
-            (SELECT COUNT(*) FROM users WHERE bot = FALSE) AS human_users,
-            (SELECT COUNT(*) FROM users WHERE bot = TRUE) AS bot_users,
-            (SELECT COUNT(*) FROM guilds) AS guilds,
-            (SELECT COUNT(*) FROM guilds WHERE discoverable = TRUE) AS discoverable_guilds,
-            (SELECT COUNT(*) FROM channels) AS channels,
-            (SELECT COUNT(*) FROM messages) AS messages,
-            (SELECT COUNT(*) FROM user_sessions WHERE COALESCE(last_used_at, created_at) >= ?) AS active_sessions,
-            (SELECT COUNT(*) FROM discovery_applications WHERE status = 'pending') AS pending_discovery_apps
-        "#,
-    )
-    .bind(cutoff)
-    .fetch_one(db)
-    .await?;
-
-    let schema_version = db::current_schema_version(db).await?;
-
-    Ok(DashboardStats {
-        human_users: counts.human_users,
-        bot_users: counts.bot_users,
-        guilds: counts.guilds,
-        discoverable_guilds: counts.discoverable_guilds,
-        channels: counts.channels,
-        messages: counts.messages,
-        active_sessions: counts.active_sessions,
-        pending_discovery_apps: counts.pending_discovery_apps,
-        schema_version,
-        settings_version: store.version(),
-    })
-}
-
-pub async fn has_human_accounts(db: &MySqlPool) -> Result<bool, AppError> {
-    let exists: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM users WHERE bot = FALSE LIMIT 1")
-        .fetch_optional(db)
-        .await?;
-    Ok(exists.is_some())
-}
 
 pub async fn apply_setting_value(
     store: &SettingsStore,
@@ -384,8 +309,8 @@ mod tests {
         apply_setting_to_struct(&mut s, "branding.color", Some("")).unwrap();
         assert_eq!(s.branding.color, None);
 
-        apply_setting_to_struct(&mut s, "branding.country_code", Some("us")).unwrap();
-        assert_eq!(s.branding.country_code, "US");
+        apply_setting_to_struct(&mut s, "branding.country_code", Some("fr")).unwrap();
+        assert_eq!(s.branding.country_code, "FR");
         assert!(apply_setting_to_struct(&mut s, "branding.country_code", Some("USA")).is_err());
 
         apply_setting_to_struct(&mut s, "branding.website_url", Some("https://rigel.chat"))

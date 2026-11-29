@@ -9,6 +9,7 @@ use rigel_server::{
     build_app,
     config::AppConfig,
     gateway::hub::GatewayHub,
+    metrics::{INTERNAL_METRICS_HEADER, INTERNAL_METRICS_PATH, ServerMetrics, metrics_auth_token},
     settings::{RegistrationMode, RuntimeSettings, SettingsStore},
     state::AppState,
 };
@@ -47,6 +48,7 @@ async fn spawn_test_server_with_settings(
     let state = AppState {
         config: Arc::new(cfg),
         settings: store.clone(),
+        metrics: ServerMetrics::new(),
         db,
         hub: GatewayHub::new(),
     };
@@ -452,4 +454,40 @@ async fn static_avatar_routes_share_single_directory() {
         .unwrap();
     assert_eq!(aliased.status(), StatusCode::OK);
     assert_eq!(aliased.bytes().await.unwrap(), direct_bytes);
+}
+
+#[tokio::test]
+async fn internal_metrics_endpoint_enforces_hmac_token_and_tracks_http_counts() {
+    let base = spawn_test_server(RegistrationMode::Open, vec!["*".to_string()]).await;
+    let client = reqwest::Client::new();
+
+    let unauth = client
+        .get(format!("{base}{INTERNAL_METRICS_PATH}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let wrong = client
+        .get(format!("{base}{INTERNAL_METRICS_PATH}"))
+        .header(INTERNAL_METRICS_HEADER, "bad-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+    let _ = client.get(format!("{base}/api/ping")).send().await.unwrap();
+
+    let valid_token =
+        metrics_auth_token("test_secret_with_at_least_32_characters_for_hmac").unwrap();
+    let ok = client
+        .get(format!("{base}{INTERNAL_METRICS_PATH}"))
+        .header(INTERNAL_METRICS_HEADER, valid_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&ok.bytes().await.unwrap()).unwrap();
+    assert!(body["http_requests_total"].as_u64().is_some_and(|n| n >= 1));
+    assert_eq!(body["ws_sessions"], 0);
 }

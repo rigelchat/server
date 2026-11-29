@@ -6,12 +6,14 @@ use sqlx::mysql::MySqlPool;
 use crate::config::AppConfig;
 use crate::gateway::hub::GatewayHub;
 use crate::gateway::session::GatewaySession;
+use crate::metrics::ServerMetrics;
 use crate::settings::{RuntimeSettings, SettingsStore};
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
     pub settings: SettingsStore,
+    pub metrics: ServerMetrics,
     pub db: MySqlPool,
     pub hub: GatewayHub,
 }
@@ -53,6 +55,7 @@ impl AppState {
             return;
         };
 
+        self.metrics.record_ws_dispatches(sessions.len() as u64);
         for session in sessions {
             session.dispatch_pre_serialized(&event_json, &data_json);
         }

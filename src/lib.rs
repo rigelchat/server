@@ -5,6 +5,7 @@ pub mod db;
 pub mod error;
 pub mod extractors;
 pub mod gateway;
+pub mod metrics;
 pub mod models;
 pub mod rate_limit;
 pub mod routes;
@@ -51,15 +52,24 @@ pub fn build_app(state: AppState) -> Router {
     };
 
     let limiter = rate_limit::RateLimiter::new();
+    let http_metrics = state.metrics.clone();
 
     Router::new()
         .nest_service("/static/embed/avatars", ServeDir::new("static/avatars"))
         .nest_service("/static", ServeDir::new("static"))
         .merge(routes::router())
         .route("/gateway", axum::routing::get(gateway::handler))
+        .route(
+            metrics::INTERNAL_METRICS_PATH,
+            axum::routing::get(metrics::handler),
+        )
         .layer(axum::middleware::from_fn_with_state(
             limiter,
             rate_limit::middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            http_metrics,
+            metrics::http_middleware,
         ))
         .layer(cors)
         .layer(TraceLayer::new_for_http())

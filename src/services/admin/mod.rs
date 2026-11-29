@@ -1,0 +1,137 @@
+pub mod guild_detail;
+pub mod guilds;
+pub mod settings;
+pub mod users;
+
+use chrono::Utc;
+use sqlx::{FromRow, mysql::MySqlPool};
+
+use crate::constants::limits::SESSION_TTL_MS;
+use crate::db;
+use crate::error::AppError;
+use crate::settings::SettingsStore;
+
+#[derive(Debug, Clone, Default)]
+pub struct DashboardStats {
+    pub human_users: i64,
+    pub bot_users: i64,
+    pub guilds: i64,
+    pub discoverable_guilds: i64,
+    pub channels: i64,
+    pub messages: i64,
+    pub active_sessions: i64,
+    pub pending_discovery_apps: i64,
+    pub schema_version: u32,
+    pub settings_version: u64,
+}
+
+#[derive(FromRow)]
+struct DashboardCountsRow {
+    human_users: i64,
+    bot_users: i64,
+    guilds: i64,
+    discoverable_guilds: i64,
+    channels: i64,
+    messages: i64,
+    active_sessions: i64,
+    pending_discovery_apps: i64,
+}
+
+pub async fn fetch_dashboard_stats(
+    db: &MySqlPool,
+    store: &SettingsStore,
+) -> Result<DashboardStats, AppError> {
+    let cutoff = (Utc::now().timestamp_millis().max(0) as u64).saturating_sub(SESSION_TTL_MS);
+
+    let counts = sqlx::query_as::<_, DashboardCountsRow>(
+        r#"
+        SELECT
+            (SELECT COUNT(*) FROM users WHERE bot = FALSE) AS human_users,
+            (SELECT COUNT(*) FROM users WHERE bot = TRUE) AS bot_users,
+            (SELECT COUNT(*) FROM guilds) AS guilds,
+            (SELECT COUNT(*) FROM guilds WHERE discoverable = TRUE) AS discoverable_guilds,
+            (SELECT COUNT(*) FROM channels) AS channels,
+            (SELECT COUNT(*) FROM messages) AS messages,
+            (SELECT COUNT(*) FROM user_sessions WHERE COALESCE(last_used_at, created_at) >= ?) AS active_sessions,
+            (SELECT COUNT(*) FROM discovery_applications WHERE status = 'pending') AS pending_discovery_apps
+        "#,
+    )
+    .bind(cutoff)
+    .fetch_one(db)
+    .await?;
+
+    let schema_version = db::current_schema_version(db).await?;
+
+    Ok(DashboardStats {
+        human_users: counts.human_users,
+        bot_users: counts.bot_users,
+        guilds: counts.guilds,
+        discoverable_guilds: counts.discoverable_guilds,
+        channels: counts.channels,
+        messages: counts.messages,
+        active_sessions: counts.active_sessions,
+        pending_discovery_apps: counts.pending_discovery_apps,
+        schema_version,
+        settings_version: store.version(),
+    })
+}
+
+pub async fn has_human_accounts(db: &MySqlPool) -> Result<bool, AppError> {
+    let exists: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM users WHERE bot = FALSE LIMIT 1")
+        .fetch_optional(db)
+        .await?;
+    Ok(exists.is_some())
+}
+
+pub async fn cleanup_expired_sessions(db: &MySqlPool) -> Result<u64, AppError> {
+    let cutoff = (Utc::now().timestamp_millis().max(0) as u64).saturating_sub(SESSION_TTL_MS);
+    let res = sqlx::query("DELETE FROM user_sessions WHERE COALESCE(last_used_at, created_at) < ?")
+        .bind(cutoff)
+        .execute(db)
+        .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn measure_db_latency_us(db: &MySqlPool) -> Result<u64, AppError> {
+    let start = std::time::Instant::now();
+    let _: (i32,) = sqlx::query_as("SELECT 1").fetch_one(db).await?;
+    Ok(start.elapsed().as_micros().max(1) as u64)
+}
+
+pub async fn fetch_hourly_message_counts(db: &MySqlPool) -> Result<[u64; 24], AppError> {
+    const HOUR_MS: u64 = 3_600_000;
+    let now = Utc::now().timestamp_millis().max(0) as u64;
+    let window_start = now.saturating_sub(24 * HOUR_MS);
+
+    let rows: Vec<(u64, i64)> = sqlx::query_as(
+        r#"
+        SELECT
+            CAST(FLOOR((? - timestamp) / 3600000) AS UNSIGNED) AS hours_ago,
+            COUNT(*) AS cnt
+        FROM messages
+        WHERE timestamp >= ? AND timestamp <= ?
+        GROUP BY hours_ago
+        "#,
+    )
+    .bind(now)
+    .bind(window_start)
+    .bind(now)
+    .fetch_all(db)
+    .await?;
+
+    let mut buckets = [0u64; 24];
+    for (hours_ago, cnt) in rows {
+        if hours_ago < 24 {
+            let idx = (23 - hours_ago) as usize;
+            buckets[idx] = cnt.max(0) as u64;
+        }
+    }
+    Ok(buckets)
+}
+
+pub(super) fn escape_like(input: &str) -> String {
+    input
+        .replace('!', "!!")
+        .replace('%', "!%")
+        .replace('_', "!_")
+}

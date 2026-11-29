@@ -106,6 +106,11 @@ impl GatewayHub {
         inner.sessions.get(session_id).cloned()
     }
 
+    pub fn session_stats(&self) -> (usize, usize) {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        (inner.sessions.len(), inner.user_sessions.len())
+    }
+
     pub fn close_session(&self, session_id: &str, close: (u16, &'static str)) {
         if let Some(session) = self.get(session_id) {
             session.close(close);

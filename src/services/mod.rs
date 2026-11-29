@@ -1,4 +1,4 @@
-pub mod admin_service;
+pub mod admin;
 pub mod auth_service;
 pub mod channel;
 pub mod discovery_service;
@@ -13,4 +13,5 @@ pub mod read_state_service;
 pub mod role;
 pub mod settings_service;
 pub mod thread;
+pub mod updater_service;
 pub mod user;

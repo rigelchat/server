@@ -1,0 +1,519 @@
+use std::cmp::Ordering;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use flate2::read::GzDecoder;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tar::Archive;
+use uuid::Uuid;
+
+const GITHUB_REPO: &str = "rigelchat/server";
+const BIN_NAME: &str = "rigel-server";
+const MAX_UPDATE_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_CHECKSUM_BYTES: usize = 4096;
+
+#[derive(Debug, Clone)]
+pub struct ReleaseAssetInfo {
+    pub name: String,
+    pub download_url: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReleaseInfo {
+    pub tag_name: String,
+    pub html_url: String,
+    pub published_at: Option<String>,
+    pub prerelease: bool,
+    pub body: String,
+    pub archive_asset: Option<ReleaseAssetInfo>,
+    pub checksum_asset: Option<ReleaseAssetInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub target_triple: Option<&'static str>,
+    pub release: ReleaseInfo,
+    pub update_available: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    html_url: String,
+    published_at: Option<String>,
+    draft: bool,
+    prerelease: bool,
+    body: Option<String>,
+    assets: Vec<GithubAsset>,
+}
+
+pub const fn current_target_triple() -> Option<&'static str> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
+    {
+        return Some("x86_64-unknown-linux-musl");
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    {
+        return Some("x86_64-unknown-linux-gnu");
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
+    {
+        return Some("aarch64-unknown-linux-gnu");
+    }
+    #[cfg(all(target_os = "linux", target_arch = "arm", target_env = "musl"))]
+    {
+        return Some("arm-unknown-linux-musleabihf");
+    }
+    #[cfg(all(target_os = "linux", target_arch = "arm", target_env = "gnu"))]
+    {
+        return Some("armv7-unknown-linux-gnueabihf");
+    }
+    #[cfg(all(target_os = "linux", target_arch = "riscv64", target_env = "gnu"))]
+    {
+        return Some("riscv64gc-unknown-linux-gnu");
+    }
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    {
+        return Some("aarch64-linux-android");
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        return Some("aarch64-apple-darwin");
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        return Some("x86_64-apple-darwin");
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        return Some("x86_64-pc-windows-msvc");
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86"))]
+    {
+        return Some("i686-pc-windows-msvc");
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+pub fn expected_asset_names(target: &str) -> (String, String) {
+    let ext = if target.contains("windows") {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    (
+        format!("{BIN_NAME}-{target}.{ext}"),
+        format!("{BIN_NAME}-{target}.sha256"),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Option<String>,
+}
+
+fn parse_semver(raw: &str) -> Option<SemVer> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = trimmed.split('+').next()?;
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => (c, (!p.is_empty()).then(|| p.to_string())),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+fn compare_pre(a: &str, b: &str) -> Ordering {
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(sa), Some(sb)) => {
+                let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => sa.cmp(sb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
+    let va = parse_semver(a)?;
+    let vb = parse_semver(b)?;
+    let core = (va.major, va.minor, va.patch).cmp(&(vb.major, vb.minor, vb.patch));
+    if core != Ordering::Equal {
+        return Some(core);
+    }
+    Some(match (&va.pre, &vb.pre) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(pa), Some(pb)) => compare_pre(pa, pb),
+    })
+}
+
+fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent(format!("{BIN_NAME}/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))
+}
+
+pub async fn check_for_updates(include_prerelease: bool) -> Result<UpdateCheckResult, String> {
+    let client = build_http_client(15)?;
+    let release = fetch_github_release(&client, include_prerelease).await?;
+
+    let target = current_target_triple();
+    let (archive_asset, checksum_asset) = match target {
+        Some(triple) => {
+            let (archive_name, sha_name) = expected_asset_names(triple);
+            let archive = release
+                .assets
+                .iter()
+                .find(|a| a.name == archive_name)
+                .map(|a| ReleaseAssetInfo {
+                    name: a.name.clone(),
+                    download_url: a.browser_download_url.clone(),
+                    size: a.size,
+                });
+            let checksum =
+                release
+                    .assets
+                    .iter()
+                    .find(|a| a.name == sha_name)
+                    .map(|a| ReleaseAssetInfo {
+                        name: a.name.clone(),
+                        download_url: a.browser_download_url.clone(),
+                        size: a.size,
+                    });
+            (archive, checksum)
+        }
+        None => (None, None),
+    };
+
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let update_available =
+        compare_versions(&current_version, &release.tag_name) == Some(Ordering::Less);
+
+    Ok(UpdateCheckResult {
+        current_version,
+        target_triple: target,
+        release: ReleaseInfo {
+            tag_name: release.tag_name,
+            html_url: release.html_url,
+            published_at: release.published_at,
+            prerelease: release.prerelease,
+            body: release.body.unwrap_or_default(),
+            archive_asset,
+            checksum_asset,
+        },
+        update_available,
+    })
+}
+
+async fn fetch_github_release(
+    client: &reqwest::Client,
+    include_prerelease: bool,
+) -> Result<GithubRelease, String> {
+    if !include_prerelease {
+        let latest_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+        let resp = client
+            .get(&latest_url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|e| format!("Failed to reach GitHub Releases API: {e}"))?;
+
+        if resp.status().is_success() {
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("Failed to read GitHub response: {e}"))?;
+            return serde_json::from_slice::<GithubRelease>(&bytes)
+                .map_err(|e| format!("Failed to parse GitHub release JSON: {e}"));
+        }
+        if resp.status() != reqwest::StatusCode::NOT_FOUND {
+            return Err(format!("GitHub API returned status {}", resp.status()));
+        }
+    }
+
+    let list_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=10");
+    let resp = client
+        .get(&list_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach GitHub Releases API: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("GitHub Releases API error: {e}"))?;
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed to read GitHub response: {e}"))?;
+    let releases: Vec<GithubRelease> = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Failed to parse GitHub releases JSON: {e}"))?;
+
+    releases
+        .into_iter()
+        .find(|r| !r.draft && (include_prerelease || !r.prerelease))
+        .ok_or_else(|| "No published GitHub releases found.".to_string())
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+pub fn parse_sha256_file(raw: &str) -> Result<String, String> {
+    let token = raw
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| "Checksum file is empty.".to_string())?
+        .trim()
+        .to_ascii_lowercase();
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Checksum file does not contain a valid SHA-256 hex digest.".to_string());
+    }
+    Ok(token)
+}
+
+pub fn extract_binary_from_tar_gz(archive_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let gz = GzDecoder::new(Cursor::new(archive_bytes));
+    let mut archive = Archive::new(gz);
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("Failed to read tar.gz entries: {e}"))?;
+
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("Corrupt tar entry: {e}"))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry
+            .path()
+            .map_err(|e| format!("Invalid tar entry path: {e}"))?;
+        if path.file_name().and_then(|n| n.to_str()) != Some(BIN_NAME) {
+            continue;
+        }
+        let mut out = Vec::new();
+        entry
+            .take(MAX_UPDATE_ARCHIVE_BYTES + 1)
+            .read_to_end(&mut out)
+            .map_err(|e| format!("Failed to extract binary: {e}"))?;
+        if out.len() as u64 > MAX_UPDATE_ARCHIVE_BYTES {
+            return Err("Extracted binary exceeds maximum allowed size.".to_string());
+        }
+        if out.is_empty() {
+            return Err("Extracted binary is empty.".to_string());
+        }
+        return Ok(out);
+    }
+
+    Err(format!(
+        "Archive does not contain a '{BIN_NAME}' executable."
+    ))
+}
+
+pub async fn apply_update(release: &ReleaseInfo) -> Result<PathBuf, String> {
+    let archive = release.archive_asset.as_ref().ok_or_else(|| {
+        format!(
+            "No pre-built binary found for this platform. Download manually from {}",
+            release.html_url
+        )
+    })?;
+    if !archive.name.ends_with(".tar.gz") {
+        return Err(format!(
+            "Automatic in-place update is supported for .tar.gz archives only. Download {} from {}",
+            archive.name, release.html_url
+        ));
+    }
+    let checksum = release.checksum_asset.as_ref().ok_or_else(|| {
+        "Release is missing its .sha256 checksum asset; refusing unverified update.".to_string()
+    })?;
+
+    if !archive.download_url.starts_with("https://")
+        || !checksum.download_url.starts_with("https://")
+    {
+        return Err("Refusing to download update over non-HTTPS URL.".to_string());
+    }
+    if archive.size > MAX_UPDATE_ARCHIVE_BYTES {
+        return Err("Update archive exceeds maximum allowed size.".to_string());
+    }
+
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("Failed to resolve current executable path: {e}"))?;
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| "Current executable has no parent directory.".to_string())?
+        .to_path_buf();
+
+    let client = build_http_client(120)?;
+
+    let sha_bytes = client
+        .get(&checksum.download_url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to download checksum: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Checksum download error: {e}"))?
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed to read checksum body: {e}"))?;
+    if sha_bytes.len() > MAX_CHECKSUM_BYTES {
+        return Err("Checksum file is unexpectedly large.".to_string());
+    }
+    let sha_text = std::str::from_utf8(&sha_bytes)
+        .map_err(|_| "Checksum file is not valid UTF-8.".to_string())?;
+    let expected_sha = parse_sha256_file(sha_text)?;
+
+    let archive_bytes = client
+        .get(&archive.download_url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to download release archive: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Archive download error: {e}"))?
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed to read archive body: {e}"))?;
+    if archive_bytes.len() as u64 > MAX_UPDATE_ARCHIVE_BYTES {
+        return Err("Downloaded archive exceeds maximum allowed size.".to_string());
+    }
+
+    let actual_sha = sha256_hex(&archive_bytes);
+    if actual_sha != expected_sha {
+        return Err(format!(
+            "SHA-256 verification failed (expected {expected_sha}, got {actual_sha})."
+        ));
+    }
+
+    let target_exe = current_exe.clone();
+    tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let bin_bytes = extract_binary_from_tar_gz(&archive_bytes)?;
+        let tmp_path = exe_dir.join(format!(".{BIN_NAME}.update.{}", Uuid::new_v4().simple()));
+
+        if let Err(err) = fs::write(&tmp_path, &bin_bytes) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to write temporary binary: {err}"));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755)) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("Failed to set executable permissions: {err}"));
+            }
+        }
+
+        if let Err(err) = fs::rename(&tmp_path, &target_exe) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to replace executable {}: {err}",
+                target_exe.display()
+            ));
+        }
+
+        Ok(target_exe)
+    })
+    .await
+    .map_err(|e| format!("Update extraction task failed: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_semver_and_prerelease_tags() {
+        assert_eq!(compare_versions("0.1.0", "v0.1.0"), Some(Ordering::Equal));
+        assert_eq!(compare_versions("0.1.0", "v0.2.0"), Some(Ordering::Less));
+        assert_eq!(compare_versions("1.0.0", "v0.9.9"), Some(Ordering::Greater));
+        assert_eq!(
+            compare_versions("0.2.0-rc.1", "v0.2.0"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_versions("0.2.0-rc.2", "v0.2.0-rc.10"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(compare_versions("invalid", "0.1.0"), None);
+    }
+
+    #[test]
+    fn parses_sha256_and_hashes_bytes() {
+        let digest = sha256_hex(b"rigel");
+        assert_eq!(digest.len(), 64);
+        assert_eq!(
+            parse_sha256_file(&format!("{digest}  rigel-server.tar.gz\n")).unwrap(),
+            digest
+        );
+        assert!(parse_sha256_file("not-a-hash").is_err());
+    }
+
+    #[test]
+    fn extracts_binary_from_tar_gz_archive() {
+        use flate2::{Compression, write::GzEncoder};
+        use tar::{Builder, Header};
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut tar_builder = Builder::new(&mut gz);
+            let payload = b"#!/bin/sh\necho ok\n";
+            let mut header = Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar_builder
+                .append_data(&mut header, "rigel-server", &payload[..])
+                .unwrap();
+            tar_builder.finish().unwrap();
+        }
+        let archive = gz.finish().unwrap();
+        let extracted = extract_binary_from_tar_gz(&archive).unwrap();
+        assert_eq!(extracted, b"#!/bin/sh\necho ok\n");
+    }
+}

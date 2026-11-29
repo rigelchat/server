@@ -1,6 +1,9 @@
 mod app;
+mod modals;
+mod monitor;
 mod settings_catalog;
 mod ui;
+mod ui_tabs;
 
 use std::io::{self, Stdout};
 use std::sync::Arc;
@@ -57,8 +60,14 @@ pub async fn run(
     }));
 
     let mut guard = TerminalGuard::enter().map_err(|e| format!("Failed to init terminal: {e}"))?;
+    let mut last_tick = tokio::time::Instant::now() - Duration::from_secs(1);
 
     while !app.should_quit {
+        if last_tick.elapsed() >= Duration::from_secs(1) {
+            app.on_monitor_tick().await;
+            last_tick = tokio::time::Instant::now();
+        }
+
         guard
             .terminal
             .draw(|frame| ui::render(frame, &app))

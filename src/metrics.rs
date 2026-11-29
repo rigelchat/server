@@ -1,0 +1,269 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use axum::{
+    Json,
+    body::Body,
+    extract::State,
+    http::{HeaderMap, Request, StatusCode},
+    middleware::Next,
+    response::Response,
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, KeyInit, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use sqlx::mysql::MySqlPool;
+
+use crate::config::AppConfig;
+use crate::error::AppError;
+use crate::gateway::hub::GatewayHub;
+use crate::state::AppState;
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const INTERNAL_METRICS_PATH: &str = "/_internal/metrics";
+pub const INTERNAL_METRICS_HEADER: &str = "x-rigel-metrics-token";
+const METRICS_TOKEN_DOMAIN: &[u8] = b"rigel-internal-metrics-v1";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveMetricsSnapshot {
+    pub uptime_secs: u64,
+    pub http_requests_total: u64,
+    pub http_errors_total: u64,
+    pub http_rate_limited_total: u64,
+    pub ws_sessions: usize,
+    pub ws_online_users: usize,
+    pub ws_events_dispatched_total: u64,
+    pub db_pool_size: u32,
+    pub db_pool_idle: usize,
+    pub db_pool_max: u32,
+    pub memory_rss_bytes: Option<u64>,
+    pub cpu_percent: Option<f32>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct CpuSample {
+    ticks: u64,
+    at: Instant,
+}
+
+#[derive(Clone)]
+pub struct ServerMetrics {
+    started_at: Instant,
+    http_requests_total: Arc<AtomicU64>,
+    http_errors_total: Arc<AtomicU64>,
+    http_rate_limited_total: Arc<AtomicU64>,
+    ws_events_dispatched_total: Arc<AtomicU64>,
+    #[cfg(target_os = "linux")]
+    cpu_prev: Arc<Mutex<Option<CpuSample>>>,
+    #[cfg(not(target_os = "linux"))]
+    _cpu_prev: Arc<Mutex<()>>,
+}
+
+impl Default for ServerMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ServerMetrics {
+    pub fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            http_requests_total: Arc::new(AtomicU64::new(0)),
+            http_errors_total: Arc::new(AtomicU64::new(0)),
+            http_rate_limited_total: Arc::new(AtomicU64::new(0)),
+            ws_events_dispatched_total: Arc::new(AtomicU64::new(0)),
+            #[cfg(target_os = "linux")]
+            cpu_prev: Arc::new(Mutex::new(read_linux_cpu_ticks().map(|ticks| CpuSample {
+                ticks,
+                at: Instant::now(),
+            }))),
+            #[cfg(not(target_os = "linux"))]
+            _cpu_prev: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn record_http(&self, status: StatusCode) {
+        self.http_requests_total.fetch_add(1, Ordering::Relaxed);
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            self.http_rate_limited_total.fetch_add(1, Ordering::Relaxed);
+        }
+        if status.is_client_error() || status.is_server_error() {
+            self.http_errors_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_ws_dispatches(&self, count: u64) {
+        if count > 0 {
+            self.ws_events_dispatched_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    pub fn snapshot(
+        &self,
+        hub: &GatewayHub,
+        db: &MySqlPool,
+        max_db_conns: u32,
+    ) -> LiveMetricsSnapshot {
+        let (ws_sessions, ws_online_users) = hub.session_stats();
+
+        LiveMetricsSnapshot {
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            http_requests_total: self.http_requests_total.load(Ordering::Relaxed),
+            http_errors_total: self.http_errors_total.load(Ordering::Relaxed),
+            http_rate_limited_total: self.http_rate_limited_total.load(Ordering::Relaxed),
+            ws_sessions,
+            ws_online_users,
+            ws_events_dispatched_total: self.ws_events_dispatched_total.load(Ordering::Relaxed),
+            db_pool_size: db.size(),
+            db_pool_idle: db.num_idle(),
+            db_pool_max: max_db_conns.max(1),
+            memory_rss_bytes: read_process_rss_bytes(),
+            cpu_percent: self.sample_cpu_percent(),
+        }
+    }
+
+    fn sample_cpu_percent(&self) -> Option<f32> {
+        #[cfg(target_os = "linux")]
+        {
+            let now_ticks = read_linux_cpu_ticks()?;
+            let now = Instant::now();
+            let mut guard = self.cpu_prev.lock().unwrap_or_else(|e| e.into_inner());
+            let pct = if let Some(prev) = *guard {
+                let elapsed = now.saturating_duration_since(prev.at).as_secs_f64();
+                if elapsed >= 0.05 {
+                    let delta_ticks = now_ticks.saturating_sub(prev.ticks) as f64;
+                    // Linux USER_HZ is 100 ticks/sec => (delta_ticks / 100) / elapsed * 100 == delta_ticks / elapsed
+                    Some((delta_ticks / elapsed).clamp(0.0, 1000.0) as f32)
+                } else {
+                    Some(0.0)
+                }
+            } else {
+                Some(0.0)
+            };
+            *guard = Some(CpuSample {
+                ticks: now_ticks,
+                at: now,
+            });
+            pct
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+}
+
+pub fn metrics_auth_token(secret: &str) -> Result<String, &'static str> {
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).map_err(|_| "Invalid HMAC secret")?;
+    mac.update(METRICS_TOKEN_DOMAIN);
+    Ok(URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+}
+
+pub fn verify_metrics_token(secret: &str, candidate: &str) -> bool {
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(METRICS_TOKEN_DOMAIN);
+    let Ok(raw) = URL_SAFE_NO_PAD.decode(candidate.trim()) else {
+        return false;
+    };
+    mac.verify_slice(&raw).is_ok()
+}
+
+pub fn local_metrics_url(config: &AppConfig) -> String {
+    let host = match config.host.trim() {
+        "" | "0.0.0.0" => "127.0.0.1",
+        "::" | "[::]" => "[::1]",
+        other => other,
+    };
+    format!("http://{host}:{}{INTERNAL_METRICS_PATH}", config.port)
+}
+
+pub async fn http_middleware(
+    State(metrics): State<ServerMetrics>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let is_internal = req.uri().path() == INTERNAL_METRICS_PATH;
+    let resp = next.run(req).await;
+    if !is_internal {
+        metrics.record_http(resp.status());
+    }
+    resp
+}
+
+pub async fn handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<LiveMetricsSnapshot>, AppError> {
+    let token = headers
+        .get(INTERNAL_METRICS_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(AppError::unauthorized)?;
+
+    if !verify_metrics_token(&state.config.auth_secret, token) {
+        return Err(AppError::unauthorized());
+    }
+
+    Ok(Json(state.metrics.snapshot(
+        &state.hub,
+        &state.db,
+        state.config.db_max_connections,
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_rss_bytes() -> Option<u64> {
+    let content = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_process_rss_bytes() -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_cpu_ticks() -> Option<u64> {
+    let content = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let after_comm = content.rsplit_once(')')?.1;
+    let mut fields = after_comm.split_whitespace();
+    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some(utime.saturating_add(stime))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_token_verifies_constant_time_and_rejects_wrong_secret() {
+        let tok = metrics_auth_token("super_secret_key_for_testing_32chars").unwrap();
+        assert!(verify_metrics_token(
+            "super_secret_key_for_testing_32chars",
+            &tok
+        ));
+        assert!(!verify_metrics_token(
+            "other_secret_key_for_testing_32ch",
+            &tok
+        ));
+        assert!(!verify_metrics_token(
+            "super_secret_key_for_testing_32chars",
+            "invalid"
+        ));
+    }
+}
