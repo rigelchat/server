@@ -167,8 +167,7 @@ fn run_command(program: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-#[cfg(unix)]
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_root() -> bool {
     Command::new("id")
         .arg("-u")
