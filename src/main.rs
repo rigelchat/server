@@ -6,7 +6,7 @@ use tracing_subscriber::EnvFilter;
 
 use rigel_server::{
     build_app,
-    cli::{Cli, Command, ScopeArgs},
+    cli::{Cli, Command, ScopeArgs, ServiceCommand},
     config::AppConfig,
     db,
     gateway::hub::GatewayHub,
@@ -29,12 +29,7 @@ async fn main() {
     match cli.command {
         None => run_server().await,
         Some(Command::Admin) => run_tui().await,
-        Some(Command::Startup { scope, dir, now }) => run_startup(scope, dir, now),
-        Some(Command::Unstartup { scope }) => run_unstartup(scope),
-        Some(Command::Start { scope }) => run_service_action(scope, ServiceAction::Start),
-        Some(Command::Stop { scope }) => run_service_action(scope, ServiceAction::Stop),
-        Some(Command::Restart { scope }) => run_service_action(scope, ServiceAction::Restart),
-        Some(Command::Status { scope }) => run_service_action(scope, ServiceAction::Status),
+        Some(Command::Service { action }) => run_service_command(action),
         Some(Command::Update {
             check,
             prerelease,
@@ -127,20 +122,28 @@ fn print_startup_outcome(res: Result<startup_service::StartupOutcome, String>, a
     }
 }
 
-fn run_startup(scope: ScopeArgs, dir: Option<std::path::PathBuf>, now: bool) {
-    let scope = startup_service::ScopeChoice::from_flags(scope.user, scope.system);
-    print_startup_outcome(
-        startup_service::install_startup(scope, dir, now),
-        "configure startup service",
-    );
-}
-
-fn run_unstartup(scope: ScopeArgs) {
-    let scope = startup_service::ScopeChoice::from_flags(scope.user, scope.system);
-    print_startup_outcome(
-        startup_service::uninstall_startup(scope),
-        "remove startup service",
-    );
+fn run_service_command(cmd: ServiceCommand) {
+    match cmd {
+        ServiceCommand::Install { scope, dir, now } => {
+            let scope = startup_service::ScopeChoice::from_flags(scope.user, scope.system);
+            print_startup_outcome(
+                startup_service::install_startup(scope, dir, now),
+                "install service",
+            );
+        }
+        ServiceCommand::Uninstall { scope } => {
+            let scope = startup_service::ScopeChoice::from_flags(scope.user, scope.system);
+            print_startup_outcome(
+                startup_service::uninstall_startup(scope),
+                "uninstall service",
+            );
+        }
+        other => {
+            if let Some((scope, action)) = other.as_lifecycle_action() {
+                run_service_action(scope, action);
+            }
+        }
+    }
 }
 
 fn run_service_action(scope: ScopeArgs, action: ServiceAction) {
@@ -190,7 +193,7 @@ async fn run_update(check_only: bool, include_prerelease: bool, force: bool) {
                 res.release.tag_name
             );
             println!(
-                "Restart rigel-server (e.g. `rigel-server restart` if registered as a service) to run the new version (any DB migrations apply automatically on boot)."
+                "Restart rigel-server (e.g. `rigel-server service restart` if registered as a service) to run the new version (any DB migrations apply automatically on boot)."
             );
         }
         Err(err) => {

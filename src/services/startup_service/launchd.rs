@@ -163,7 +163,7 @@ pub(super) fn install_launchd(
         run_command("launchctl", &["bootstrap", &domain, &plist_str])?;
     } else {
         notes.push(format!(
-            "Start it anytime with: rigel-server start (or: launchctl bootstrap {domain} {plist_str})"
+            "Start it anytime with: rigel-server service start (or: launchctl bootstrap {domain} {plist_str})"
         ));
     }
     notes.push(format!("Logs will be written to: {log_str}"));
@@ -176,7 +176,7 @@ pub(super) fn install_launchd(
 
 #[cfg(target_os = "macos")]
 pub(super) fn uninstall_launchd(choice: ScopeChoice) -> Result<StartupOutcome, String> {
-    let (scope, plist_path) = resolve_installed_launchd_scope(choice, "unstartup", false)?;
+    let (scope, plist_path) = resolve_installed_launchd_scope(choice, "service uninstall", false)?;
 
     if let Ok(domain) = launchd_domain(scope) {
         let target = format!("{domain}/{LAUNCHD_LABEL}");
@@ -197,7 +197,8 @@ pub(super) fn control_launchd(
     action: ServiceAction,
 ) -> Result<StartupOutcome, String> {
     let is_status = action == ServiceAction::Status;
-    let (scope, plist_path) = resolve_installed_launchd_scope(choice, action.verb(), is_status)?;
+    let (scope, plist_path) =
+        resolve_installed_launchd_scope(choice, action.cli_subcommand(), is_status)?;
     let plist_str = plist_path.to_string_lossy().into_owned();
     let domain = launchd_domain(scope)?;
     let target = format!("{domain}/{LAUNCHD_LABEL}");

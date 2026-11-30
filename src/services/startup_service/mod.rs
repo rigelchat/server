@@ -60,6 +60,17 @@ impl ServiceAction {
             Self::Status => "query status for",
         }
     }
+
+    /// CLI subcommand path used in follow-up instructions.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub fn cli_subcommand(self) -> &'static str {
+        match self {
+            Self::Start => "service start",
+            Self::Stop => "service stop",
+            Self::Restart => "service restart",
+            Self::Status => "service status",
+        }
+    }
 }
 
 /// User-facing summary and follow-up instructions returned by service operations.

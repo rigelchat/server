@@ -324,17 +324,17 @@ pub(super) fn install_termux(
             }
         } else {
             notes.push(format!(
-                "Supervisor 'runsvdir' is not running yet. Restart Termux once so termux-services initializes, then run: rigel-server start (or: sv up {TERMUX_SERVICE_NAME})"
+                "Supervisor 'runsvdir' is not running yet. Restart Termux once so termux-services initializes, then run: rigel-server service start (or: sv up {TERMUX_SERVICE_NAME})"
             ));
         }
     } else {
         notes.push(format!(
-            "Enable automatic startup and start now with: sv-enable {TERMUX_SERVICE_NAME} (or start once with: rigel-server start)"
+            "Enable automatic startup and start now with: sv-enable {TERMUX_SERVICE_NAME} (or start once with: rigel-server service start)"
         ));
     }
 
     notes.push(format!(
-        "Manage anytime with: rigel-server {{start|stop|restart|status}} (or: sv {{up|down|restart|status}} {TERMUX_SERVICE_NAME})"
+        "Manage anytime with: rigel-server service {{start|stop|restart|status}} (or: sv {{up|down|restart|status}} {TERMUX_SERVICE_NAME})"
     ));
     notes.push(format!("Logs will be written to: {}", log_file.display()));
 
@@ -438,7 +438,7 @@ pub(super) fn control_termux(
 
     if !service_dir.exists() {
         return Err(format!(
-            "No Termux service found at {}. Register it first with: rigel-server startup --now",
+            "No Termux service found at {}. Register it first with: rigel-server service install --now",
             service_dir.display()
         ));
     }

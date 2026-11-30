@@ -188,10 +188,10 @@ pub(super) fn install_systemd(
     if !start {
         notes.push(match scope {
             ServiceScope::System => {
-                "Start it anytime with: sudo rigel-server start (or sudo systemctl start rigel-server)".to_string()
+                "Start it anytime with: sudo rigel-server service start (or sudo systemctl start rigel-server)".to_string()
             }
             ServiceScope::User => {
-                "Start it anytime with: rigel-server start (or systemctl --user start rigel-server)".to_string()
+                "Start it anytime with: rigel-server service start (or systemctl --user start rigel-server)".to_string()
             }
         });
     }
@@ -218,7 +218,7 @@ pub(super) fn install_systemd(
 
 #[cfg(target_os = "linux")]
 pub(super) fn uninstall_systemd(choice: ScopeChoice) -> Result<StartupOutcome, String> {
-    let (scope, unit_path) = resolve_installed_systemd_scope(choice, "unstartup", false)?;
+    let (scope, unit_path) = resolve_installed_systemd_scope(choice, "service uninstall", false)?;
 
     let _ = run_systemctl(scope, &["disable", "--now", SYSTEMD_UNIT_NAME]);
     fs::remove_file(&unit_path)
@@ -237,7 +237,8 @@ pub(super) fn control_systemd(
     action: ServiceAction,
 ) -> Result<StartupOutcome, String> {
     let is_status = action == ServiceAction::Status;
-    let (scope, unit_path) = resolve_installed_systemd_scope(choice, action.verb(), is_status)?;
+    let (scope, unit_path) =
+        resolve_installed_systemd_scope(choice, action.cli_subcommand(), is_status)?;
 
     match action {
         ServiceAction::Start => {

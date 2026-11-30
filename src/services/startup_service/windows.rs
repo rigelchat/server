@@ -107,7 +107,7 @@ pub(super) fn install_windows(
         run_command("schtasks", &["/Run", "/TN", WINDOWS_TASK_NAME])?;
     } else {
         notes.push(format!(
-            "Start it anytime with: rigel-server start (or: schtasks /Run /TN {WINDOWS_TASK_NAME})"
+            "Start it anytime with: rigel-server service start (or: schtasks /Run /TN {WINDOWS_TASK_NAME})"
         ));
     }
 
@@ -150,7 +150,7 @@ pub(super) fn control_windows(
     )
     .map_err(|_| {
         format!(
-            "Windows scheduled task '{WINDOWS_TASK_NAME}' is not installed. Register it first with: rigel-server startup"
+            "Windows scheduled task '{WINDOWS_TASK_NAME}' is not installed. Register it first with: rigel-server service install"
         )
     })?;
 

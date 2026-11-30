@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use clap::{Arg, ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand};
 
+use crate::services::startup_service::ServiceAction;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "rigel-server",
@@ -42,22 +44,20 @@ pub struct ScopeArgs {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum Command {
-    /// Open the interactive terminal administration dashboard
-    Admin,
-    /// Register Rigel Server to start automatically as a system/user service
-    Startup {
+pub enum ServiceCommand {
+    /// Register Rigel Server to run as an OS service
+    Install {
         #[command(flatten)]
         scope: ScopeArgs,
         /// Working directory containing .env and static/ (defaults to current directory)
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
-        /// Also start the service immediately after registering it
+        /// Also start the service immediately after installing it
         #[arg(long)]
         now: bool,
     },
-    /// Remove the automatic startup service configuration for Rigel Server
-    Unstartup {
+    /// Remove the registered OS service configuration for Rigel Server
+    Uninstall {
         #[command(flatten)]
         scope: ScopeArgs,
     },
@@ -81,6 +81,29 @@ pub enum Command {
         #[command(flatten)]
         scope: ScopeArgs,
     },
+}
+
+impl ServiceCommand {
+    pub fn as_lifecycle_action(&self) -> Option<(ScopeArgs, ServiceAction)> {
+        match *self {
+            Self::Start { scope } => Some((scope, ServiceAction::Start)),
+            Self::Stop { scope } => Some((scope, ServiceAction::Stop)),
+            Self::Restart { scope } => Some((scope, ServiceAction::Restart)),
+            Self::Status { scope } => Some((scope, ServiceAction::Status)),
+            Self::Install { .. } | Self::Uninstall { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Open the interactive terminal administration dashboard
+    Admin,
+    /// Manage Rigel Server as an OS service (install, start, stop, restart, status)
+    Service {
+        #[command(subcommand)]
+        action: ServiceCommand,
+    },
     /// Check for and install Rigel Server updates from GitHub Releases
     Update {
         /// Only check if a newer release is available without downloading
@@ -102,7 +125,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_parses_admin_startup_service_controls_and_lowercase_v_without_serve() {
+    fn cli_parses_admin_service_subcommands_and_lowercase_v_without_serve() {
         Cli::build_command().debug_assert();
 
         let default_matches = Cli::build_command()
@@ -111,7 +134,16 @@ mod tests {
         let default_cli = Cli::from_arg_matches(&default_matches).unwrap();
         assert!(default_cli.command.is_none());
 
-        for removed in ["serve", "tui"] {
+        for removed in [
+            "serve",
+            "tui",
+            "startup",
+            "unstartup",
+            "start",
+            "stop",
+            "restart",
+            "status",
+        ] {
             let err = Cli::build_command()
                 .try_get_matches_from(["rigel-server", removed])
                 .unwrap_err();
@@ -138,104 +170,69 @@ mod tests {
             Some(Command::Admin)
         ));
 
-        let startup_matches = Cli::build_command()
+        let install_matches = Cli::build_command()
             .try_get_matches_from([
                 "rigel-server",
-                "startup",
+                "service",
+                "install",
                 "--user",
                 "--dir",
                 "/opt/rigel",
                 "--now",
             ])
-            .expect("startup subcommand should parse");
+            .expect("service install subcommand should parse");
         assert!(matches!(
-            Cli::from_arg_matches(&startup_matches).unwrap().command,
-            Some(Command::Startup {
-                scope: ScopeArgs {
-                    user: true,
-                    system: false,
-                },
-                dir: Some(_),
-                now: true,
+            Cli::from_arg_matches(&install_matches).unwrap().command,
+            Some(Command::Service {
+                action: ServiceCommand::Install {
+                    scope: ScopeArgs {
+                        user: true,
+                        system: false,
+                    },
+                    dir: Some(_),
+                    now: true,
+                }
             })
         ));
 
         let conflict_err = Cli::build_command()
-            .try_get_matches_from(["rigel-server", "startup", "--user", "--system"])
+            .try_get_matches_from(["rigel-server", "service", "install", "--user", "--system"])
             .unwrap_err();
         assert_eq!(conflict_err.kind(), ErrorKind::ArgumentConflict);
 
-        let unstartup_matches = Cli::build_command()
-            .try_get_matches_from(["rigel-server", "unstartup", "--system"])
-            .expect("unstartup subcommand should parse");
+        let uninstall_matches = Cli::build_command()
+            .try_get_matches_from(["rigel-server", "service", "uninstall", "--system"])
+            .expect("service uninstall subcommand should parse");
         assert!(matches!(
-            Cli::from_arg_matches(&unstartup_matches).unwrap().command,
-            Some(Command::Unstartup {
-                scope: ScopeArgs {
-                    user: false,
-                    system: true,
-                },
+            Cli::from_arg_matches(&uninstall_matches).unwrap().command,
+            Some(Command::Service {
+                action: ServiceCommand::Uninstall {
+                    scope: ScopeArgs {
+                        user: false,
+                        system: true,
+                    },
+                }
             })
         ));
 
-        for (subcmd, expected_start, expected_stop, expected_restart, expected_status) in [
-            ("start", true, false, false, false),
-            ("stop", false, true, false, false),
-            ("restart", false, false, true, false),
-            ("status", false, false, false, true),
+        for (subcmd, expected_action) in [
+            ("start", ServiceAction::Start),
+            ("stop", ServiceAction::Stop),
+            ("restart", ServiceAction::Restart),
+            ("status", ServiceAction::Status),
         ] {
             let parsed = Cli::build_command()
-                .try_get_matches_from(["rigel-server", subcmd, "--user"])
+                .try_get_matches_from(["rigel-server", "service", subcmd, "--user"])
                 .unwrap();
-            let cmd = Cli::from_arg_matches(&parsed).unwrap().command;
-            assert_eq!(
-                matches!(
-                    cmd,
-                    Some(Command::Start {
-                        scope: ScopeArgs {
-                            user: true,
-                            system: false,
-                        }
-                    })
-                ),
-                expected_start
-            );
-            assert_eq!(
-                matches!(
-                    cmd,
-                    Some(Command::Stop {
-                        scope: ScopeArgs {
-                            user: true,
-                            system: false,
-                        }
-                    })
-                ),
-                expected_stop
-            );
-            assert_eq!(
-                matches!(
-                    cmd,
-                    Some(Command::Restart {
-                        scope: ScopeArgs {
-                            user: true,
-                            system: false,
-                        }
-                    })
-                ),
-                expected_restart
-            );
-            assert_eq!(
-                matches!(
-                    cmd,
-                    Some(Command::Status {
-                        scope: ScopeArgs {
-                            user: true,
-                            system: false,
-                        }
-                    })
-                ),
-                expected_status
-            );
+            let Some(Command::Service { action }) = Cli::from_arg_matches(&parsed).unwrap().command
+            else {
+                panic!("expected service subcommand");
+            };
+            let (scope, lifecycle) = action
+                .as_lifecycle_action()
+                .expect("expected lifecycle action");
+            assert!(scope.user && !scope.system);
+            assert_eq!(lifecycle, expected_action);
         }
     }
 }
