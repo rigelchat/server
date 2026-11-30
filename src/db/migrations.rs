@@ -28,6 +28,23 @@ pub async fn run(pool: &MySqlPool) -> Result<u32, sqlx::Error> {
         );
     }
 
+    if version < 2 {
+        ensure_index(
+            pool,
+            "messages",
+            "idx_messages_timestamp",
+            "ALTER TABLE messages ADD INDEX idx_messages_timestamp (timestamp)",
+        )
+        .await?;
+        record(pool, 2, "add_messages_timestamp_index").await?;
+        version = 2;
+        info!(
+            version,
+            name = "add_messages_timestamp_index",
+            "Applied database migration"
+        );
+    }
+
     Ok(version)
 }
 
@@ -36,6 +53,33 @@ pub async fn current_version(pool: &MySqlPool) -> Result<u32, sqlx::Error> {
         .fetch_one(pool)
         .await?;
     Ok(version.unwrap_or(0))
+}
+
+async fn ensure_index(
+    pool: &MySqlPool,
+    table: &str,
+    index_name: &str,
+    alter_sql: &str,
+) -> Result<(), sqlx::Error> {
+    let exists: Option<(i32,)> = sqlx::query_as(
+        r#"
+        SELECT 1
+        FROM INFORMATION_SCHEMA.STATISTICS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = ?
+          AND INDEX_NAME = ?
+        LIMIT 1
+        "#,
+    )
+    .bind(table)
+    .bind(index_name)
+    .fetch_optional(pool)
+    .await?;
+
+    if exists.is_none() {
+        sqlx::query(alter_sql).execute(pool).await?;
+    }
+    Ok(())
 }
 
 async fn record(pool: &MySqlPool, version: u32, name: &str) -> Result<(), sqlx::Error> {

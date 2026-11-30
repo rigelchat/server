@@ -3,10 +3,70 @@ use std::collections::HashMap;
 use chrono::Utc;
 use sqlx::{FromRow, MySql, QueryBuilder, mysql::MySqlPool};
 
+use crate::constants::channel::ChannelType;
 use crate::constants::guild::{DiscoveryApplicationStatus, DiscoveryCategory, VerificationLevel};
-use crate::error::AppError;
+use crate::error::{AppError, ValidationCode};
+use crate::utils::snowflake::DISCORD_SNOWFLAKE;
 
 use super::escape_like;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GuildFilter {
+    #[default]
+    All,
+    PendingDiscovery,
+    Discoverable,
+    Nsfw,
+}
+
+impl GuildFilter {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::PendingDiscovery,
+            Self::PendingDiscovery => Self::Discoverable,
+            Self::Discoverable => Self::Nsfw,
+            Self::Nsfw => Self::All,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::PendingDiscovery => "Pending",
+            Self::Discoverable => "Listed",
+            Self::Nsfw => "NSFW",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GuildSort {
+    #[default]
+    PendingFirst,
+    Members,
+    Newest,
+    Name,
+}
+
+impl GuildSort {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::PendingFirst => Self::Members,
+            Self::Members => Self::Newest,
+            Self::Newest => Self::Name,
+            Self::Name => Self::PendingFirst,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PendingFirst => "Pending",
+            Self::Members => "Members",
+            Self::Newest => "Newest",
+            Self::Name => "Name",
+        }
+    }
+}
 
 #[derive(Debug, Clone, FromRow)]
 struct AdminGuildRow {
@@ -25,7 +85,6 @@ struct AdminGuildRow {
     role_count: i64,
     invite_count: i64,
     ban_count: i64,
-    message_count: i64,
     discovery_status: Option<String>,
     discovery_description: Option<String>,
     discovery_category_type: Option<u8>,
@@ -52,7 +111,6 @@ pub struct AdminGuildItem {
     pub role_count: i64,
     pub invite_count: i64,
     pub ban_count: i64,
-    pub message_count: i64,
     pub discovery_status: Option<String>,
     pub discovery_description: Option<String>,
     pub discovery_category_type: Option<u8>,
@@ -80,13 +138,73 @@ impl AdminGuildItem {
     }
 }
 
-pub async fn list_guilds(
+#[derive(Debug, Clone)]
+pub struct GuildListPage {
+    pub items: Vec<AdminGuildItem>,
+    pub total: u64,
+}
+
+fn push_guild_filters<'a>(
+    qb: &mut QueryBuilder<'a, MySql>,
+    pattern: &'a Option<String>,
+    exact: &'a Option<String>,
+    filter: GuildFilter,
+) {
+    qb.push(" WHERE 1 = 1");
+
+    match filter {
+        GuildFilter::All => {}
+        GuildFilter::PendingDiscovery => {
+            qb.push(" AND da.status = 'pending'");
+        }
+        GuildFilter::Discoverable => {
+            qb.push(" AND g.discoverable = TRUE");
+        }
+        GuildFilter::Nsfw => {
+            qb.push(" AND g.nsfw = TRUE");
+        }
+    }
+
+    if let (Some(pat), Some(raw)) = (pattern, exact) {
+        qb.push(" AND (LOWER(g.name) LIKE ");
+        qb.push_bind(pat);
+        qb.push(" ESCAPE '!' OR g.id = ");
+        qb.push_bind(raw);
+        qb.push(")");
+    }
+}
+
+pub async fn list_guilds_page(
     db: &MySqlPool,
     search: Option<&str>,
-    pending_only: bool,
+    filter: GuildFilter,
+    sort: GuildSort,
     limit: u32,
-) -> Result<Vec<AdminGuildItem>, AppError> {
+    offset: u32,
+) -> Result<GuildListPage, AppError> {
     let limit = limit.clamp(1, 200);
+    let (pattern, exact) = match search.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(trimmed) => (
+            Some(format!("%{}%", escape_like(&trimmed.to_lowercase()))),
+            Some(trimmed.to_string()),
+        ),
+        None => (None, None),
+    };
+
+    let mut count_qb = QueryBuilder::<MySql>::new(
+        "SELECT COUNT(*) FROM guilds g LEFT JOIN discovery_applications da ON da.guild_id = g.id",
+    );
+    push_guild_filters(&mut count_qb, &pattern, &exact, filter);
+    let total_raw: i64 = count_qb.build_query_scalar().fetch_one(db).await?;
+    let total = total_raw.max(0) as u64;
+
+    if total == 0 || u64::from(offset) >= total {
+        return Ok(GuildListPage {
+            items: Vec::new(),
+            total,
+        });
+    }
+
     let mut qb = QueryBuilder::<MySql>::new(
         r#"
         SELECT
@@ -99,7 +217,6 @@ pub async fn list_guilds(
             (SELECT COUNT(*) FROM roles r WHERE r.guild_id = g.id) AS role_count,
             (SELECT COUNT(*) FROM invites i WHERE i.guild_id = g.id) AS invite_count,
             (SELECT COUNT(*) FROM guild_bans gb WHERE gb.guild_id = g.id) AS ban_count,
-            (SELECT COUNT(*) FROM messages m INNER JOIN channels ch ON ch.id = m.channel_id WHERE ch.guild_id = g.id) AS message_count,
             da.status AS discovery_status,
             da.description AS discovery_description,
             da.category_type AS discovery_category_type,
@@ -110,31 +227,30 @@ pub async fn list_guilds(
         FROM guilds g
         LEFT JOIN users u ON u.id = g.owner_id
         LEFT JOIN discovery_applications da ON da.guild_id = g.id
-        WHERE 1 = 1
         "#,
     );
+    push_guild_filters(&mut qb, &pattern, &exact, filter);
 
-    if pending_only {
-        qb.push(" AND da.status = 'pending'");
-    }
+    match sort {
+        GuildSort::PendingFirst => qb.push(
+            " ORDER BY (CASE WHEN da.status = 'pending' THEN 0 ELSE 1 END) ASC, g.created_at DESC",
+        ),
+        GuildSort::Members => qb.push(" ORDER BY member_count DESC, g.created_at DESC"),
+        GuildSort::Newest => qb.push(" ORDER BY g.created_at DESC, g.id DESC"),
+        GuildSort::Name => qb.push(" ORDER BY LOWER(g.name) ASC, g.id ASC"),
+    };
 
-    if let Some(trimmed) = search.map(str::trim).filter(|s| !s.is_empty()) {
-        let pattern = format!("%{}%", escape_like(&trimmed.to_lowercase()));
-        qb.push(" AND (LOWER(g.name) LIKE ");
-        qb.push_bind(pattern);
-        qb.push(" ESCAPE '!' OR g.id = ");
-        qb.push_bind(trimmed);
-        qb.push(")");
-    }
-
-    qb.push(
-        " ORDER BY (CASE WHEN da.status = 'pending' THEN 0 ELSE 1 END) ASC, g.created_at DESC LIMIT ",
-    );
+    qb.push(" LIMIT ");
     qb.push_bind(limit);
+    qb.push(" OFFSET ");
+    qb.push_bind(offset);
 
     let rows = qb.build_query_as::<AdminGuildRow>().fetch_all(db).await?;
     if rows.is_empty() {
-        return Ok(Vec::new());
+        return Ok(GuildListPage {
+            items: Vec::new(),
+            total,
+        });
     }
 
     let app_guild_ids: Vec<&str> = rows
@@ -159,7 +275,7 @@ pub async fn list_guilds(
         }
     }
 
-    Ok(rows
+    let items = rows
         .into_iter()
         .map(|r| {
             let discovery_tags = tags_by_guild.remove(&r.id).unwrap_or_default();
@@ -179,7 +295,6 @@ pub async fn list_guilds(
                 role_count: r.role_count,
                 invite_count: r.invite_count,
                 ban_count: r.ban_count,
-                message_count: r.message_count,
                 discovery_status: r.discovery_status,
                 discovery_description: r.discovery_description,
                 discovery_category_type: r.discovery_category_type,
@@ -190,7 +305,9 @@ pub async fn list_guilds(
                 discovery_tags,
             }
         })
-        .collect())
+        .collect();
+
+    Ok(GuildListPage { items, total })
 }
 
 pub async fn delete_guild(db: &MySqlPool, guild_id: &str) -> Result<(), AppError> {
@@ -202,6 +319,268 @@ pub async fn delete_guild(db: &MySqlPool, guild_id: &str) -> Result<(), AppError
         return Err(AppError::unknown_guild());
     }
     Ok(())
+}
+
+pub async fn toggle_guild_nsfw(db: &MySqlPool, guild_id: &str) -> Result<bool, AppError> {
+    let mut tx = db.begin().await?;
+    let current: Option<bool> =
+        sqlx::query_scalar("SELECT nsfw FROM guilds WHERE id = ? FOR UPDATE")
+            .bind(guild_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(nsfw) = current else {
+        return Err(AppError::unknown_guild());
+    };
+    let next = !nsfw;
+    sqlx::query("UPDATE guilds SET nsfw = ? WHERE id = ?")
+        .bind(next)
+        .bind(guild_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(next)
+}
+
+pub async fn transfer_ownership(
+    db: &MySqlPool,
+    guild_id: &str,
+    new_owner_id: &str,
+) -> Result<(), AppError> {
+    let mut tx = db.begin().await?;
+    let current_owner: Option<String> =
+        sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ? FOR UPDATE")
+            .bind(guild_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(owner_id) = current_owner else {
+        return Err(AppError::unknown_guild());
+    };
+    if owner_id == new_owner_id {
+        return Err(AppError::validation(
+            "owner_id",
+            ValidationCode::InvalidFormat,
+            "Selected member is already the owner of this community.",
+        ));
+    }
+
+    let target: Option<(bool,)> = sqlx::query_as(
+        r#"
+        SELECT u.bot
+        FROM guild_members gm
+        INNER JOIN users u ON u.id = gm.user_id
+        WHERE gm.guild_id = ? AND gm.user_id = ?
+        LIMIT 1
+        "#,
+    )
+    .bind(guild_id)
+    .bind(new_owner_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((is_bot,)) = target else {
+        return Err(AppError::unknown_member());
+    };
+    if is_bot {
+        return Err(AppError::validation(
+            "owner_id",
+            ValidationCode::InvalidFormat,
+            "Cannot transfer community ownership to a bot account.",
+        ));
+    }
+
+    sqlx::query("UPDATE guilds SET owner_id = ? WHERE id = ?")
+        .bind(new_owner_id)
+        .bind(guild_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn kick_member(db: &MySqlPool, guild_id: &str, user_id: &str) -> Result<(), AppError> {
+    let mut tx = db.begin().await?;
+    let owner_id: Option<String> =
+        sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ? FOR UPDATE")
+            .bind(guild_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(owner_id) = owner_id else {
+        return Err(AppError::unknown_guild());
+    };
+    if owner_id == user_id {
+        return Err(AppError::validation(
+            "user_id",
+            ValidationCode::InvalidFormat,
+            "Cannot kick the community owner. Transfer ownership first.",
+        ));
+    }
+
+    sqlx::query("DELETE FROM guild_member_roles WHERE guild_id = ? AND user_id = ?")
+        .bind(guild_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let res = sqlx::query("DELETE FROM guild_members WHERE guild_id = ? AND user_id = ?")
+        .bind(guild_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::unknown_member());
+    }
+
+    sqlx::query(
+        "DELETE rs FROM read_states rs INNER JOIN channels c ON c.id = rs.channel_id WHERE rs.user_id = ? AND c.guild_id = ?",
+    )
+    .bind(user_id)
+    .bind(guild_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn ban_member(
+    db: &MySqlPool,
+    guild_id: &str,
+    user_id: &str,
+    reason: Option<&str>,
+) -> Result<(), AppError> {
+    let mut tx = db.begin().await?;
+    let owner_id: Option<String> =
+        sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ? FOR UPDATE")
+            .bind(guild_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(owner_id) = owner_id else {
+        return Err(AppError::unknown_guild());
+    };
+    if owner_id == user_id {
+        return Err(AppError::validation(
+            "user_id",
+            ValidationCode::InvalidFormat,
+            "Cannot ban the community owner. Transfer ownership first.",
+        ));
+    }
+
+    sqlx::query("DELETE FROM guild_member_roles WHERE guild_id = ? AND user_id = ?")
+        .bind(guild_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM guild_members WHERE guild_id = ? AND user_id = ?")
+        .bind(guild_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "DELETE rs FROM read_states rs INNER JOIN channels c ON c.id = rs.channel_id WHERE rs.user_id = ? AND c.guild_id = ?",
+    )
+    .bind(user_id)
+    .bind(guild_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let clean_reason = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(500).collect::<String>());
+    let ban_id = DISCORD_SNOWFLAKE.generate(None).to_string();
+    let now = Utc::now().timestamp_millis().max(0) as u64;
+
+    sqlx::query(
+        r#"
+        INSERT INTO guild_bans (id, banned_at, guild_id, user_id, reason)
+        VALUES (?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE banned_at = VALUES(banned_at), reason = VALUES(reason)
+        "#,
+    )
+    .bind(&ban_id)
+    .bind(now)
+    .bind(guild_id)
+    .bind(user_id)
+    .bind(&clean_reason)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn unban_user(db: &MySqlPool, guild_id: &str, user_id: &str) -> Result<bool, AppError> {
+    let res = sqlx::query("DELETE FROM guild_bans WHERE guild_id = ? AND user_id = ?")
+        .bind(guild_id)
+        .bind(user_id)
+        .execute(db)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn revoke_invite(db: &MySqlPool, guild_id: &str, code: &str) -> Result<bool, AppError> {
+    let res = sqlx::query("DELETE FROM invites WHERE guild_id = ? AND code = ?")
+        .bind(guild_id)
+        .bind(code)
+        .execute(db)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn delete_channel(
+    db: &MySqlPool,
+    guild_id: &str,
+    channel_id: &str,
+) -> Result<bool, AppError> {
+    let mut tx = db.begin().await?;
+    let kind: Option<u32> =
+        sqlx::query_scalar("SELECT type FROM channels WHERE id = ? AND guild_id = ? FOR UPDATE")
+            .bind(channel_id)
+            .bind(guild_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(kind) = kind else {
+        return Ok(false);
+    };
+
+    if kind != ChannelType::GuildCategory as u32 {
+        sqlx::query(
+            "DELETE FROM channels WHERE guild_id = ? AND parent_id = ? AND type IN (10, 11, 12)",
+        )
+        .bind(guild_id)
+        .bind(channel_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE guilds
+        SET system_channel_id = IF(system_channel_id = ?, NULL, system_channel_id),
+            rules_channel_id = IF(rules_channel_id = ?, NULL, rules_channel_id),
+            afk_channel_id = IF(afk_channel_id = ?, NULL, afk_channel_id)
+        WHERE id = ?
+          AND (system_channel_id = ? OR rules_channel_id = ? OR afk_channel_id = ?)
+        "#,
+    )
+    .bind(channel_id)
+    .bind(channel_id)
+    .bind(channel_id)
+    .bind(guild_id)
+    .bind(channel_id)
+    .bind(channel_id)
+    .bind(channel_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let res = sqlx::query("DELETE FROM channels WHERE id = ? AND guild_id = ?")
+        .bind(channel_id)
+        .bind(guild_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(res.rows_affected() > 0)
 }
 
 pub async fn approve_discovery(db: &MySqlPool, guild_id: &str) -> Result<(), AppError> {
@@ -311,22 +690,30 @@ pub async fn remove_discovery(
 ) -> Result<(), AppError> {
     let mut tx = db.begin().await?;
 
-    let guild_exists: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM guilds WHERE id = ? FOR UPDATE")
+    let discoverable: Option<bool> =
+        sqlx::query_scalar("SELECT discoverable FROM guilds WHERE id = ? FOR UPDATE")
             .bind(guild_id)
             .fetch_optional(&mut *tx)
             .await?;
-    if guild_exists.is_none() {
+    let Some(is_discoverable) = discoverable else {
         return Err(AppError::unknown_guild());
-    }
+    };
 
-    let exists: Option<(i32,)> =
-        sqlx::query_as("SELECT 1 FROM discovery_applications WHERE guild_id = ? FOR UPDATE")
-            .bind(guild_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if exists.is_none() {
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM discovery_applications WHERE guild_id = ? FOR UPDATE",
+    )
+    .bind(guild_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(current_status) = status else {
         return Err(AppError::discovery_application_not_found());
+    };
+    if !is_discoverable && current_status != DiscoveryApplicationStatus::Approved.as_str() {
+        return Err(AppError::validation(
+            "discovery",
+            ValidationCode::InvalidFormat,
+            "Only approved/listed communities can be unlisted.",
+        ));
     }
 
     let clean_reason = reason

@@ -1,16 +1,87 @@
+use argon2::{Argon2, PasswordHasher};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use sqlx::{FromRow, MySql, QueryBuilder, mysql::MySqlPool};
+use uuid::Uuid;
 
 use crate::constants::flags::UserFlags;
 use crate::constants::limits::SESSION_TTL_MS;
+use crate::constants::user::DEFAULT_DISCRIMINATOR;
 use crate::error::{AppError, ValidationCode};
+use crate::services::auth_service;
+use crate::settings::{LoginMode, SettingsStore, TagStyle};
+use crate::utils::snowflake::DISCORD_SNOWFLAKE;
+use crate::utils::validation::is_valid_email;
 
 use super::escape_like;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UserFilter {
+    #[default]
+    All,
+    Staff,
+    Bots,
+    Spammer,
+    ActiveSessions,
+}
+
+impl UserFilter {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Staff,
+            Self::Staff => Self::Bots,
+            Self::Bots => Self::Spammer,
+            Self::Spammer => Self::ActiveSessions,
+            Self::ActiveSessions => Self::All,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Staff => "Staff",
+            Self::Bots => "Bots",
+            Self::Spammer => "Spammer",
+            Self::ActiveSessions => "Active Sess.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UserSort {
+    #[default]
+    Newest,
+    Username,
+    Guilds,
+    Sessions,
+}
+
+impl UserSort {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Newest => Self::Username,
+            Self::Username => Self::Guilds,
+            Self::Guilds => Self::Sessions,
+            Self::Sessions => Self::Newest,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Newest => "Newest",
+            Self::Username => "Username",
+            Self::Guilds => "Guilds",
+            Self::Sessions => "Sessions",
+        }
+    }
+}
 
 #[derive(Debug, Clone, FromRow)]
 pub struct AdminUserItem {
     pub id: String,
     pub username: String,
+    pub email: Option<String>,
+    pub verified: bool,
     pub global_name: Option<String>,
     pub discriminator: String,
     pub bot: bool,
@@ -61,18 +132,142 @@ impl AdminUserItem {
     }
 }
 
-pub async fn list_users(
+#[derive(Debug, Clone)]
+pub struct UserListPage {
+    pub items: Vec<AdminUserItem>,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct UserExtraProfileRow {
+    avatar: Option<String>,
+    banner: Option<String>,
+    password_hash: Option<String>,
+    bio: Option<String>,
+    pronouns: Option<String>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct UserSessionPreview {
+    pub id: String,
+    pub created_at: u64,
+    pub last_used_at: Option<u64>,
+    pub os: Option<String>,
+    pub platform: Option<String>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct UserGuildPreviewRow {
+    guild_id: String,
+    guild_name: String,
+    owner_id: String,
+    nick: Option<String>,
+    joined_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserGuildPreview {
+    pub guild_id: String,
+    pub guild_name: String,
+    pub nick: Option<String>,
+    pub is_owner: bool,
+    pub joined_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserSnapshot {
+    pub user_id: String,
+    pub bio: Option<String>,
+    pub pronouns: Option<String>,
+    pub avatar: Option<String>,
+    pub banner: Option<String>,
+    pub has_password: bool,
+    pub sessions: Vec<UserSessionPreview>,
+    pub guilds: Vec<UserGuildPreview>,
+}
+
+fn push_user_filters<'a>(
+    qb: &mut QueryBuilder<'a, MySql>,
+    pattern: &'a Option<String>,
+    exact: &'a Option<String>,
+    filter: UserFilter,
+    cutoff: u64,
+) {
+    qb.push(" WHERE 1 = 1");
+
+    match filter {
+        UserFilter::All => {}
+        UserFilter::Staff => {
+            qb.push(" AND (u.public_flags & ");
+            qb.push_bind(UserFlags::STAFF.bits());
+            qb.push(") != 0");
+        }
+        UserFilter::Bots => {
+            qb.push(" AND u.bot = TRUE");
+        }
+        UserFilter::Spammer => {
+            qb.push(" AND (u.public_flags & ");
+            qb.push_bind(UserFlags::SPAMMER.bits());
+            qb.push(") != 0");
+        }
+        UserFilter::ActiveSessions => {
+            qb.push(
+                " AND EXISTS (SELECT 1 FROM user_sessions us WHERE us.user_id = u.id AND COALESCE(us.last_used_at, us.created_at) >= ",
+            );
+            qb.push_bind(cutoff);
+            qb.push(")");
+        }
+    }
+
+    if let (Some(pat), Some(raw)) = (pattern, exact) {
+        qb.push(" AND (LOWER(u.username) LIKE ");
+        qb.push_bind(pat);
+        qb.push(" ESCAPE '!' OR LOWER(COALESCE(u.global_name, '')) LIKE ");
+        qb.push_bind(pat);
+        qb.push(" ESCAPE '!' OR LOWER(COALESCE(u.email, '')) LIKE ");
+        qb.push_bind(pat);
+        qb.push(" ESCAPE '!' OR u.id = ");
+        qb.push_bind(raw);
+        qb.push(")");
+    }
+}
+
+pub async fn list_users_page(
     db: &MySqlPool,
     search: Option<&str>,
+    filter: UserFilter,
+    sort: UserSort,
     limit: u32,
-) -> Result<Vec<AdminUserItem>, AppError> {
+    offset: u32,
+) -> Result<UserListPage, AppError> {
     let limit = limit.clamp(1, 200);
     let cutoff = (Utc::now().timestamp_millis().max(0) as u64).saturating_sub(SESSION_TTL_MS);
+
+    let (pattern, exact) = match search.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(trimmed) => (
+            Some(format!("%{}%", escape_like(&trimmed.to_lowercase()))),
+            Some(trimmed.to_string()),
+        ),
+        None => (None, None),
+    };
+
+    let mut count_qb = QueryBuilder::<MySql>::new("SELECT COUNT(*) FROM users u");
+    push_user_filters(&mut count_qb, &pattern, &exact, filter, cutoff);
+    let total_raw: i64 = count_qb.build_query_scalar().fetch_one(db).await?;
+    let total = total_raw.max(0) as u64;
+
+    if total == 0 || u64::from(offset) >= total {
+        return Ok(UserListPage {
+            items: Vec::new(),
+            total,
+        });
+    }
 
     let mut qb = QueryBuilder::<MySql>::new(
         r#"
         SELECT
-            u.id, u.username, u.global_name, u.discriminator, u.bot, u.public_flags, u.created_at,
+            u.id, u.username, u.email, u.verified, u.global_name, u.discriminator,
+            u.bot, u.public_flags, u.created_at,
             (SELECT COUNT(*) FROM user_sessions us WHERE us.user_id = u.id AND COALESCE(us.last_used_at, us.created_at) >= 
         "#,
     );
@@ -83,21 +278,319 @@ pub async fn list_users(
         FROM users u
         "#,
     );
+    push_user_filters(&mut qb, &pattern, &exact, filter, cutoff);
 
-    if let Some(trimmed) = search.map(str::trim).filter(|s| !s.is_empty()) {
-        let pattern = format!("%{}%", escape_like(&trimmed.to_lowercase()));
-        qb.push(" WHERE LOWER(u.username) LIKE ");
-        qb.push_bind(pattern.clone());
-        qb.push(" ESCAPE '!' OR LOWER(COALESCE(u.global_name, '')) LIKE ");
-        qb.push_bind(pattern);
-        qb.push(" ESCAPE '!' OR u.id = ");
-        qb.push_bind(trimmed);
+    match sort {
+        UserSort::Newest => qb.push(" ORDER BY u.created_at DESC, u.id DESC"),
+        UserSort::Username => qb.push(" ORDER BY LOWER(u.username) ASC, u.id ASC"),
+        UserSort::Guilds => qb.push(" ORDER BY guild_count DESC, u.created_at DESC"),
+        UserSort::Sessions => qb.push(" ORDER BY session_count DESC, u.created_at DESC"),
+    };
+
+    qb.push(" LIMIT ");
+    qb.push_bind(limit);
+    qb.push(" OFFSET ");
+    qb.push_bind(offset);
+
+    let items = qb.build_query_as::<AdminUserItem>().fetch_all(db).await?;
+    Ok(UserListPage { items, total })
+}
+
+pub async fn fetch_user_snapshot(db: &MySqlPool, user_id: &str) -> Result<UserSnapshot, AppError> {
+    let extra = sqlx::query_as::<_, UserExtraProfileRow>(
+        r#"
+        SELECT u.avatar, u.banner, u.password_hash, up.bio, up.pronouns
+        FROM users u
+        LEFT JOIN user_profiles up ON up.id = u.id
+        WHERE u.id = ?
+        LIMIT 1
+        "#,
+    )
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(AppError::unknown_user)?;
+
+    let cutoff = (Utc::now().timestamp_millis().max(0) as u64).saturating_sub(SESSION_TTL_MS);
+    let sessions = sqlx::query_as::<_, UserSessionPreview>(
+        r#"
+        SELECT id, created_at, last_used_at, os, platform
+        FROM user_sessions
+        WHERE user_id = ? AND COALESCE(last_used_at, created_at) >= ?
+        ORDER BY COALESCE(last_used_at, created_at) DESC
+        LIMIT 50
+        "#,
+    )
+    .bind(user_id)
+    .bind(cutoff)
+    .fetch_all(db)
+    .await?;
+
+    let guild_rows = sqlx::query_as::<_, UserGuildPreviewRow>(
+        r#"
+        SELECT gm.guild_id, g.name AS guild_name, g.owner_id, gm.nick, gm.joined_at
+        FROM guild_members gm
+        INNER JOIN guilds g ON g.id = gm.guild_id
+        WHERE gm.user_id = ?
+        ORDER BY (CASE WHEN g.owner_id = gm.user_id THEN 0 ELSE 1 END) ASC, gm.joined_at ASC
+        LIMIT 50
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await?;
+
+    let guilds = guild_rows
+        .into_iter()
+        .map(|r| UserGuildPreview {
+            guild_id: r.guild_id,
+            guild_name: r.guild_name,
+            nick: r.nick,
+            is_owner: r.owner_id == user_id,
+            joined_at: r.joined_at,
+        })
+        .collect();
+
+    Ok(UserSnapshot {
+        user_id: user_id.to_string(),
+        bio: extra.bio,
+        pronouns: extra.pronouns,
+        avatar: extra.avatar,
+        banner: extra.banner,
+        has_password: extra.password_hash.is_some(),
+        sessions,
+        guilds,
+    })
+}
+
+pub fn generate_temp_password() -> String {
+    let raw = Uuid::new_v4();
+    URL_SAFE_NO_PAD.encode(&raw.as_bytes()[..12])
+}
+
+async fn hash_password_blocking(password: String) -> Result<String, AppError> {
+    tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(password.as_bytes())
+            .map(|h| h.to_string())
+            .map_err(|err| format!("Password hashing failed: {err}"))
+    })
+    .await
+    .map_err(|err| AppError::internal(format!("Password hashing task failed: {err}")))?
+    .map_err(AppError::internal)
+}
+
+pub async fn create_user(
+    db: &MySqlPool,
+    store: &SettingsStore,
+    raw_username: &str,
+    raw_email: Option<&str>,
+    raw_password: Option<&str>,
+    is_bot: bool,
+    is_staff: bool,
+) -> Result<(String, Option<String>), AppError> {
+    let username = raw_username.trim();
+    auth_service::validate_username(username)?;
+
+    let settings = store.get();
+    let email_opt = raw_email.map(str::trim).filter(|s| !s.is_empty());
+    let email_to_store = match email_opt {
+        Some(email) => {
+            if !is_valid_email(email) {
+                return Err(AppError::validation(
+                    "email",
+                    ValidationCode::InvalidEmailFormat,
+                    "Invalid email address format.",
+                ));
+            }
+            Some(email.to_ascii_lowercase())
+        }
+        None if !is_bot && settings.auth.login_mode == LoginMode::Email => {
+            return Err(AppError::validation(
+                "email",
+                ValidationCode::EmailIsRequired,
+                "Email is required when login_mode is 'email'.",
+            ));
+        }
+        None => None,
+    };
+
+    let (plain_password, password_hash) = if is_bot {
+        (None, None)
+    } else {
+        let pw = match raw_password.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => {
+                auth_service::validate_password(p)?;
+                p.to_string()
+            }
+            None => generate_temp_password(),
+        };
+        let hash = hash_password_blocking(pw.clone()).await?;
+        (Some(pw), Some(hash))
+    };
+
+    let public_flags = if is_staff && !is_bot {
+        UserFlags::STAFF.bits()
+    } else {
+        0
+    };
+    let discriminator = match settings.auth.tag_style {
+        TagStyle::None => DEFAULT_DISCRIMINATOR.to_string(),
+        TagStyle::Random => {
+            let bytes = Uuid::new_v4();
+            let raw = u32::from_le_bytes([
+                bytes.as_bytes()[0],
+                bytes.as_bytes()[1],
+                bytes.as_bytes()[2],
+                bytes.as_bytes()[3],
+            ]);
+            format!("{:04}", (raw % 9999) + 1)
+        }
+    };
+
+    let user_id = DISCORD_SNOWFLAKE.generate(None).to_string();
+    let created_at = Utc::now().timestamp_millis().max(0) as u64;
+
+    let mut tx = db.begin().await?;
+    let insert_res = sqlx::query(
+        r#"
+        INSERT INTO users
+            (id, created_at, bot, public_flags, username, email, verified, password_hash, discriminator)
+        VALUES (?, ?, ?, ?, ?, ?, TRUE, ?, ?)
+        "#,
+    )
+    .bind(&user_id)
+    .bind(created_at)
+    .bind(is_bot)
+    .bind(public_flags)
+    .bind(username)
+    .bind(&email_to_store)
+    .bind(&password_hash)
+    .bind(&discriminator)
+    .execute(&mut *tx)
+    .await;
+
+    if let Err(err) = insert_res {
+        if let sqlx::Error::Database(db_err) = &err
+            && db_err.is_unique_violation()
+        {
+            let msg = db_err.message();
+            if msg.contains("'email'") || msg.contains(".email'") {
+                return Err(AppError::validation(
+                    "email",
+                    ValidationCode::EmailAlreadyInUse,
+                    "Email is already in use.",
+                ));
+            }
+            return Err(AppError::validation(
+                "username",
+                ValidationCode::UsernameAlreadyTaken,
+                "This username is already taken.",
+            ));
+        }
+        return Err(err.into());
     }
 
-    qb.push(" ORDER BY u.created_at DESC LIMIT ");
-    qb.push_bind(limit);
+    sqlx::query("INSERT INTO user_settings (id) VALUES (?)")
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO user_profiles (id) VALUES (?)")
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await?;
 
-    Ok(qb.build_query_as::<AdminUserItem>().fetch_all(db).await?)
+    tx.commit().await?;
+    Ok((username.to_string(), plain_password))
+}
+
+pub async fn reset_user_password(
+    db: &MySqlPool,
+    user_id: &str,
+    raw_password: Option<&str>,
+) -> Result<String, AppError> {
+    let pw = match raw_password.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => {
+            auth_service::validate_password(p)?;
+            p.to_string()
+        }
+        None => generate_temp_password(),
+    };
+    let hash = hash_password_blocking(pw.clone()).await?;
+
+    let mut tx = db.begin().await?;
+    let row: Option<(bool,)> =
+        sqlx::query_as("SELECT bot FROM users WHERE id = ? LIMIT 1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((is_bot,)) = row else {
+        return Err(AppError::unknown_user());
+    };
+    if is_bot {
+        return Err(AppError::validation(
+            "password",
+            ValidationCode::InvalidFormat,
+            "Cannot set a login password on a bot account.",
+        ));
+    }
+
+    sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+        .bind(&hash)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM user_sessions WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(pw)
+}
+
+pub async fn toggle_user_verified(db: &MySqlPool, user_id: &str) -> Result<bool, AppError> {
+    let mut tx = db.begin().await?;
+    let row: Option<(bool,)> =
+        sqlx::query_as("SELECT verified FROM users WHERE id = ? LIMIT 1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((verified,)) = row else {
+        return Err(AppError::unknown_user());
+    };
+    let next = !verified;
+    sqlx::query("UPDATE users SET verified = ? WHERE id = ?")
+        .bind(next)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(next)
+}
+
+pub async fn clear_user_profile(db: &MySqlPool, user_id: &str) -> Result<(), AppError> {
+    let mut tx = db.begin().await?;
+    let exists: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM users WHERE id = ? LIMIT 1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if exists.is_none() {
+        return Err(AppError::unknown_user());
+    }
+
+    sqlx::query("UPDATE users SET global_name = NULL, avatar = NULL, banner = NULL WHERE id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE user_profiles SET bio = NULL, pronouns = NULL WHERE id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn update_user_flags(
@@ -125,6 +618,19 @@ pub async fn update_user_flags(
 
     tx.commit().await?;
     Ok(sanitized)
+}
+
+pub async fn revoke_single_session(
+    db: &MySqlPool,
+    user_id: &str,
+    session_id: &str,
+) -> Result<bool, AppError> {
+    let res = sqlx::query("DELETE FROM user_sessions WHERE id = ? AND user_id = ?")
+        .bind(session_id)
+        .bind(user_id)
+        .execute(db)
+        .await?;
+    Ok(res.rows_affected() > 0)
 }
 
 pub async fn revoke_user_sessions(db: &MySqlPool, user_id: &str) -> Result<u64, AppError> {
@@ -160,4 +666,33 @@ pub async fn delete_user(db: &MySqlPool, user_id: &str) -> Result<(), AppError> 
 
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_temp_password_passes_auth_validation() {
+        for _ in 0..5 {
+            let pw = generate_temp_password();
+            assert_eq!(pw.len(), 16);
+            assert!(auth_service::validate_password(&pw).is_ok());
+        }
+    }
+
+    #[test]
+    fn user_filter_and_sort_cycle_back_to_default() {
+        let mut f = UserFilter::All;
+        for _ in 0..5 {
+            f = f.next();
+        }
+        assert_eq!(f, UserFilter::All);
+
+        let mut s = UserSort::Newest;
+        for _ in 0..4 {
+            s = s.next();
+        }
+        assert_eq!(s, UserSort::Newest);
+    }
 }

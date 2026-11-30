@@ -17,7 +17,7 @@ Keep `1 file ≈ 1 clear responsibility`. Split growing domains into sub-modules
 - `src/services/` — Business logic & typed SQL (`sqlx::query_as` / `QueryBuilder`), split by domain (`channel/`, `guild/`, `role/`, `thread/`, `user/`, plus focused single-file services and `queries.rs`). **Zero raw `StatusCode`** — always use semantic `AppError::*` constructors from `src/error.rs`.
 - `src/models/` — Typed request/response/DB structs. Avoid raw `serde_json::Value` / `json!()` blobs where a struct fits.
 - `src/db/` — Pool setup (`mod.rs`), baseline schema (`schema.rs`), and versioned `schema_migrations` runner (`migrations.rs`).
-- `src/cli.rs` & `src/tui/` — Minimal `clap` CLI (`serve` default, `tui`, `update`) and `ratatui` admin TUI built over `src/services/admin/` and `src/services/updater_service.rs`.
+- `src/cli.rs` & `src/tui/` — Minimal `clap` CLI (`admin`, `startup`, `unstartup`, `update`) and `ratatui` admin TUI built over `src/services/admin/` and `src/services/updater_service.rs`.
 - `src/gateway/` — WebSocket lifecycle, rate limiting, and 1 handler file per opcode under `src/gateway/handlers/`.
 - `src/rate_limit.rs` — Bounded in-memory HTTP rate limiter middleware.
 - `src/constants/` — Domain constants (`channel`, `flags`, `gateway`, `guild`, `invite`, `limits`, `message`, `user`).
@@ -31,7 +31,7 @@ Keep `1 file ≈ 1 clear responsibility`. Split growing domains into sub-modules
 - **Safety**: **No `.unwrap()` or `.expect()`** outside `#[cfg(test)]` modules (except fatal startup setup in `main.rs`).
 - **Language**: Logs, error messages, code comments, and commit messages in **English only**; keep comments minimalist (only explain non-obvious invariants).
 - **Tests**: Write unit tests (`#[cfg(test)]`) for pure logic and keep `tests/api_smoke.rs` working without requiring a live MySQL server.
-- **Verification**: Always finish code changes with `cargo fmt && cargo check && cargo clippy --all-targets -- -D warnings && cargo test`.
+- **Verification**: Always finish code changes with `cargo check && cargo clippy --all-targets -- -D warnings && cargo test`. (always without `cargo fmt`)
 
 ## Skills
 

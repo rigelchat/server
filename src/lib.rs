@@ -63,6 +63,10 @@ pub fn build_app(state: AppState) -> Router {
             metrics::INTERNAL_METRICS_PATH,
             axum::routing::get(metrics::handler),
         )
+        .route(
+            services::admin::live_sync::INTERNAL_ADMIN_SYNC_PATH,
+            axum::routing::post(admin_sync_handler),
+        )
         .layer(axum::middleware::from_fn_with_state(
             limiter,
             rate_limit::middleware,
@@ -74,4 +78,22 @@ pub fn build_app(state: AppState) -> Router {
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn admin_sync_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: axum::http::HeaderMap,
+    extractors::AppJson(event): extractors::AppJson<services::admin::live_sync::AdminSyncEvent>,
+) -> Result<axum::http::StatusCode, error::AppError> {
+    let token = headers
+        .get(services::admin::live_sync::INTERNAL_ADMIN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(error::AppError::unauthorized)?;
+
+    if !services::admin::live_sync::verify_admin_sync_token(&state.config.auth_secret, token) {
+        return Err(error::AppError::unauthorized());
+    }
+
+    services::admin::live_sync::apply_event(&state, event).await;
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }

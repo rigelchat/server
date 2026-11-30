@@ -178,10 +178,12 @@ pub fn verify_metrics_token(secret: &str, candidate: &str) -> bool {
 }
 
 pub fn local_metrics_url(config: &AppConfig) -> String {
-    let host = match config.host.trim() {
-        "" | "0.0.0.0" => "127.0.0.1",
-        "::" | "[::]" => "[::1]",
-        other => other,
+    let trimmed = config.host.trim();
+    let host = match trimmed {
+        "" | "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" | "[::]" | "::1" | "[::1]" => "[::1]".to_string(),
+        other if other.contains(':') && !other.starts_with('[') => format!("[{other}]"),
+        other => other.to_string(),
     };
     format!("http://{host}:{}{INTERNAL_METRICS_PATH}", config.port)
 }
@@ -191,7 +193,7 @@ pub async fn http_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    let is_internal = req.uri().path() == INTERNAL_METRICS_PATH;
+    let is_internal = req.uri().path().starts_with("/_internal/");
     let resp = next.run(req).await;
     if !is_internal {
         metrics.record_http(resp.status());
@@ -265,5 +267,31 @@ mod tests {
             "super_secret_key_for_testing_32chars",
             "invalid"
         ));
+    }
+
+    #[test]
+    fn local_metrics_url_wraps_bare_ipv6_hosts() {
+        let mk = |host: &str| AppConfig {
+            host: host.to_string(),
+            port: 3000,
+            public_http_url: String::new(),
+            public_ws_url: String::new(),
+            cors_allowed_origins: vec![],
+            database_url: String::new(),
+            db_max_connections: 1,
+            auth_secret: String::new(),
+        };
+        assert_eq!(
+            local_metrics_url(&mk("0.0.0.0")),
+            "http://127.0.0.1:3000/_internal/metrics"
+        );
+        assert_eq!(
+            local_metrics_url(&mk("::1")),
+            "http://[::1]:3000/_internal/metrics"
+        );
+        assert_eq!(
+            local_metrics_url(&mk("fe80::1")),
+            "http://[fe80::1]:3000/_internal/metrics"
+        );
     }
 }

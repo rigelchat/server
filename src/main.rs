@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use clap::Parser;
 use tokio::net::TcpListener;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -12,7 +11,7 @@ use rigel_server::{
     db,
     gateway::hub::GatewayHub,
     metrics::ServerMetrics,
-    services::{settings_service, updater_service},
+    services::{settings_service, startup_service, updater_service},
     state::AppState,
     tui, utils,
 };
@@ -21,16 +20,23 @@ use rigel_server::{
 async fn main() {
     dotenvy::dotenv().ok();
 
-    let cli = Cli::parse();
+    let cli = Cli::parse_args();
 
-    match cli.command.unwrap_or(Command::Serve) {
-        Command::Serve => run_server().await,
-        Command::Tui => run_tui().await,
-        Command::Update {
+    match cli.command {
+        None => run_server().await,
+        Some(Command::Admin) => run_tui().await,
+        Some(Command::Startup {
+            user,
+            system,
+            dir,
+            start,
+        }) => run_startup(user, system, dir, start),
+        Some(Command::Unstartup { user, system }) => run_unstartup(user, system),
+        Some(Command::Update {
             check,
             prerelease,
             force,
-        } => run_update(check, prerelease, force).await,
+        }) => run_update(check, prerelease, force).await,
     }
 }
 
@@ -100,6 +106,38 @@ async fn run_tui() {
     if let Err(err) = tui::run(config, settings, db).await {
         eprintln!("TUI error: {err}");
         std::process::exit(1);
+    }
+}
+
+fn run_startup(user: bool, system: bool, dir: Option<std::path::PathBuf>, start: bool) {
+    let scope = startup_service::ScopeChoice::from_flags(user, system);
+    match startup_service::install_startup(scope, dir, start) {
+        Ok(outcome) => {
+            println!("{}", outcome.summary);
+            for note in outcome.notes {
+                println!("{note}");
+            }
+        }
+        Err(err) => {
+            eprintln!("Failed to configure startup service: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_unstartup(user: bool, system: bool) {
+    let scope = startup_service::ScopeChoice::from_flags(user, system);
+    match startup_service::uninstall_startup(scope) {
+        Ok(outcome) => {
+            println!("{}", outcome.summary);
+            for note in outcome.notes {
+                println!("{note}");
+            }
+        }
+        Err(err) => {
+            eprintln!("Failed to remove startup service: {err}");
+            std::process::exit(1);
+        }
     }
 }
 

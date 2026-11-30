@@ -3,10 +3,14 @@ mod modals;
 mod monitor;
 mod settings_catalog;
 mod ui;
+mod ui_guilds;
+mod ui_system;
 mod ui_tabs;
+mod ui_users;
 
 use std::io::{self, Stdout};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ratatui::Terminal;
@@ -17,10 +21,11 @@ use ratatui::crossterm::{
 };
 use ratatui::prelude::CrosstermBackend;
 use sqlx::mysql::MySqlPool;
+use tokio::sync::mpsc;
 
 use crate::config::AppConfig;
 use crate::settings::SettingsStore;
-use crate::tui::app::App;
+use crate::tui::app::{App, AppEvent};
 
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
@@ -50,7 +55,8 @@ pub async fn run(
     store: SettingsStore,
     db: MySqlPool,
 ) -> Result<(), String> {
-    let mut app = App::new(config, store, db).await?;
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel::<AppEvent>();
+    let mut app = App::new(config, store, db, app_tx).await?;
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -60,36 +66,61 @@ pub async fn run(
     }));
 
     let mut guard = TerminalGuard::enter().map_err(|e| format!("Failed to init terminal: {e}"))?;
-    let mut last_tick = tokio::time::Instant::now() - Duration::from_secs(1);
+
+    let (term_tx, mut term_rx) = mpsc::unbounded_channel::<Event>();
+    let stop_input = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_input);
+    let input_handle = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match event::poll(Duration::from_millis(80)) {
+                Ok(true) => match event::read() {
+                    Ok(ev) => {
+                        if term_tx.send(ev).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                },
+                Ok(false) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut monitor_interval = tokio::time::interval(Duration::from_secs(1));
+    monitor_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut spinner_interval = tokio::time::interval(Duration::from_millis(150));
+    spinner_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     while !app.should_quit {
-        if last_tick.elapsed() >= Duration::from_secs(1) {
-            app.on_monitor_tick().await;
-            last_tick = tokio::time::Instant::now();
-        }
-
         guard
             .terminal
             .draw(|frame| ui::render(frame, &app))
             .map_err(|e| format!("Terminal draw error: {e}"))?;
 
-        let maybe_event = tokio::task::spawn_blocking(|| {
-            if event::poll(Duration::from_millis(100))? {
-                Ok(Some(event::read()?))
-            } else {
-                Ok::<Option<Event>, io::Error>(None)
+        tokio::select! {
+            Some(ev) = term_rx.recv() => {
+                if let Event::Key(key) = ev
+                    && key.kind == KeyEventKind::Press
+                {
+                    app.handle_key(key.code, key.modifiers).await;
+                }
             }
-        })
-        .await
-        .map_err(|e| format!("Input task error: {e}"))?
-        .map_err(|e| format!("Input read error: {e}"))?;
-
-        if let Some(Event::Key(key)) = maybe_event
-            && key.kind == KeyEventKind::Press
-        {
-            app.handle_key(key.code, key.modifiers).await;
+            Some(app_ev) = app_rx.recv() => {
+                app.handle_app_event(app_ev);
+            }
+            _ = monitor_interval.tick() => {
+                app.trigger_monitor_tick();
+            }
+            _ = spinner_interval.tick(), if app.is_busy() => {
+                app.spinner_tick = app.spinner_tick.wrapping_add(1);
+            }
         }
     }
+
+    stop_input.store(true, Ordering::Relaxed);
+    let _ = input_handle.join();
 
     Ok(())
 }

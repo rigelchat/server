@@ -24,19 +24,221 @@ pub const USER_FLAG_ITEMS: &[(UserFlags, &str, &str)] = &[
 
 #[derive(Debug, Clone)]
 pub enum InputPurpose {
-    EditSetting { key: &'static str },
+    EditSetting {
+        key: &'static str,
+    },
+    SearchSettings,
     SearchUsers,
+    ResetPassword {
+        user_id: String,
+        username: String,
+    },
     SearchGuilds,
-    RejectDiscovery { guild_id: String },
-    RemoveDiscovery { guild_id: String },
+    RejectDiscovery {
+        guild_id: String,
+    },
+    RemoveDiscovery {
+        guild_id: String,
+    },
+    BanGuildMember {
+        guild_id: String,
+        user_id: String,
+        username: String,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
-    RevokeUserSessions { user_id: String, username: String },
-    DeleteUser { user_id: String, username: String },
-    DeleteGuild { guild_id: String, name: String },
+    RevokeSingleSession {
+        user_id: String,
+        username: String,
+        session_id: String,
+    },
+    RevokeUserSessions {
+        user_id: String,
+        username: String,
+    },
+    ClearUserProfile {
+        user_id: String,
+        username: String,
+    },
+    DeleteUser {
+        user_id: String,
+        username: String,
+    },
+    DeleteGuild {
+        guild_id: String,
+        name: String,
+    },
+    TransferGuildOwnership {
+        guild_id: String,
+        guild_name: String,
+        new_owner_id: String,
+        new_owner_name: String,
+    },
+    KickGuildMember {
+        guild_id: String,
+        user_id: String,
+        username: String,
+    },
+    UnbanGuildUser {
+        guild_id: String,
+        user_id: String,
+        username: String,
+    },
+    RevokeGuildInvite {
+        guild_id: String,
+        code: String,
+    },
+    DeleteGuildChannel {
+        guild_id: String,
+        channel_id: String,
+        channel_name: String,
+    },
+    ResetSetting {
+        key: &'static str,
+        label: &'static str,
+    },
+    PurgeExpiredSessions,
+    PurgeExpiredInvites,
+    ResetEmojiCache,
     InstallUpdate,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumSelectModal {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub options: &'static [&'static str],
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+impl EnumSelectModal {
+    pub fn new(
+        key: &'static str,
+        label: &'static str,
+        description: &'static str,
+        options: &'static [&'static str],
+        current: Option<&str>,
+    ) -> Self {
+        let selected = current
+            .and_then(|cur| options.iter().position(|v| *v == cur))
+            .unwrap_or(0);
+        Self {
+            key,
+            label,
+            description,
+            options,
+            selected,
+            error: None,
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    pub fn move_down(&mut self) {
+        if self.selected + 1 < self.options.len() {
+            self.selected += 1;
+        }
+    }
+
+    pub fn selected_value(&self) -> Option<&'static str> {
+        self.options.get(self.selected).copied()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateUserModal {
+    pub username: String,
+    pub email: String,
+    pub password: String,
+    pub is_bot: bool,
+    pub is_staff: bool,
+    pub email_required: bool,
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+impl CreateUserModal {
+    pub const FIELD_COUNT: usize = 5;
+
+    pub fn new(email_required: bool) -> Self {
+        Self {
+            username: String::new(),
+            email: String::new(),
+            password: String::new(),
+            is_bot: false,
+            is_staff: false,
+            email_required,
+            selected: 0,
+            error: None,
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    pub fn move_down(&mut self) {
+        if self.selected + 1 < Self::FIELD_COUNT {
+            self.selected += 1;
+        }
+    }
+
+    pub fn is_text_field(&self) -> bool {
+        self.selected < 3
+    }
+
+    fn active_text_mut(&mut self) -> Option<&mut String> {
+        match self.selected {
+            0 => Some(&mut self.username),
+            1 => Some(&mut self.email),
+            2 => Some(&mut self.password),
+            _ => None,
+        }
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        if let Some(buf) = self.active_text_mut() {
+            buf.push(ch);
+            self.error = None;
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        if let Some(buf) = self.active_text_mut() {
+            buf.pop();
+            self.error = None;
+        }
+    }
+
+    pub fn clear_field(&mut self) {
+        if let Some(buf) = self.active_text_mut() {
+            buf.clear();
+            self.error = None;
+        }
+    }
+
+    pub fn toggle_current(&mut self) {
+        match self.selected {
+            3 => {
+                self.is_bot = !self.is_bot;
+                if self.is_bot {
+                    self.is_staff = false;
+                }
+                self.error = None;
+            }
+            4 if !self.is_bot => {
+                self.is_staff = !self.is_staff;
+                self.error = None;
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +247,7 @@ pub struct FlagsModal {
     pub username: String,
     pub flags: UserFlags,
     pub selected: usize,
+    pub error: Option<String>,
 }
 
 impl FlagsModal {
@@ -54,6 +257,7 @@ impl FlagsModal {
             username,
             flags,
             selected: 0,
+            error: None,
         }
     }
 
@@ -82,6 +286,7 @@ pub struct TextInputModal {
     pub nullable: bool,
     pub input: String,
     pub cursor_char: usize,
+    pub error: Option<String>,
 }
 
 impl TextInputModal {
@@ -100,6 +305,7 @@ impl TextInputModal {
             nullable,
             input: initial,
             cursor_char,
+            error: None,
         }
     }
 
@@ -114,6 +320,7 @@ impl TextInputModal {
         let byte_idx = self.byte_index_at_char(self.cursor_char);
         self.input.insert(byte_idx, ch);
         self.cursor_char += 1;
+        self.error = None;
     }
 
     pub fn backspace(&mut self) {
@@ -125,6 +332,7 @@ impl TextInputModal {
         let end = self.byte_index_at_char(self.cursor_char);
         self.input.replace_range(start..end, "");
         self.cursor_char = prev_char;
+        self.error = None;
     }
 
     pub fn delete(&mut self) {
@@ -135,6 +343,7 @@ impl TextInputModal {
         let start = self.byte_index_at_char(self.cursor_char);
         let end = self.byte_index_at_char(self.cursor_char + 1);
         self.input.replace_range(start..end, "");
+        self.error = None;
     }
 
     pub fn move_left(&mut self) {
@@ -159,6 +368,7 @@ impl TextInputModal {
     pub fn clear(&mut self) {
         self.input.clear();
         self.cursor_char = 0;
+        self.error = None;
     }
 }
 
@@ -166,6 +376,8 @@ impl TextInputModal {
 pub enum ModalState {
     Input(TextInputModal),
     Flags(FlagsModal),
+    EnumSelect(EnumSelectModal),
+    CreateUser(CreateUserModal),
     Confirm {
         action: ConfirmAction,
         title: String,
@@ -175,6 +387,7 @@ pub enum ModalState {
         title: String,
         lines: Vec<String>,
     },
+    Help,
 }
 
 #[cfg(test)]

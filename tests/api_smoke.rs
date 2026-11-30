@@ -491,3 +491,44 @@ async fn internal_metrics_endpoint_enforces_hmac_token_and_tracks_http_counts() 
     assert!(body["http_requests_total"].as_u64().is_some_and(|n| n >= 1));
     assert_eq!(body["ws_sessions"], 0);
 }
+
+#[tokio::test]
+async fn internal_admin_sync_endpoint_enforces_hmac_token() {
+    use rigel_server::services::admin::live_sync::{
+        INTERNAL_ADMIN_HEADER, INTERNAL_ADMIN_SYNC_PATH, admin_sync_token,
+    };
+
+    let base = spawn_test_server(RegistrationMode::Open, vec!["*".to_string()]).await;
+    let client = reqwest::Client::new();
+    let payload = r#"{"op":"close_user_sessions","user_id":"123456"}"#;
+
+    let unauth = client
+        .post(format!("{base}{INTERNAL_ADMIN_SYNC_PATH}"))
+        .header("content-type", "application/json")
+        .body(payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let wrong = client
+        .post(format!("{base}{INTERNAL_ADMIN_SYNC_PATH}"))
+        .header(INTERNAL_ADMIN_HEADER, "invalid-token")
+        .header("content-type", "application/json")
+        .body(payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+    let valid_token = admin_sync_token("test_secret_with_at_least_32_characters_for_hmac").unwrap();
+    let ok = client
+        .post(format!("{base}{INTERNAL_ADMIN_SYNC_PATH}"))
+        .header(INTERNAL_ADMIN_HEADER, valid_token)
+        .header("content-type", "application/json")
+        .body(payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::NO_CONTENT);
+}

@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sqlx::mysql::MySqlPool;
 
@@ -9,7 +9,62 @@ use crate::metrics::{
 };
 use crate::services::admin;
 
-pub const HISTORY_LEN: usize = 60;
+pub const HISTORY_LEN: usize = 300;
+
+#[derive(Clone)]
+pub struct MonitorPollConfig {
+    pub client: reqwest::Client,
+    pub metrics_url: String,
+    pub metrics_token: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MonitorSample {
+    pub sampled_at: Instant,
+    pub db_latency_us: Option<u64>,
+    pub live: Option<LiveMetricsSnapshot>,
+    pub hourly_messages: Option<[u64; 24]>,
+}
+
+pub async fn sample_once(
+    cfg: MonitorPollConfig,
+    db: MySqlPool,
+    include_hourly: bool,
+) -> MonitorSample {
+    let db_latency_us = admin::measure_db_latency_us(&db).await.ok();
+    let sampled_at = Instant::now();
+    let live = fetch_live_metrics(&cfg.client, &cfg.metrics_url, &cfg.metrics_token).await;
+    let hourly_messages = if include_hourly {
+        admin::fetch_hourly_message_counts(&db).await.ok()
+    } else {
+        None
+    };
+
+    MonitorSample {
+        sampled_at,
+        db_latency_us,
+        live,
+        hourly_messages,
+    }
+}
+
+async fn fetch_live_metrics(
+    client: &reqwest::Client,
+    metrics_url: &str,
+    metrics_token: &str,
+) -> Option<LiveMetricsSnapshot> {
+    let resp = client
+        .get(metrics_url)
+        .header(INTERNAL_METRICS_HEADER, metrics_token)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    serde_json::from_slice::<LiveMetricsSnapshot>(&bytes).ok()
+}
 
 pub struct MonitorState {
     client: reqwest::Client,
@@ -20,9 +75,12 @@ pub struct MonitorState {
     pub live: Option<LiveMetricsSnapshot>,
     prev_http_total: Option<u64>,
     prev_ws_events_total: Option<u64>,
+    prev_uptime_secs: Option<u64>,
+    last_sample_at: Option<Instant>,
     pub http_rps: VecDeque<u64>,
     pub ws_eps: VecDeque<u64>,
     pub db_latency_us: VecDeque<u64>,
+    pub cpu_peak_percent: f32,
     pub hourly_messages: [u64; 24],
     tick_counter: u64,
 }
@@ -45,54 +103,114 @@ impl MonitorState {
             live: None,
             prev_http_total: None,
             prev_ws_events_total: None,
-            http_rps: VecDeque::from(vec![0; HISTORY_LEN]),
-            ws_eps: VecDeque::from(vec![0; HISTORY_LEN]),
-            db_latency_us: VecDeque::from(vec![0; HISTORY_LEN]),
+            prev_uptime_secs: None,
+            last_sample_at: None,
+            http_rps: VecDeque::with_capacity(HISTORY_LEN),
+            ws_eps: VecDeque::with_capacity(HISTORY_LEN),
+            db_latency_us: VecDeque::with_capacity(HISTORY_LEN),
+            cpu_peak_percent: 0.0,
             hourly_messages: [0; 24],
             tick_counter: 0,
         }
     }
 
-    pub async fn sample(&mut self, db: &MySqlPool) -> bool {
-        if self.paused {
-            return false;
+    pub fn toggle_pause(&mut self) -> bool {
+        self.paused = !self.paused;
+        if !self.paused {
+            self.reset_rate_baseline();
         }
+        self.paused
+    }
 
-        if let Ok(us) = admin::measure_db_latency_us(db).await {
+    fn reset_rate_baseline(&mut self) {
+        self.prev_http_total = None;
+        self.prev_ws_events_total = None;
+        self.prev_uptime_secs = None;
+        self.last_sample_at = None;
+    }
+
+    pub fn poll_config(&self) -> MonitorPollConfig {
+        MonitorPollConfig {
+            client: self.client.clone(),
+            metrics_url: self.metrics_url.clone(),
+            metrics_token: self.metrics_token.clone(),
+        }
+    }
+
+    pub fn next_should_fetch_hourly(&mut self) -> bool {
+        let fetch = self.tick_counter.is_multiple_of(10);
+        self.tick_counter = self.tick_counter.saturating_add(1);
+        fetch
+    }
+
+    pub fn apply_sample(&mut self, sample: MonitorSample) {
+        if self.paused {
+            return;
+        }
+        if let Some(us) = sample.db_latency_us {
             push_bounded(&mut self.db_latency_us, us);
         }
+        self.record_live_sample(sample.live, sample.sampled_at);
+        if let Some(buckets) = sample.hourly_messages {
+            self.hourly_messages = buckets;
+        }
+    }
 
-        match self.fetch_live_metrics().await {
+    fn record_live_sample(&mut self, snap_opt: Option<LiveMetricsSnapshot>, now: Instant) {
+        match snap_opt {
             Some(snap) => {
-                let rps = self
-                    .prev_http_total
-                    .map_or(0, |prev| snap.http_requests_total.saturating_sub(prev));
-                let eps = self.prev_ws_events_total.map_or(0, |prev| {
-                    snap.ws_events_dispatched_total.saturating_sub(prev)
-                });
+                if let Some(cpu) = snap.cpu_percent {
+                    self.cpu_peak_percent = self.cpu_peak_percent.max(cpu);
+                }
+
+                let restarted = self
+                    .prev_uptime_secs
+                    .is_some_and(|prev_up| snap.uptime_secs < prev_up)
+                    || self
+                        .prev_http_total
+                        .is_some_and(|prev_http| snap.http_requests_total < prev_http)
+                    || self
+                        .prev_ws_events_total
+                        .is_some_and(|prev_ws| snap.ws_events_dispatched_total < prev_ws);
+
+                if restarted {
+                    push_bounded(&mut self.http_rps, 0);
+                    push_bounded(&mut self.ws_eps, 0);
+                } else if let (Some(prev_http), Some(prev_ws), Some(prev_at)) = (
+                    self.prev_http_total,
+                    self.prev_ws_events_total,
+                    self.last_sample_at,
+                ) {
+                    let dt = now
+                        .saturating_duration_since(prev_at)
+                        .as_secs_f64()
+                        .max(0.25);
+                    let rps = (snap.http_requests_total.saturating_sub(prev_http) as f64 / dt)
+                        .round() as u64;
+                    let eps = (snap.ws_events_dispatched_total.saturating_sub(prev_ws) as f64 / dt)
+                        .round() as u64;
+                    push_bounded(&mut self.http_rps, rps);
+                    push_bounded(&mut self.ws_eps, eps);
+                } else {
+                    push_bounded(&mut self.http_rps, 0);
+                    push_bounded(&mut self.ws_eps, 0);
+                }
+
                 self.prev_http_total = Some(snap.http_requests_total);
                 self.prev_ws_events_total = Some(snap.ws_events_dispatched_total);
-                push_bounded(&mut self.http_rps, rps);
-                push_bounded(&mut self.ws_eps, eps);
+                self.prev_uptime_secs = Some(snap.uptime_secs);
+                self.last_sample_at = Some(now);
                 self.server_online = true;
                 self.live = Some(snap);
             }
             None => {
                 self.server_online = false;
                 self.live = None;
-                self.prev_http_total = None;
-                self.prev_ws_events_total = None;
+                self.reset_rate_baseline();
                 push_bounded(&mut self.http_rps, 0);
                 push_bounded(&mut self.ws_eps, 0);
             }
         }
-
-        let refresh_heavy = self.tick_counter.is_multiple_of(10);
-        self.tick_counter = self.tick_counter.saturating_add(1);
-        if refresh_heavy && let Ok(buckets) = admin::fetch_hourly_message_counts(db).await {
-            self.hourly_messages = buckets;
-        }
-        refresh_heavy
     }
 
     pub async fn force_refresh_hourly(&mut self, db: &MySqlPool) {
@@ -101,19 +219,18 @@ impl MonitorState {
         }
     }
 
-    async fn fetch_live_metrics(&self) -> Option<LiveMetricsSnapshot> {
-        let resp = self
-            .client
-            .get(&self.metrics_url)
-            .header(INTERNAL_METRICS_HEADER, &self.metrics_token)
-            .send()
-            .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
+    pub fn sparkline_data(series: &VecDeque<u64>, width: usize) -> Vec<u64> {
+        if width == 0 {
+            return Vec::new();
         }
-        let bytes = resp.bytes().await.ok()?;
-        serde_json::from_slice::<LiveMetricsSnapshot>(&bytes).ok()
+        let len = series.len();
+        if len >= width {
+            series.iter().skip(len - width).copied().collect()
+        } else {
+            let mut out = vec![0u64; width - len];
+            out.extend(series.iter().copied());
+            out
+        }
     }
 
     pub fn last_u64(series: &VecDeque<u64>) -> u64 {
@@ -125,9 +242,11 @@ impl MonitorState {
     }
 
     pub fn avg_f64(series: &VecDeque<u64>) -> f64 {
-        let non_zero_or_all = series.len().max(1);
+        if series.is_empty() {
+            return 0.0;
+        }
         let sum: u64 = series.iter().copied().sum();
-        sum as f64 / non_zero_or_all as f64
+        sum as f64 / series.len() as f64
     }
 }
 
@@ -156,6 +275,23 @@ pub fn format_uptime(secs: u64) -> String {
 mod tests {
     use super::*;
 
+    fn mk_snap(uptime: u64, http: u64, ws: u64, cpu: Option<f32>) -> LiveMetricsSnapshot {
+        LiveMetricsSnapshot {
+            uptime_secs: uptime,
+            http_requests_total: http,
+            http_errors_total: 0,
+            http_rate_limited_total: 0,
+            ws_sessions: 1,
+            ws_online_users: 1,
+            ws_events_dispatched_total: ws,
+            db_pool_size: 2,
+            db_pool_idle: 2,
+            db_pool_max: 16,
+            memory_rss_bytes: None,
+            cpu_percent: cpu,
+        }
+    }
+
     #[test]
     fn formats_uptime_and_bounds_ring_buffer() {
         assert_eq!(format_uptime(65), "01m 05s");
@@ -163,11 +299,52 @@ mod tests {
         assert_eq!(format_uptime(90_061), "1d 01h 01m 01s");
 
         let mut q = VecDeque::new();
-        for i in 0..100 {
+        for i in 0..(HISTORY_LEN as u64 + 40) {
             push_bounded(&mut q, i);
         }
         assert_eq!(q.len(), HISTORY_LEN);
         assert_eq!(q.front().copied(), Some(40));
-        assert_eq!(q.back().copied(), Some(99));
+        assert_eq!(q.back().copied(), Some(HISTORY_LEN as u64 + 39));
+    }
+
+    #[test]
+    fn sparkline_data_right_aligns_and_rates_reset_across_pause() {
+        let mut series = VecDeque::new();
+        series.push_back(5);
+        series.push_back(9);
+        assert_eq!(
+            MonitorState::sparkline_data(&series, 5),
+            vec![0, 0, 0, 5, 9]
+        );
+        assert_eq!(MonitorState::sparkline_data(&series, 1), vec![9]);
+
+        let cfg = AppConfig {
+            host: "127.0.0.1".into(),
+            port: 3000,
+            public_http_url: String::new(),
+            public_ws_url: String::new(),
+            cors_allowed_origins: vec![],
+            database_url: String::new(),
+            db_max_connections: 1,
+            auth_secret: "secret".into(),
+        };
+        let mut m = MonitorState::new(&cfg);
+        let t0 = Instant::now();
+        m.record_live_sample(Some(mk_snap(10, 100, 50, Some(12.5))), t0);
+        m.record_live_sample(
+            Some(mk_snap(12, 120, 60, Some(25.0))),
+            t0 + Duration::from_secs(2),
+        );
+        assert_eq!(m.http_rps.back().copied(), Some(10));
+        assert_eq!(m.ws_eps.back().copied(), Some(5));
+        assert_eq!(m.cpu_peak_percent, 25.0);
+
+        assert!(m.toggle_pause());
+        assert!(!m.toggle_pause());
+        m.record_live_sample(
+            Some(mk_snap(42, 999, 500, None)),
+            t0 + Duration::from_secs(32),
+        );
+        assert_eq!(m.http_rps.back().copied(), Some(0));
     }
 }

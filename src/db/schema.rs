@@ -324,6 +324,7 @@ pub(super) async fn apply(pool: &MySqlPool) -> Result<(), sqlx::Error> {
             reference_type TINYINT UNSIGNED DEFAULT NULL,
             content TEXT DEFAULT NULL,
             INDEX idx_messages_channel_ts (channel_id, timestamp),
+            INDEX idx_messages_timestamp (timestamp),
             INDEX idx_messages_channel_idnum (channel_id, id_num),
             INDEX idx_messages_ref_id (referenced_message_id),
             FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE,
