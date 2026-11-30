@@ -29,8 +29,8 @@ async fn main() {
             user,
             system,
             dir,
-            start,
-        }) => run_startup(user, system, dir, start),
+            now,
+        }) => run_startup(user, system, dir, now),
         Some(Command::Unstartup { user, system }) => run_unstartup(user, system),
         Some(Command::Update {
             check,
@@ -109,9 +109,9 @@ async fn run_tui() {
     }
 }
 
-fn run_startup(user: bool, system: bool, dir: Option<std::path::PathBuf>, start: bool) {
+fn run_startup(user: bool, system: bool, dir: Option<std::path::PathBuf>, now: bool) {
     let scope = startup_service::ScopeChoice::from_flags(user, system);
-    match startup_service::install_startup(scope, dir, start) {
+    match startup_service::install_startup(scope, dir, now) {
         Ok(outcome) => {
             println!("{}", outcome.summary);
             for note in outcome.notes {

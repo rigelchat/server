@@ -1,6 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android"
+))]
 use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,9 +86,18 @@ pub fn install_startup(
     {
         install_windows(scope, &exe_str, &work_str, &work_dir, start, notes)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "android")]
     {
-        let _ = (scope, exe_str, work_str, start, notes);
+        install_termux(scope, &exe_str, &work_str, &work_dir, start, notes)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    )))]
+    {
+        let _ = (scope, exe_str, work_str, work_dir, start, notes);
         Err(
             "Automatic startup configuration is not supported on this operating system."
                 .to_string(),
@@ -104,7 +118,16 @@ pub fn uninstall_startup(scope: ScopeChoice) -> Result<StartupOutcome, String> {
     {
         uninstall_windows(scope)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        uninstall_termux(scope)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    )))]
     {
         let _ = scope;
         Err(
@@ -138,7 +161,12 @@ fn validate_clean_path(label: &str, path: &Path) -> Result<String, String> {
     Ok(text.to_string())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android"
+))]
 fn run_command(program: &str, args: &[&str]) -> Result<String, String> {
     let output = Command::new(program).args(args).output().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -694,6 +722,153 @@ fn uninstall_windows(_choice: ScopeChoice) -> Result<StartupOutcome, String> {
     })
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn shell_single_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn render_termux_boot_script(
+    sh_path: &str,
+    exe_path: &str,
+    work_dir: &str,
+    log_path: &str,
+) -> String {
+    let wd = shell_single_quote(work_dir);
+    let exe = shell_single_quote(exe_path);
+    let log = shell_single_quote(log_path);
+
+    format!(
+        "#!{sh_path}\n\
+         if command -v termux-wake-lock >/dev/null 2>&1; then\n\
+             termux-wake-lock\n\
+         fi\n\
+         cd {wd} || exit 1\n\
+         nohup {exe} >> {log} 2>&1 </dev/null &\n"
+    )
+}
+
+#[cfg(target_os = "android")]
+fn termux_sh_path() -> String {
+    let prefix = std::env::var("PREFIX")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .unwrap_or_else(|| "/data/data/com.termux/files/usr".to_string());
+    format!("{prefix}/bin/sh")
+}
+
+#[cfg(target_os = "android")]
+fn termux_boot_script_path() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "Unable to determine HOME directory on Termux.".to_string())?;
+    Ok(home.join(".termux/boot/rigel-server.sh"))
+}
+
+#[cfg(target_os = "android")]
+fn install_termux(
+    choice: ScopeChoice,
+    exe_str: &str,
+    work_str: &str,
+    work_dir: &Path,
+    start: bool,
+    mut notes: Vec<String>,
+) -> Result<StartupOutcome, String> {
+    if choice == ScopeChoice::System {
+        return Err(
+            "System-wide boot services are not supported on Android/Termux. Run without --system (or pass --user)."
+                .to_string(),
+        );
+    }
+
+    let script_path = termux_boot_script_path()?;
+    if let Some(parent) = script_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Failed to create '{}': {err}", parent.display()))?;
+    }
+
+    let sh_path = termux_sh_path();
+    let log_path = work_dir.join("rigel-server.log");
+    let log_str = validate_clean_path("log path", &log_path)?;
+    let script = render_termux_boot_script(&sh_path, exe_str, work_str, &log_str);
+
+    fs::write(&script_path, script)
+        .map_err(|err| format!("Failed to write '{}': {err}", script_path.display()))?;
+
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).map_err(|err| {
+            format!(
+                "Failed to set executable permissions on '{}': {err}",
+                script_path.display()
+            )
+        })?;
+    }
+
+    let script_str = script_path.to_string_lossy().into_owned();
+    if start {
+        run_command(&sh_path, &[&script_str])?;
+    } else {
+        notes.push(format!("Start it now with: sh {script_str}"));
+    }
+    notes.push(format!("Logs will be written to: {log_str}"));
+    notes.push(
+        "Requires the Termux:Boot app (open it once and disable Android battery optimization for Termux & Termux:Boot)."
+            .to_string(),
+    );
+
+    Ok(StartupOutcome {
+        summary: format!(
+            "Registered Termux:Boot startup script at {}.",
+            script_path.display()
+        ),
+        notes,
+    })
+}
+
+#[cfg(target_os = "android")]
+fn uninstall_termux(choice: ScopeChoice) -> Result<StartupOutcome, String> {
+    if choice == ScopeChoice::System {
+        return Err(
+            "System-wide boot services are not supported on Android/Termux. Run without --system."
+                .to_string(),
+        );
+    }
+
+    let script_path = termux_boot_script_path()?;
+    if !script_path.exists() {
+        return Err(format!(
+            "No Termux:Boot startup script found at {}.",
+            script_path.display()
+        ));
+    }
+
+    fs::remove_file(&script_path)
+        .map_err(|err| format!("Failed to remove '{}': {err}", script_path.display()))?;
+
+    Ok(StartupOutcome {
+        summary: format!(
+            "Removed Termux:Boot startup script {}.",
+            script_path.display()
+        ),
+        notes: vec![
+            "If rigel-server is still running in the background, stop it with: pkill -x rigel-server"
+                .to_string(),
+        ],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,6 +923,20 @@ mod tests {
 
         let bom = encode_utf16le_with_bom("A");
         assert_eq!(bom, vec![0xFF, 0xFE, b'A', 0x00]);
+    }
+
+    #[test]
+    fn renders_termux_boot_script_with_safe_shell_quoting() {
+        let script = render_termux_boot_script(
+            "/data/data/com.termux/files/usr/bin/sh",
+            "/data/data/com.termux/files/home/o'brien/rigel-server",
+            "/data/data/com.termux/files/home/o'brien",
+            "/data/data/com.termux/files/home/o'brien/rigel-server.log",
+        );
+        assert!(script.starts_with("#!/data/data/com.termux/files/usr/bin/sh\n"));
+        assert!(script.contains("termux-wake-lock"));
+        assert!(script.contains("'\\''"));
+        assert!(script.contains("nohup "));
     }
 
     #[test]

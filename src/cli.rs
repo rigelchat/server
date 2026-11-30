@@ -48,7 +48,7 @@ pub enum Command {
         dir: Option<PathBuf>,
         /// Also start the service immediately after registering it
         #[arg(long)]
-        start: bool,
+        now: bool,
     },
     /// Remove the automatic boot startup configuration for Rigel Server
     Unstartup {
@@ -123,7 +123,7 @@ mod tests {
                 "--user",
                 "--dir",
                 "/opt/rigel",
-                "--start",
+                "--now",
             ])
             .expect("startup subcommand should parse");
         assert!(matches!(
@@ -132,7 +132,7 @@ mod tests {
                 user: true,
                 system: false,
                 dir: Some(_),
-                start: true,
+                now: true,
             })
         ));
 
