@@ -19,5 +19,5 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn index() -> Html<&'static str> {
-    Html(include_str!("../../static/index.html"))
+    Html(include_str!("../../assets/index.html"))
 }

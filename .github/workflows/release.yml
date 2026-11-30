@@ -1,6 +1,6 @@
 name: Release
 
-# Trigger on SemVer tags (glob syntax, not regex: e.g., v1.0.0, v1.2.3-rc.1)
+# Trigger on SemVer tags (glob syntax, not regex: e.g., v1.0.0, v1.2.3-alpha.1)
 on:
   push:
     tags:
@@ -113,7 +113,7 @@ jobs:
           tar: unix
           zip: windows
           checksum: sha256
-          include: README.md,INSTALL.md,LICENSE,.env.example,static/avatars
+          include: LICENSE,.env.example,static
           token: ${{ secrets.GITHUB_TOKEN }}
 
   # --------------------------------------------------------------------------
