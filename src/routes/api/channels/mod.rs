@@ -6,6 +6,7 @@ use axum::{
     body::Bytes,
     extract::{Path, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
     routing::{get, post, put},
 };
 
@@ -20,7 +21,7 @@ use crate::models::rest::forums::{
 };
 use crate::models::rest::invites::CreateInviteRequest;
 use crate::models::thread::ChannelOrThreadResponse;
-use crate::services::{channel, invite_service};
+use crate::services::{channel, invite_service, typing_service};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -40,6 +41,7 @@ pub fn router() -> Router<AppState> {
             put(update_forum_tag).delete(delete_forum_tag),
         )
         .route("/{id}/post-data", post(get_forum_post_data))
+        .route("/{id}/typing", post(indicate_typing))
         .merge(threads::router())
         .nest("/{id}/messages", messages::router())
         .route(
@@ -244,4 +246,24 @@ async fn create_channel_invite(
     )
     .await?;
     Ok(Json(invite))
+}
+
+async fn indicate_typing(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    features: FluxerFeatures,
+    Path(channel_id): Path<String>,
+) -> Result<Response, AppError> {
+    let cooldown = typing_service::indicate_typing(
+        &state,
+        &channel_id,
+        &auth.user_id,
+        features.has_channel_threads(auth.is_bot),
+        auth.is_bot,
+    )
+    .await?;
+    Ok(match cooldown {
+        Some(body) => Json(body).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
 }

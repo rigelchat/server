@@ -314,6 +314,9 @@ pub async fn broadcast_presence_with_user(
     let mut serialized_by_guild: HashMap<String, String> = HashMap::with_capacity(guild_ids.len());
 
     for (peer, shared_guilds) in peers {
+        if peer.ignores_event(events::PRESENCE_UPDATE) {
+            continue;
+        }
         for guild_id in shared_guilds {
             let data_json = match serialized_by_guild.entry(guild_id) {
                 Entry::Occupied(entry) => entry.into_mut(),

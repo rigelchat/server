@@ -51,7 +51,11 @@ pub struct IdentifyPayload {
     pub token: String,
     pub properties: serde_json::Value,
     pub presence: Option<IdentifyPresence>,
+    #[serde(default)]
+    pub ignored_events: Option<Vec<String>>,
     pub flags: Option<u32>,
+    #[serde(default)]
+    pub initial_guild_id: Option<serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -70,5 +74,32 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(hb, r#"{"op":11}"#);
+    }
+
+    #[test]
+    fn identify_payload_parses_ignored_events_and_initial_guild_id() {
+        let json = r#"{
+            "token": "tok",
+            "properties": {"os":"Linux"},
+            "ignored_events": ["TYPING_START"],
+            "flags": 4,
+            "initial_guild_id": "1189375284394692608"
+        }"#;
+        let payload: IdentifyPayload = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            payload.ignored_events.as_deref(),
+            Some(&["TYPING_START".to_string()][..])
+        );
+        assert_eq!(
+            payload.initial_guild_id.as_ref().and_then(|v| v.as_str()),
+            Some("1189375284394692608")
+        );
+
+        let bad_ignored = r#"{
+            "token": "tok",
+            "properties": {"os":"Linux"},
+            "ignored_events": [123]
+        }"#;
+        assert!(serde_json::from_str::<IdentifyPayload>(bad_ignored).is_err());
     }
 }

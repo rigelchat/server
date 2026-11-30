@@ -429,6 +429,11 @@ pub async fn handle(session_id: &str, state: &AppState, payload: LazyRequestPayl
                     session.set_guild_active(&guild_id, active);
                 }
             }
+            LazyListAction::SetGuildTyping { guild_id, enabled } => {
+                if session.has_guild(&guild_id) {
+                    session.set_guild_typing(&guild_id, enabled);
+                }
+            }
             LazyListAction::SubscribeThreads { guild_id, enabled } => {
                 if can_use_threads && session.has_guild(&guild_id) {
                     session.set_thread_subscription(&guild_id, enabled);

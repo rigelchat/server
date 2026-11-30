@@ -162,3 +162,19 @@ bitflags! {
         const IS_THREAD = 1 << 1;
     }
 }
+
+bitflags! {
+    /// See: https://docs.fluxer.app/http-api/guilds/#disabled-guild-operations
+    #[allow(dead_code)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct GuildOperations: u8 {
+        const PUSH_NOTIFICATIONS = 1 << 0;
+        const EVERYONE_MENTIONS = 1 << 1;
+        const TYPING_EVENTS = 1 << 2;
+        const INSTANT_INVITES = 1 << 3;
+        const SEND_MESSAGE = 1 << 4;
+        const REACTIONS = 1 << 5;
+        const MEMBER_LIST_UPDATES = 1 << 6;
+    }
+}

@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, watch};
 use crate::constants::flags::SessionFlags;
 use crate::constants::gateway::{
     GATEWAY_MAX_EVENTS_PER_WINDOW, GATEWAY_MAX_EXPENSIVE_OPS_PER_WINDOW,
-    GATEWAY_PRE_AUTH_MAX_EVENTS, GATEWAY_RATE_LIMIT_WINDOW_SECS, Opcode, close_codes,
+    GATEWAY_PRE_AUTH_MAX_EVENTS, GATEWAY_RATE_LIMIT_WINDOW_SECS, Opcode, close_codes, events,
 };
 use crate::constants::user::PresenceStatus;
 use crate::gateway::hub::now_millis;
@@ -25,7 +25,9 @@ struct SessionState {
     afk: bool,
     mobile: bool,
     guilds: HashSet<String>,
-    active_guilds: HashSet<String>,
+    ignored_events: HashSet<String>,
+    guild_active_overrides: HashMap<String, bool>,
+    guild_typing_overrides: HashMap<String, bool>,
     thread_subscriptions: HashSet<String>,
     thread_member_lists: HashMap<String, Vec<String>>,
     member_list_subscriptions: HashMap<String, (String, [i64; 2])>,
@@ -121,7 +123,9 @@ impl GatewaySession {
                 afk: false,
                 mobile: false,
                 guilds: HashSet::new(),
-                active_guilds: HashSet::new(),
+                ignored_events: HashSet::new(),
+                guild_active_overrides: HashMap::new(),
+                guild_typing_overrides: HashMap::new(),
                 thread_subscriptions: HashSet::new(),
                 thread_member_lists: HashMap::new(),
                 member_list_subscriptions: HashMap::new(),
@@ -210,7 +214,8 @@ impl GatewaySession {
     pub fn remove_guild(&self, guild_id: &str) {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.guilds.remove(guild_id);
-        st.active_guilds.remove(guild_id);
+        st.guild_active_overrides.remove(guild_id);
+        st.guild_typing_overrides.remove(guild_id);
         st.thread_subscriptions.remove(guild_id);
         st.thread_member_lists.remove(guild_id);
     }
@@ -225,14 +230,105 @@ impl GatewaySession {
             || SessionFlags::from_bits_truncate(st.flags).contains(SessionFlags::CHANNEL_THREADS)
     }
 
+    pub fn ignores_event(&self, event_name: &str) -> bool {
+        if event_name == events::READY {
+            return false;
+        }
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ignored_events
+            .contains(event_name)
+    }
+
     pub fn set_guild_active(&self, guild_id: &str, active: bool) {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if active {
-            st.active_guilds.insert(guild_id.to_string());
-        } else {
-            st.active_guilds.remove(guild_id);
+        st.guild_active_overrides
+            .insert(guild_id.to_string(), active);
+        if !active {
             st.thread_subscriptions.remove(guild_id);
         }
+    }
+
+    pub fn set_guild_typing(&self, guild_id: &str, enabled: bool) {
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .guild_typing_overrides
+            .insert(guild_id.to_string(), enabled);
+    }
+
+    pub fn typing_override(&self, guild_id: &str) -> Option<bool> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .guild_typing_overrides
+            .get(guild_id)
+            .copied()
+    }
+
+    pub fn needs_guild_size_for_typing(&self, guild_id: &str) -> bool {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        !st.is_bot
+            && !st.ignored_events.contains(events::TYPING_START)
+            && !st.guild_typing_overrides.contains_key(guild_id)
+            && !st.guild_active_overrides.contains_key(guild_id)
+    }
+
+    pub fn receives_guild_typing(&self, guild_id: &str, is_large_guild: bool) -> bool {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if st.ignored_events.contains(events::TYPING_START) {
+            return false;
+        }
+        if st.is_bot {
+            return true;
+        }
+        if let Some(&typing) = st.guild_typing_overrides.get(guild_id) {
+            return typing;
+        }
+        match st.guild_active_overrides.get(guild_id).copied() {
+            Some(active) => active,
+            None => !is_large_guild,
+        }
+    }
+
+    pub fn receives_thread_typing(
+        &self,
+        guild_id: &str,
+        thread_id: &str,
+        is_thread_member: bool,
+    ) -> bool {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if st.ignored_events.contains(events::TYPING_START) {
+            return false;
+        }
+        if st.is_bot {
+            return true;
+        }
+        if !SessionFlags::from_bits_truncate(st.flags).contains(SessionFlags::CHANNEL_THREADS) {
+            return false;
+        }
+        if st.guild_typing_overrides.get(guild_id) == Some(&false) {
+            return false;
+        }
+        if is_thread_member {
+            return true;
+        }
+        if st
+            .thread_member_lists
+            .get(guild_id)
+            .is_some_and(|ids| ids.iter().any(|id| id == thread_id))
+        {
+            return true;
+        }
+        let has_threads_sub = st.thread_subscriptions.contains(guild_id);
+        let is_guild_active = st
+            .guild_active_overrides
+            .get(guild_id)
+            .copied()
+            .unwrap_or(false)
+            || st.guild_typing_overrides.get(guild_id) == Some(&true);
+        has_threads_sub && is_guild_active
     }
 
     pub fn set_thread_subscription(&self, guild_id: &str, enabled: bool) {
@@ -285,6 +381,7 @@ impl GatewaySession {
         afk: bool,
         mobile: bool,
         guilds: HashSet<String>,
+        ignored_events: HashSet<String>,
     ) {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.user_id = Some(user_id);
@@ -295,6 +392,7 @@ impl GatewaySession {
         st.afk = afk;
         st.mobile = mobile;
         st.guilds = guilds;
+        st.ignored_events = ignored_events;
     }
 
     pub fn update_presence(
@@ -379,6 +477,9 @@ impl GatewaySession {
     }
 
     pub fn dispatch<T: Serialize>(&self, event_name: &str, data: T) {
+        if self.ignores_event(event_name) {
+            return;
+        }
         let value = match serde_json::to_value(data) {
             Ok(v) => v,
             Err(err) => {
@@ -468,5 +569,71 @@ mod tests {
 
         let next_window = 1_000 + GATEWAY_RATE_LIMIT_WINDOW_SECS * 1000;
         assert!(rl.check(next_window, true, true));
+    }
+
+    #[test]
+    fn typing_subscription_filtering_handles_ignored_events_active_overrides_and_threads() {
+        let (tx, _rx) = mpsc::channel(8);
+        let session = GatewaySession::new("s1".into(), tx);
+        let guilds = HashSet::from(["g1".to_string()]);
+        session.set_authenticated(
+            "u1".into(),
+            "a1".into(),
+            false,
+            SessionFlags::CHANNEL_THREADS.bits(),
+            PresenceStatus::Online,
+            false,
+            false,
+            guilds,
+            HashSet::new(),
+        );
+
+        assert!(session.receives_guild_typing("g1", false));
+        assert!(!session.receives_guild_typing("g1", true));
+        assert!(session.needs_guild_size_for_typing("g1"));
+
+        session.set_guild_active("g1", true);
+        assert!(!session.needs_guild_size_for_typing("g1"));
+        assert!(session.receives_guild_typing("g1", true));
+
+        session.set_guild_typing("g1", false);
+        assert!(!session.receives_guild_typing("g1", false));
+        assert!(!session.receives_thread_typing("g1", "t1", true));
+
+        session.set_guild_typing("g1", true);
+        session.set_guild_active("g1", false);
+        assert!(session.receives_guild_typing("g1", true));
+        assert!(!session.receives_thread_typing("g1", "t1", false));
+
+        session.set_thread_subscription("g1", true);
+        assert!(session.receives_thread_typing("g1", "t1", false));
+
+        session.set_thread_subscription("g1", false);
+        session.set_thread_member_lists("g1", vec!["t1".to_string()]);
+        assert!(session.receives_thread_typing("g1", "t1", false));
+        assert!(!session.receives_thread_typing("g1", "t2", false));
+        assert!(session.receives_thread_typing("g1", "t2", true));
+
+        let (tx2, mut rx2) = mpsc::channel(8);
+        let ignoring = GatewaySession::new("s2".into(), tx2);
+        ignoring.set_authenticated(
+            "u2".into(),
+            "a2".into(),
+            true,
+            0,
+            PresenceStatus::Online,
+            false,
+            false,
+            HashSet::from(["g1".to_string()]),
+            HashSet::from([events::TYPING_START.to_string()]),
+        );
+        assert!(ignoring.ignores_event(events::TYPING_START));
+        assert!(!ignoring.ignores_event(events::READY));
+        assert!(!ignoring.receives_guild_typing("g1", false));
+        assert!(!ignoring.receives_thread_typing("g1", "t1", true));
+        ignoring.dispatch(events::TYPING_START, serde_json::json!({"channel_id": "1"}));
+        assert!(rx2.try_recv().is_err());
+        ignoring.dispatch(events::READY, serde_json::json!({"ok": true}));
+        assert!(rx2.try_recv().is_ok());
     }
 }

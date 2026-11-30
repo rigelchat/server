@@ -442,15 +442,15 @@ pub async fn filter_visible_channels(
     ))
 }
 
-pub async fn filter_sessions_for_channel_with_ctx(
+pub async fn compute_sessions_channel_permissions_with_ctx(
     state: &AppState,
     guild_id: &str,
     channel_id: &str,
     ctx: Option<&ChannelPermissionContext>,
-) -> Vec<Arc<GatewaySession>> {
-    let sessions = state.hub.sessions_for_guild(guild_id);
+    sessions: &[Arc<GatewaySession>],
+) -> HashMap<String, PermissionFlags> {
     if sessions.is_empty() {
-        return sessions;
+        return HashMap::new();
     }
 
     let owned_ctx;
@@ -465,10 +465,10 @@ pub async fn filter_sessions_for_channel_with_ctx(
             .await
             {
                 Ok(Some(id)) => id,
-                Ok(None) => return Vec::new(),
+                Ok(None) => return HashMap::new(),
                 Err(err) => {
                     error!(error = %err, guild_id = %guild_id, "Failed to load guild owner for channel dispatch");
-                    return Vec::new();
+                    return HashMap::new();
                 }
             };
 
@@ -482,7 +482,7 @@ pub async fn filter_sessions_for_channel_with_ctx(
                 Ok(r) => r,
                 Err(err) => {
                     error!(error = %err, guild_id = %guild_id, "Failed to load guild roles for channel dispatch");
-                    return Vec::new();
+                    return HashMap::new();
                 }
             };
 
@@ -496,7 +496,7 @@ pub async fn filter_sessions_for_channel_with_ctx(
                 Ok(rows) => rows.into_iter().map(PermissionOverwrite::from).collect(),
                 Err(err) => {
                     error!(error = %err, channel_id = %channel_id, "Failed to load channel overwrites for channel dispatch");
-                    return Vec::new();
+                    return HashMap::new();
                 }
             };
 
@@ -518,7 +518,7 @@ pub async fn filter_sessions_for_channel_with_ctx(
         .collect();
 
     let mut roles_by_user: HashMap<String, Vec<String>> = HashMap::new();
-    if !user_ids.is_empty() {
+    for chunk in user_ids.chunks(500) {
         let mut qb = QueryBuilder::<MySql>::new(
             "SELECT user_id, role_id FROM guild_member_roles WHERE guild_id = ",
         );
@@ -527,7 +527,7 @@ pub async fn filter_sessions_for_channel_with_ctx(
         qb.push_bind(guild_id);
         qb.push(" AND user_id IN (");
         let mut sep = qb.separated(", ");
-        for uid in &user_ids {
+        for uid in chunk {
             sep.push_bind(uid);
         }
         qb.push(")");
@@ -536,7 +536,7 @@ pub async fn filter_sessions_for_channel_with_ctx(
             Ok(rows) => rows,
             Err(err) => {
                 error!(error = %err, guild_id = %guild_id, "Failed to load member roles for channel dispatch");
-                return Vec::new();
+                return HashMap::new();
             }
         };
 
@@ -545,22 +545,44 @@ pub async fn filter_sessions_for_channel_with_ctx(
         }
     }
 
-    let mut can_view: HashMap<String, bool> = HashMap::with_capacity(user_ids.len() + 1);
-    can_view.insert(ctx.owner_id.clone(), true);
+    let mut perms_by_user: HashMap<String, PermissionFlags> =
+        HashMap::with_capacity(user_ids.len() + 1);
+    perms_by_user.insert(ctx.owner_id.clone(), PermissionFlags::all());
     for uid in user_ids {
         let member_roles = roles_by_user.get(&uid).map(Vec::as_slice).unwrap_or(&[]);
         let base =
             compute_base_permissions(&ctx.owner_id, guild_id, &uid, &ctx.roles, member_roles);
         let ch_perms =
             compute_channel_permissions(base, guild_id, &uid, member_roles, &ctx.overwrites);
-        can_view.insert(uid, ch_perms.contains(PermissionFlags::VIEW_CHANNEL));
+        perms_by_user.insert(uid, ch_perms);
     }
+
+    perms_by_user
+}
+
+pub async fn filter_sessions_for_channel_with_ctx(
+    state: &AppState,
+    guild_id: &str,
+    channel_id: &str,
+    ctx: Option<&ChannelPermissionContext>,
+) -> Vec<Arc<GatewaySession>> {
+    let sessions = state.hub.sessions_for_guild(guild_id);
+    if sessions.is_empty() {
+        return sessions;
+    }
+
+    let perms_by_user =
+        compute_sessions_channel_permissions_with_ctx(state, guild_id, channel_id, ctx, &sessions)
+            .await;
 
     sessions
         .into_iter()
         .filter(|s| {
-            s.user_id()
-                .is_some_and(|uid| can_view.get(&uid).copied().unwrap_or(false))
+            s.user_id().is_some_and(|uid| {
+                perms_by_user
+                    .get(&uid)
+                    .is_some_and(|p| p.contains(PermissionFlags::VIEW_CHANNEL))
+            })
         })
         .collect()
 }

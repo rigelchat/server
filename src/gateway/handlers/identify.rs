@@ -8,7 +8,7 @@ use tracing::{debug, error, warn};
 use crate::AppState;
 use crate::constants::flags::SessionFlags;
 use crate::constants::gateway::{
-    MAX_GATEWAY_SESSIONS_PER_USER, READY_VERSION, close_codes, events,
+    MAX_GATEWAY_SESSIONS_PER_USER, MAX_IGNORED_EVENTS, READY_VERSION, close_codes, events,
 };
 use crate::constants::limits::MAX_SESSION_PROPERTY_LENGTH;
 use crate::constants::user::PresenceStatus;
@@ -17,6 +17,7 @@ use crate::models::gateway::ready::{ReadyData, RtcRegion};
 use crate::models::guild::GatewayGuild;
 use crate::models::user::{CurrentUser, PartialUser, UserProfileRow, UserRow};
 use crate::services::{auth_service, guild, read_state_service, user};
+use crate::utils::snowflake::validate_snowflake;
 use crate::utils::token::{TokenClaims, strip_auth_prefix, verify};
 
 use super::{lazy_request, presence};
@@ -33,6 +34,24 @@ pub async fn handle(session_id: &str, state: &AppState, payload: IdentifyPayload
         session.close(close_codes::ALREADY_AUTHENTICATED);
         return;
     }
+
+    let ignored_events: HashSet<String> = match payload.ignored_events {
+        Some(list) => {
+            if list.len() > MAX_IGNORED_EVENTS {
+                session.close(close_codes::DECODE_ERROR);
+                return;
+            }
+            list.into_iter().collect()
+        }
+        None => HashSet::new(),
+    };
+
+    let initial_guild_id = payload
+        .initial_guild_id
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .filter(|gid| validate_snowflake("initial_guild_id", gid).is_ok())
+        .map(str::to_string);
 
     let raw_token = strip_auth_prefix(&payload.token);
 
@@ -208,11 +227,18 @@ pub async fn handle(session_id: &str, state: &AppState, payload: IdentifyPayload
         initial_afk,
         initial_mobile,
         &guild_ids,
+        ignored_events,
         user_summary.clone(),
         custom_status.clone(),
     ) else {
         return;
     };
+
+    if let Some(ref gid) = initial_guild_id
+        && guild_ids.contains(gid)
+    {
+        session.set_guild_active(gid, true);
+    }
 
     let guilds: Vec<GatewayGuild> = match guild::build_gateway_guilds_batch(
         state,

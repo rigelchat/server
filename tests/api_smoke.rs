@@ -532,3 +532,49 @@ async fn internal_admin_sync_endpoint_enforces_hmac_token() {
         .unwrap();
     assert_eq!(ok.status(), StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+async fn channel_typing_endpoint_requires_auth_and_enforces_rate_limit() {
+    let base = spawn_test_server(RegistrationMode::Open, vec!["*".to_string()]).await;
+    let client = reqwest::Client::new();
+
+    for path in [
+        "/api/channels/123456/typing",
+        "/api/v9/channels/123456/typing",
+    ] {
+        let res = client.post(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let body: Value = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["code"], "MISSING_AUTHORIZATION");
+    }
+
+    let bad_token = client
+        .post(format!("{base}/api/channels/123456/typing"))
+        .header("authorization", "Bearer invalid.session.sig")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_token.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = serde_json::from_slice(&bad_token.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["code"], "INVALID_AUTH_TOKEN");
+
+    for _ in 0..17 {
+        let res = client
+            .post(format!("{base}/api/channels/123456/typing"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let throttled = client
+        .post(format!("{base}/api/channels/123456/typing"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(throttled.headers().contains_key("retry-after"));
+    let body: Value = serde_json::from_slice(&throttled.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["code"], "RATE_LIMITED");
+    assert_eq!(body["global"], false);
+}

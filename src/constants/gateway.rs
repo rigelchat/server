@@ -19,6 +19,8 @@ pub const ZSTD_DECODE_CHUNK_BYTES: usize = 4_096;
 pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 pub const READY_VERSION: u8 = 1;
 pub const MEMBER_LIST_RANGE_MAX_SPAN: i64 = 99;
+pub const LARGE_GUILD_THRESHOLD: usize = 250;
+pub const MAX_IGNORED_EVENTS: usize = 256;
 
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -170,6 +172,7 @@ pub mod events {
     pub const MESSAGE_UPDATE: &str = "MESSAGE_UPDATE";
     pub const MESSAGE_DELETE: &str = "MESSAGE_DELETE";
     pub const MESSAGE_ACK: &str = "MESSAGE_ACK";
+    pub const TYPING_START: &str = "TYPING_START";
     pub const PRESENCE_UPDATE: &str = "PRESENCE_UPDATE";
     pub const USER_UPDATE: &str = "USER_UPDATE";
     pub const USER_SETTINGS_UPDATE: &str = "USER_SETTINGS_UPDATE";

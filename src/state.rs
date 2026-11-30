@@ -44,7 +44,11 @@ impl AppState {
         event_name: &str,
         data: &T,
     ) {
-        if sessions.is_empty() {
+        let targets: Vec<&Arc<GatewaySession>> = sessions
+            .iter()
+            .filter(|s| !s.ignores_event(event_name))
+            .collect();
+        if targets.is_empty() {
             return;
         }
         let Ok(data_json) = serde_json::to_string(data) else {
@@ -55,8 +59,8 @@ impl AppState {
             return;
         };
 
-        self.metrics.record_ws_dispatches(sessions.len() as u64);
-        for session in sessions {
+        self.metrics.record_ws_dispatches(targets.len() as u64);
+        for session in targets {
             session.dispatch_pre_serialized(&event_json, &data_json);
         }
     }

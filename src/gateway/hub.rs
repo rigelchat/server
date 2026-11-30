@@ -137,6 +137,7 @@ impl GatewayHub {
         afk: bool,
         mobile: bool,
         guild_ids: &[String],
+        ignored_events: HashSet<String>,
         partial_user: PartialUser,
         custom_status: Option<CustomStatus>,
     ) -> Option<Arc<GatewaySession>> {
@@ -153,6 +154,7 @@ impl GatewayHub {
             afk,
             mobile,
             guild_set,
+            ignored_events,
         );
         session.touch_heartbeat();
 
@@ -678,6 +680,7 @@ mod tests {
             false,
             false,
             &guilds,
+            HashSet::new(),
             test_user("u1"),
             None,
         );
@@ -691,6 +694,7 @@ mod tests {
             false,
             true,
             &guilds,
+            HashSet::new(),
             test_user("u2"),
             None,
         );
@@ -704,6 +708,7 @@ mod tests {
             false,
             false,
             &guilds,
+            HashSet::new(),
             test_user("u3"),
             None,
         );

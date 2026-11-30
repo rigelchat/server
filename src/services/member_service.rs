@@ -679,19 +679,37 @@ fn normalize_nick_opt(raw: Option<&str>) -> Result<Option<String>, AppError> {
     Ok(Some(trimmed.to_string()))
 }
 
+pub async fn fetch_member_response_with_roles(
+    state: &AppState,
+    guild_id: &str,
+    user_id: &str,
+    preloaded_roles: Option<Vec<String>>,
+) -> Result<GuildMemberResponse, AppError> {
+    let mut conn = state.db.acquire().await?;
+    fetch_member_response_conn(&mut conn, guild_id, user_id, preloaded_roles).await
+}
+
 async fn fetch_member_response(
     state: &AppState,
     guild_id: &str,
     user_id: &str,
 ) -> Result<GuildMemberResponse, AppError> {
-    let mut conn = state.db.acquire().await?;
-    fetch_member_response_tx(&mut conn, guild_id, user_id).await
+    fetch_member_response_with_roles(state, guild_id, user_id, None).await
 }
 
 async fn fetch_member_response_tx(
     conn: &mut sqlx::MySqlConnection,
     guild_id: &str,
     user_id: &str,
+) -> Result<GuildMemberResponse, AppError> {
+    fetch_member_response_conn(conn, guild_id, user_id, None).await
+}
+
+async fn fetch_member_response_conn(
+    conn: &mut sqlx::MySqlConnection,
+    guild_id: &str,
+    user_id: &str,
+    preloaded_roles: Option<Vec<String>>,
 ) -> Result<GuildMemberResponse, AppError> {
     let row = sqlx::query_as::<_, GuildMemberUserRow>(
         r#"
@@ -709,7 +727,10 @@ async fn fetch_member_response_tx(
     .await?
     .ok_or_else(AppError::unknown_member)?;
 
-    let roles = queries::fetch_member_roles(&mut *conn, guild_id, user_id).await?;
+    let roles = match preloaded_roles {
+        Some(r) => r,
+        None => queries::fetch_member_roles(&mut *conn, guild_id, user_id).await?,
+    };
 
     Ok(row.into_member_response(roles))
 }

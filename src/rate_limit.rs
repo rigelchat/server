@@ -30,6 +30,7 @@ pub enum BucketKind {
     AuthStrict,
     AuthProbe,
     ReadStateAckBulk,
+    ChannelTyping,
     DiscoveryApply,
     DiscoveryJoin,
     DiscoverySearch,
@@ -43,6 +44,7 @@ impl BucketKind {
             Self::AuthStrict => (15, Duration::from_secs(60)),
             Self::AuthProbe => (30, Duration::from_secs(60)),
             Self::ReadStateAckBulk => (20, Duration::from_secs(10)),
+            Self::ChannelTyping => (20, Duration::from_secs(10)),
             Self::DiscoveryApply => (5, Duration::from_secs(60)),
             Self::DiscoveryJoin => (10, Duration::from_secs(60)),
             Self::DiscoverySearch => (30, Duration::from_secs(10)),
@@ -147,6 +149,9 @@ fn classify_route(method: &Method, path: &str) -> Option<BucketKind> {
             if *method == Method::POST =>
         {
             return Some(BucketKind::DiscoveryJoin);
+        }
+        (Some("channels"), Some(_), Some("typing"), None, None) if *method == Method::POST => {
+            return Some(BucketKind::ChannelTyping);
         }
         (Some("guilds"), Some(_), Some("discovery"), None, None)
             if matches!(*method, Method::POST | Method::PATCH | Method::DELETE) =>
@@ -262,6 +267,14 @@ mod tests {
         assert_eq!(
             classify_route(&Method::POST, "/api/channels/123/messages"),
             Some(BucketKind::ApiWrite)
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/channels/123/typing"),
+            Some(BucketKind::ChannelTyping)
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/v9/channels/123/typing"),
+            Some(BucketKind::ChannelTyping)
         );
         assert_eq!(
             classify_route(&Method::POST, "/api/read-states/ack"),

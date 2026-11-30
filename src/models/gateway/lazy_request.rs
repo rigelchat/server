@@ -13,6 +13,7 @@ pub struct LazyRequestPayload {
 #[derive(Debug, Deserialize)]
 pub struct GuildSubscription {
     pub active: Option<bool>,
+    pub typing: Option<bool>,
     pub threads: Option<bool>,
     pub thread_member_lists: Option<Vec<String>>,
     pub member_list_channels: Option<HashMap<String, Vec<Vec<i64>>>>,
@@ -36,6 +37,10 @@ pub enum LazyListAction {
         guild_id: String,
         active: bool,
     },
+    SetGuildTyping {
+        guild_id: String,
+        enabled: bool,
+    },
     SubscribeThreads {
         guild_id: String,
         enabled: bool,
@@ -56,6 +61,12 @@ impl LazyRequestPayload {
                     actions.push(LazyListAction::SetGuildActive {
                         guild_id: guild_id.clone(),
                         active,
+                    });
+                }
+                if let Some(enabled) = sub.typing {
+                    actions.push(LazyListAction::SetGuildTyping {
+                        guild_id: guild_id.clone(),
+                        enabled,
                     });
                 }
                 if let Some(enabled) = sub.threads {
@@ -160,6 +171,8 @@ mod tests {
         let fluxer_json = r#"{
             "subscriptions": {
                 "g1": {
+                    "active": true,
+                    "typing": false,
                     "member_list_channels": { "c1": [[0, 99]] },
                     "members": ["u1", "u2"]
                 },
@@ -169,7 +182,12 @@ mod tests {
             }
         }"#;
         let payload: LazyRequestPayload = serde_json::from_str(fluxer_json).unwrap();
-        assert_eq!(payload.into_actions().len(), 3);
+        let actions = payload.into_actions();
+        assert_eq!(actions.len(), 5);
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            LazyListAction::SetGuildTyping { guild_id, enabled: false } if guild_id == "g1"
+        )));
 
         let unsub_json = r#"{
             "subscriptions": {

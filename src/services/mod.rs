@@ -14,5 +14,6 @@ pub mod role;
 pub mod settings_service;
 pub mod startup_service;
 pub mod thread;
+pub mod typing_service;
 pub mod updater_service;
 pub mod user;

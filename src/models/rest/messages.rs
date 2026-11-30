@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::models::serde_helpers::{deserialize_opt_string_or_int, deserialize_string_or_int};
 
@@ -46,4 +46,12 @@ pub struct GetMessagesQuery {
     pub before: Option<String>,
     pub after: Option<String>,
     pub around: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TypingResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_send_cooldown_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_create_cooldown_ms: Option<u64>,
 }

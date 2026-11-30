@@ -172,3 +172,14 @@ pub struct MessageAckEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flags: Option<u32>,
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TypingStartEvent {
+    pub channel_id: String,
+    pub user_id: String,
+    pub timestamp: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guild_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member: Option<GuildMemberResponse>,
+}
