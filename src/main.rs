@@ -6,12 +6,16 @@ use tracing_subscriber::EnvFilter;
 
 use rigel_server::{
     build_app,
-    cli::{Cli, Command},
+    cli::{Cli, Command, ScopeArgs},
     config::AppConfig,
     db,
     gateway::hub::GatewayHub,
     metrics::ServerMetrics,
-    services::{settings_service, startup_service, updater_service},
+    services::{
+        settings_service,
+        startup_service::{self, ServiceAction},
+        updater_service,
+    },
     state::AppState,
     tui, utils,
 };
@@ -25,13 +29,12 @@ async fn main() {
     match cli.command {
         None => run_server().await,
         Some(Command::Admin) => run_tui().await,
-        Some(Command::Startup {
-            user,
-            system,
-            dir,
-            now,
-        }) => run_startup(user, system, dir, now),
-        Some(Command::Unstartup { user, system }) => run_unstartup(user, system),
+        Some(Command::Startup { scope, dir, now }) => run_startup(scope, dir, now),
+        Some(Command::Unstartup { scope }) => run_unstartup(scope),
+        Some(Command::Start { scope }) => run_service_action(scope, ServiceAction::Start),
+        Some(Command::Stop { scope }) => run_service_action(scope, ServiceAction::Stop),
+        Some(Command::Restart { scope }) => run_service_action(scope, ServiceAction::Restart),
+        Some(Command::Status { scope }) => run_service_action(scope, ServiceAction::Status),
         Some(Command::Update {
             check,
             prerelease,
@@ -109,9 +112,8 @@ async fn run_tui() {
     }
 }
 
-fn run_startup(user: bool, system: bool, dir: Option<std::path::PathBuf>, now: bool) {
-    let scope = startup_service::ScopeChoice::from_flags(user, system);
-    match startup_service::install_startup(scope, dir, now) {
+fn print_startup_outcome(res: Result<startup_service::StartupOutcome, String>, action_desc: &str) {
+    match res {
         Ok(outcome) => {
             println!("{}", outcome.summary);
             for note in outcome.notes {
@@ -119,26 +121,32 @@ fn run_startup(user: bool, system: bool, dir: Option<std::path::PathBuf>, now: b
             }
         }
         Err(err) => {
-            eprintln!("Failed to configure startup service: {err}");
+            eprintln!("Failed to {action_desc}: {err}");
             std::process::exit(1);
         }
     }
 }
 
-fn run_unstartup(user: bool, system: bool) {
-    let scope = startup_service::ScopeChoice::from_flags(user, system);
-    match startup_service::uninstall_startup(scope) {
-        Ok(outcome) => {
-            println!("{}", outcome.summary);
-            for note in outcome.notes {
-                println!("{note}");
-            }
-        }
-        Err(err) => {
-            eprintln!("Failed to remove startup service: {err}");
-            std::process::exit(1);
-        }
-    }
+fn run_startup(scope: ScopeArgs, dir: Option<std::path::PathBuf>, now: bool) {
+    let scope = startup_service::ScopeChoice::from_flags(scope.user, scope.system);
+    print_startup_outcome(
+        startup_service::install_startup(scope, dir, now),
+        "configure startup service",
+    );
+}
+
+fn run_unstartup(scope: ScopeArgs) {
+    let scope = startup_service::ScopeChoice::from_flags(scope.user, scope.system);
+    print_startup_outcome(
+        startup_service::uninstall_startup(scope),
+        "remove startup service",
+    );
+}
+
+fn run_service_action(scope: ScopeArgs, action: ServiceAction) {
+    let scope = startup_service::ScopeChoice::from_flags(scope.user, scope.system);
+    let desc = format!("{} service", action.verb());
+    print_startup_outcome(startup_service::control_service(scope, action), &desc);
 }
 
 async fn run_update(check_only: bool, include_prerelease: bool, force: bool) {
@@ -182,7 +190,7 @@ async fn run_update(check_only: bool, include_prerelease: bool, force: bool) {
                 res.release.tag_name
             );
             println!(
-                "Restart rigel-server to run the new version (any DB migrations apply automatically on boot)."
+                "Restart rigel-server (e.g. `rigel-server restart` if registered as a service) to run the new version (any DB migrations apply automatically on boot)."
             );
         }
         Err(err) => {
