@@ -10,70 +10,41 @@
   [![Rust](https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org)
 </div>
 
-## Introduction
+<p align="center">
+  <a href="#why-rigel">Why Rigel</a> •
+  <a href="#what-you-get">What You Get</a> •
+  <a href="#terminal-admin--monitor">Admin Monitor</a> •
+  <a href="INSTALL.md">Installation Guide</a> •
+  <a href="#license">License</a>
+</p>
 
-Rigel is an independent, minimalist chat backend built with Rust, Axum, and MySQL. Designed to stay fast and easy to self-host, it avoids unnecessary platform bloat while remaining compatible across multiple client ecosystems through a shared core and a lightweight protocol adapter.
+---
 
-## Prerequisites
+## Why Rigel?
 
-* **MySQL** (`>= 8.0`) *(recommended; uses `VIRTUAL` generated columns for indexed snowflake and case-insensitive lookups)* or **MariaDB** (`>= 10.5`)
-* *(From source only)* **Rust** (latest stable, edition 2024)
+Most self-hosted chat backends ask you to run a stack of containers (a message broker, a cache, workers, and a separate web admin panel) before you can send a single message.
 
-## Installation & Setup
+**Rigel Server** keeps it simple: **one compiled Rust binary and one MySQL database.** It is strictly the backend API and real-time Gateway (no built-in web frontend), ready for any compatible **Fluxer**, **Spacebar**, or **Discord** client.
 
-### 1. Create the Database
+## What You Get
 
-```sql
-CREATE DATABASE rigel CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-```
+- **Simple to host:** Single executable with automatic database migrations, built-in rate limiting, and native service commands for Linux, macOS, Termux, and Windows.
+- **Built for communities:** Servers, role templates, text/announcement/link/forum channels, public & private threads, replies, slowmode, invites, discovery, bans, timeouts, and audit logs.
+- **Lean by design:** Direct messages, voice/WebRTC, billing, OAuth2, and web admin panels are intentionally excluded so the server stays small and predictable.
 
-### 2. Configure Environment
+## Terminal Admin & Monitor
 
-```bash
-cp .env.example .env
-```
+Because Rigel stays headless on the web side, administration happens right in your terminal with `rigel-server admin`. You can watch live traffic, gateway sessions, memory footprint, and MySQL latency, moderate communities or users, and update server policies without restarting:
 
-Edit `.env` with your `DATABASE_URL`, a strong `AUTH_SECRET` (at least 32 characters, never the example placeholder), and your public URLs (`PUBLIC_HTTP_URL`, `PUBLIC_WS_URL`).
+![Rigel Admin Monitor](assets/monitor.png)
 
-> **Note:** On a fresh instance, the first registered non-bot account automatically receives staff privileges to bootstrap initial communities.
+## Getting Started
 
-### 3. Run the Server
+Grab the latest binary from [**GitHub Releases**](https://github.com/rigelchat/server/releases/latest) (or build from source with Rust and MySQL 8.0+), and follow the step-by-step **[Installation & Configuration Guide](INSTALL.md)** covering database setup, `.env`, reverse proxies (Caddy / Nginx), background services, and CLI commands.
 
-#### Option A: Pre-built Binary (Recommended)
+## License
 
-1. Download the archive matching your OS and architecture from the [**Latest Releases**](https://github.com/rigelchat/server/releases/latest).
-2. Extract the archive next to your `.env` in a writable working directory (used for `static/emoji/` for automatic Twemoji SVG downloads).
-3. Start the server:
-
-```bash
-# Linux / macOS
-chmod +x rigel-server
-./rigel-server
-
-# Windows
-.\rigel-server.exe
-```
-
-#### Option B: Building from Source
-
-```bash
-git clone https://github.com/rigelchat/server.git
-cd server
-cp .env.example .env
-# Edit .env with your DATABASE_URL, AUTH_SECRET, and public URLs
-cargo run --release
-```
-
-## Endpoints
-
-By default, Rigel listens on `127.0.0.1:3000`:
-
-| Service | Endpoint |
-| --- | --- |
-| **REST API** | `http://localhost:3000/api` (`/api/v9`) |
-| **WebSocket Gateway** | `ws://localhost:3000/gateway` |
-| **Discovery** | `/.well-known/fluxer` · `/.well-known/spacebar/client` |
-| **Static Assets** | `http://localhost:3000/static` |
+Licensed under **AGPL-3.0-only**. See [LICENSE](LICENSE) for the full text.
 
 ---
 

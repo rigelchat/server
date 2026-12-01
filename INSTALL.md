@@ -1,14 +1,26 @@
 # Installation & Configuration Guide
 
-This guide covers deploying **Rigel Server** from pre-built binaries or source, configuring your database and environment variables, and placing the server behind a reverse proxy.
+This guide covers deploying **Rigel Server** from pre-built binaries or source, configuring MySQL and `.env`, placing the server behind a reverse proxy, and managing it as a background service. For an overview of the project, see [README.md](README.md).
+
+## Table of Contents
+
+1. [Prerequisites](#1-prerequisites)
+2. [Database Setup](#2-database-setup)
+3. [Installing the Server](#3-installing-the-server)
+4. [Environment Configuration](#4-environment-configuration)
+5. [Reverse Proxy and Rate Limiting](#5-reverse-proxy-and-rate-limiting)
+6. [Running as a Background Service](#6-running-as-a-background-service)
+7. [Administration and Updates](#7-administration-and-updates)
+8. [First-Time Bootstrap](#8-first-time-bootstrap)
+9. [CLI & Endpoints Reference](#9-cli--endpoints-reference)
 
 ---
 
 ## 1. Prerequisites
 
-* **MySQL** `>= 8.0` (recommended) or **MariaDB** `>= 10.5`
-* *(From source only)* **Rust** (latest stable, edition 2024)
-* *(Recommended for production)* A reverse proxy with TLS termination (**Nginx**, **Caddy**, etc.)
+- **MySQL** `>= 8.0` (uses MySQL 8.0 `VIRTUAL` generated columns, window functions, and `INFORMATION_SCHEMA` migrations)
+- *(From source only)* **Rust** (latest stable, edition 2024)
+- *(Recommended for production)* A reverse proxy with TLS termination (**Caddy**, **Nginx**, etc.)
 
 ---
 
@@ -23,7 +35,7 @@ GRANT ALL PRIVILEGES ON rigel.* TO 'rigel'@'localhost';
 FLUSH PRIVILEGES;
 ```
 
-> Schema tables, virtual generated columns, and indexes are created automatically on startup.
+> Tables, generated columns, indexes, and versioned schema migrations are applied automatically on startup under a MySQL advisory lock.
 
 ---
 
@@ -31,13 +43,13 @@ FLUSH PRIVILEGES;
 
 ### Option A: Pre-built Binary (Recommended)
 
-1. Download the release archive for your OS/architecture from [GitHub Releases](https://github.com/rigelchat/server/releases/latest).
-2. Extract it into your deployment directory (e.g. `/opt/rigel`).
-3. Create `.env` from `.env.example` and edit it:
+1. Download the archive for your OS and architecture from [GitHub Releases](https://github.com/rigelchat/server/releases/latest).
+2. Extract it into your deployment directory (for example `/opt/rigel`).
+3. Create `.env` from `.env.example` and configure it:
    ```bash
    cp .env.example .env
    ```
-4. Start the binary from that directory (the server resolves `.env` and `./static/` relative to the current working directory; ensure `./static/` is writable for automatic Twemoji SVG downloads):
+4. Start the binary from that directory (`.env` and `./static/` are resolved relative to the working directory; ensure `./static/` is writable for automatic Twemoji SVG downloads):
    ```bash
    # Linux / macOS
    chmod +x rigel-server
@@ -60,49 +72,52 @@ cargo build --release
 
 ---
 
-## 4. Environment Configuration (`.env`)
+## 4. Environment Configuration
 
-Generate a strong `AUTH_SECRET` before starting (the server refuses to start if `AUTH_SECRET` uses the example placeholder or is shorter than 32 characters):
+Generate a strong `AUTH_SECRET` before starting (the server refuses to start if `AUTH_SECRET` still uses the example placeholder or is shorter than 32 characters):
 
 ```bash
 openssl rand -base64 32
 ```
 
-### Network & Logging
+### Network & Proxy
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `HOST` | No | `127.0.0.1` | IP address the HTTP/WebSocket server binds to. Use `0.0.0.0` if exposed directly or across containers. |
+| `HOST` | No | `127.0.0.1` | Bind address for the HTTP/WebSocket server. Use `0.0.0.0` only if exposed directly or across containers. |
 | `PORT` | No | `3000` | TCP port to listen on. |
-| `PUBLIC_HTTP_URL` | **Yes** | — | Public base URL (e.g. `https://chat.example.com`; trailing slashes are trimmed automatically). Used in discovery endpoints. |
-| `PUBLIC_WS_URL` | **Yes** | — | Public WebSocket base URL (e.g. `wss://chat.example.com`; trailing slashes are trimmed automatically). |
-| `CORS_ALLOWED_ORIGINS` | No | `*` | Comma-separated list of allowed origins (e.g. `https://chat.example.com,https://app.example.com`). Empty or `*` allows all origins (restrict this in production). |
-| `RUST_LOG` | No | `info` | Log filter (`error`, `warn`, `info`, `debug`, `trace`). |
+| `PUBLIC_HTTP_URL` | **Yes** | — | Public HTTP base URL (e.g. `https://chat.example.com`; trailing slashes are trimmed). |
+| `PUBLIC_WS_URL` | **Yes** | — | Public WebSocket base URL (e.g. `wss://chat.example.com`; trailing slashes are trimmed). |
+| `CORS_ALLOWED_ORIGINS` | No | `*` | Comma-separated allowed origins (e.g. `https://chat.example.com`). Empty or `*` allows all origins; restrict this in production (also enforced on WebSocket `Origin`). |
+| `TRUSTED_PROXIES` | No | *(empty)* | Comma-separated reverse proxy IPs or CIDRs (e.g. `127.0.0.1,::1` or `172.16.0.0/12`). Forwarded headers are ignored unless the direct peer matches this list. |
+| `RUST_LOG` | No | `info` | Log level filter (`error`, `warn`, `info`, `debug`, `trace`). |
 
 ### Database
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `DATABASE_URL` | **Yes** | — | MySQL/MariaDB connection string (`mysql://user:password@host:3306/rigel`). |
-| `DB_MAX_CONNECTIONS` | No | `16` | Maximum number of pooled database connections. |
+| `DATABASE_URL` | **Yes** | — | MySQL connection string (`mysql://user:password@host:3306/rigel`). |
+| `DB_MAX_CONNECTIONS` | No | `32` | Maximum number of pooled MySQL connections. |
 
 ### Security
 
-| Variable | Required | Default | Values / Description |
+| Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `AUTH_SECRET` | **Yes** | — | Secret key (>= 32 chars) used to sign session tokens (HMAC-SHA256). Rotating it invalidates all existing sessions; sessions expire after 30 days of inactivity. |
+| `AUTH_SECRET` | **Yes** | — | Secret key (>= 32 chars) used to sign session tokens (HMAC-SHA256) and internal admin/metrics tokens. Rotating it invalidates all existing sessions; sessions expire after 30 days of inactivity. |
 
 ### Runtime Instance Settings (Database)
 
-Instance policy (authentication mode, discovery, guild creation policy, and branding) is stored in the `instance_settings` MySQL table with built-in defaults (`username` login, open registration, `staff` guild creation, discovery enabled with 1-member minimum and auto-approve) and reloads live without restarting the server.
+Mutable instance policy (login mode, tag style, registration mode, guild creation policy, discovery rules, and branding) is stored in the MySQL `instance_settings` table with built-in defaults (`username` login, open registration, `staff` guild creation, discovery enabled with a 1-member minimum and auto-approve). Settings hot-reload without restarting and can be edited live via `rigel-server admin`.
 
 ---
 
-## 5. Reverse Proxy & Rate Limiting
+## 5. Reverse Proxy and Rate Limiting
 
-Make sure `PUBLIC_HTTP_URL` uses `https://` and `PUBLIC_WS_URL` uses `wss://` when behind TLS.
+When deploying behind TLS, set `PUBLIC_HTTP_URL` to `https://...` and `PUBLIC_WS_URL` to `wss://...`, and restrict `CORS_ALLOWED_ORIGINS` to your client origin(s).
 
-Rigel includes built-in in-memory HTTP and WebSocket rate limiting. When running behind a local reverse proxy (`127.0.0.1` / `::1`), `X-Real-IP` / `X-Forwarded-For` headers are used to identify client IPs, so make sure your proxy sets them accurately.
+Rigel includes built-in in-memory HTTP and WebSocket rate limiting. By default, `TRUSTED_PROXIES` is empty so spoofed `X-Forwarded-For` / `X-Real-IP` headers are ignored. When running behind a reverse proxy, set `TRUSTED_PROXIES` to your proxy IP or subnet (for example `TRUSTED_PROXIES="127.0.0.1,::1"` for a local Nginx/Caddy, or your Docker bridge CIDR). Rigel then reads the **rightmost untrusted IP** from `X-Forwarded-For`.
+
+> Internal endpoints (`/_internal/metrics`, `/_internal/admin/sync`) are restricted to loopback peers (`127.0.0.1` / `::1`) and excluded from CORS. Do not expose them publicly.
 
 ### Caddy
 
@@ -139,8 +154,83 @@ server {
 
 ---
 
-## 6. First-Time Bootstrap
+## 6. Running as a Background Service
+
+Rigel includes a native OS service manager supporting **Linux (`systemd`)**, **macOS (`launchd`)**, **Android / Termux (`runit`)**, and **Windows (Task Scheduler)**:
+
+```bash
+# Register and immediately start a service in the current directory
+./rigel-server service install --now
+
+# Target a specific scope or working directory
+sudo ./rigel-server service install --system --dir /opt/rigel --now
+./rigel-server service install --user --dir ~/rigel --now
+
+# Manage the registered service
+./rigel-server service status
+./rigel-server service restart
+./rigel-server service stop
+./rigel-server service uninstall
+```
+
+On Linux, system-wide `systemd` units automatically apply sandboxing directives (`NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectSystem=strict`, `ReadWritePaths=<work_dir>`).
+
+---
+
+## 7. Administration and Updates
+
+### Admin TUI
+
+Run the interactive terminal dashboard from the server working directory (where `.env` resides):
+
+```bash
+./rigel-server admin
+```
+
+It provides live metrics, runtime instance settings editing, user/session management, guild moderation, and discovery review, syncing live with the running server over loopback.
+
+### In-Place Updates
+
+```bash
+# Check if a newer release is available
+./rigel-server update --check
+
+# Download, verify SHA-256 over HTTPS, and replace the binary
+./rigel-server update
+```
+
+Pass `--prerelease` to include pre-releases or `--force` to reinstall the current version, then restart the server (`./rigel-server service restart`).
+
+---
+
+## 8. First-Time Bootstrap
 
 1. Start the server and register your first account via your client (or `POST /api/auth/register`).
-2. The first non-bot account registered automatically receives the `STAFF` flag, allowing it to create the initial guilds when `GUILD_CREATION_POLICY="staff"`.
-3. On first boot, Twemoji SVG icons are downloaded automatically in the background into `static/emoji/` and served under `/static/emoji/`.
+2. The first non-bot account registered automatically receives the `STAFF` flag, allowing it to create initial communities under the default `staff` guild creation policy.
+3. Adjust instance policies, branding, and discovery rules anytime with `./rigel-server admin`.
+4. On first boot, Twemoji SVG assets (pinned tag `v15.1.0`) are downloaded automatically in the background into `static/emoji/` and served under `/static/emoji/`.
+
+---
+
+## 9. CLI & Endpoints Reference
+
+### CLI Commands
+
+| Command | Description |
+| --- | --- |
+| `rigel-server` | Start the HTTP API and WebSocket Gateway server. |
+| `rigel-server admin` | Open the interactive terminal administration TUI. |
+| `rigel-server service <action>` | Manage the OS service (`install`, `uninstall`, `start`, `stop`, `restart`, `status`). |
+| `rigel-server update` | Check for and install updates from GitHub Releases (`--check`, `--prerelease`, `--force`). |
+| `rigel-server -v` / `--version` | Print the server version. |
+
+### Endpoints
+
+By default, Rigel listens on `127.0.0.1:3000`:
+
+| Service | Endpoint |
+| --- | --- |
+| **REST API** | `http://localhost:3000/api` · `/api/v9` |
+| **WebSocket Gateway** | `ws://localhost:3000/gateway` |
+| **Client Discovery** | `/.well-known/fluxer` · `/.well-known/spacebar/client` |
+| **Static Assets** | `http://localhost:3000/static` |
