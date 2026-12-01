@@ -3,15 +3,15 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap},
+    widgets::{Cell, Paragraph, Row, Table, Wrap},
 };
 
 use crate::services::admin::guild_detail::GuildSnapshot;
 use crate::services::admin::guilds::AdminGuildItem;
-use crate::tui::app::{App, GUILDS_PAGE_SIZE, GuildDetailTab, GuildsFocus};
-use crate::tui::ui_tabs::short_iso;
+use crate::tui::app::{App, GUILDS_PAGE_SIZE, GuildDetailTab, GuildsFocus, TableHitArea};
+use crate::tui::theme;
 
-pub fn render_guilds(frame: &mut Frame, area: Rect, app: &App) {
+pub fn render_guilds(frame: &mut Frame, area: Rect, app: &mut App) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
@@ -21,7 +21,27 @@ pub fn render_guilds(frame: &mut Frame, area: Rect, app: &App) {
     render_guild_detail(frame, cols[1], app);
 }
 
-fn render_guilds_list(frame: &mut Frame, area: Rect, app: &App) {
+fn render_guilds_list(frame: &mut Frame, area: Rect, app: &mut App) {
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .split(area);
+
+    app.hit_map.guilds_search_bar = layout[0];
+    let shown_query = if app.guilds_search_active {
+        &app.guilds_search_buf
+    } else {
+        &app.guilds_search
+    };
+    theme::render_inline_search(
+        frame,
+        layout[0],
+        "Press [/] to search community name or exact ID",
+        shown_query,
+        app.guilds_search_active,
+    );
+
+    let list_area = layout[1];
     let total_pages = app
         .guilds_total
         .max(1)
@@ -37,15 +57,38 @@ fn render_guilds_list(frame: &mut Frame, area: Rect, app: &App) {
         start_num + app.guilds.len() as u64 - 1
     };
 
-    let mut title = format!(
-        " Guilds ({start_num}-{end_num} / {}) [{} │ {}] ",
+    let title = format!(
+        " Guilds ({start_num}-{end_num} / {}) [{} · {}] ",
         app.guilds_total,
         app.guilds_filter.label(),
         app.guilds_sort.label(),
     );
-    if !app.guilds_search.is_empty() {
-        title.push_str(&format!("[search: \"{}\"] ", app.guilds_search));
-    }
+    let bottom_title = format!(
+        " Page {}/{} (PgUp/PgDn) ",
+        u64::from(app.guilds_page) + 1,
+        total_pages
+    );
+
+    let focused = app.guilds_focus == GuildsFocus::List && !app.guilds_search_active;
+    let block = theme::panel_block(title, focused).title_bottom(
+        Line::from(Span::styled(
+            bottom_title,
+            Style::default().fg(theme::TEXT_DIM),
+        ))
+        .right_aligned(),
+    );
+
+    let inner = block.inner(list_area);
+    let body = Rect::new(
+        inner.x,
+        inner.y.saturating_add(1),
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+    app.hit_map.guilds_list = TableHitArea {
+        outer: list_area,
+        body,
+    };
 
     let rows: Vec<Row> = app
         .guilds
@@ -55,15 +98,15 @@ fn render_guilds_list(frame: &mut Frame, area: Rect, app: &App) {
                 Some("pending") => (
                     "pending",
                     Style::default()
-                        .fg(Color::Yellow)
+                        .fg(theme::WARN)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Some("approved") => ("approved", Style::default().fg(Color::Green)),
-                Some("rejected") => ("rejected", Style::default().fg(Color::Red)),
-                Some("removed") => ("removed", Style::default().fg(Color::Red)),
+                Some("approved") => ("approved", Style::default().fg(theme::OK)),
+                Some("rejected") => ("rejected", Style::default().fg(theme::DANGER)),
+                Some("removed") => ("removed", Style::default().fg(theme::DANGER)),
                 Some(other) => (other, Style::default()),
-                None if g.discoverable => ("listed", Style::default().fg(Color::Green)),
-                None => ("-", Style::default().fg(Color::DarkGray)),
+                None if g.discoverable => ("listed", Style::default().fg(theme::OK)),
+                None => ("-", Style::default().fg(theme::TEXT_DIM)),
             };
             Row::new([
                 Cell::from(g.name.clone()),
@@ -74,70 +117,39 @@ fn render_guilds_list(frame: &mut Frame, area: Rect, app: &App) {
         })
         .collect();
 
-    let border_style = if app.guilds_focus == GuildsFocus::List {
-        Style::default().fg(Color::Cyan)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
-
-    let bottom_title = format!(
-        " Page {}/{} (PgUp/PgDn) ",
-        u64::from(app.guilds_page) + 1,
-        total_pages
-    );
+    let selected = (!app.guilds.is_empty()).then_some(app.guilds_idx);
+    app.guilds_list_state.select(selected);
 
     let table = Table::new(
         rows,
         [
             Constraint::Percentage(42),
             Constraint::Percentage(26),
-            Constraint::Length(7),
+            Constraint::Length(6),
             Constraint::Min(9),
         ],
     )
-    .header(
-        Row::new(["Name", "Owner", "Mbrs", "Discovery"]).style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-    )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(border_style)
-            .title(title)
-            .title_bottom(bottom_title),
-    )
-    .row_highlight_style(
-        Style::default()
-            .bg(Color::Blue)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    );
+    .header(Row::new(["Name", "Owner", "Mbrs", "Discovery"]).style(theme::table_header_style()))
+    .block(block)
+    .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
+    .row_highlight_style(theme::table_highlight_style(focused));
 
-    let mut state = TableState::default().with_selected(if app.guilds.is_empty() {
-        None
-    } else {
-        Some(app.guilds_idx)
-    });
-    frame.render_stateful_widget(table, area, &mut state);
+    frame.render_stateful_widget(table, list_area, &mut app.guilds_list_state);
+    if app.guilds.len() > body.height as usize {
+        theme::render_scrollbar(frame, list_area, app.guilds.len(), selected.unwrap_or(0));
+    }
 }
 
-fn render_guild_detail(frame: &mut Frame, area: Rect, app: &App) {
-    let border_style = if app.guilds_focus == GuildsFocus::Detail {
-        Style::default().fg(Color::Cyan)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
+fn render_guild_detail(frame: &mut Frame, area: Rect, app: &mut App) {
+    let focused = app.guilds_focus == GuildsFocus::Detail;
+    app.hit_map.guilds_detail_area = area;
 
-    let Some(guild) = app.guilds.get(app.guilds_idx) else {
-        let empty = Paragraph::new("No communities match the current filter.").block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(border_style)
-                .title(" Community Inspector "),
-        );
+    let Some(guild) = app.guilds.get(app.guilds_idx).cloned() else {
+        let empty = Paragraph::new(Span::styled(
+            "No communities match the current filter.",
+            Style::default().fg(theme::TEXT_MUTED),
+        ))
+        .block(theme::panel_block(" Community Inspector ", focused));
         frame.render_widget(empty, area);
         return;
     };
@@ -145,71 +157,179 @@ fn render_guild_detail(frame: &mut Frame, area: Rect, app: &App) {
     let snap = app
         .guild_snapshot
         .as_ref()
-        .filter(|s| s.guild_id == guild.id);
+        .filter(|s| s.guild_id == guild.id)
+        .cloned();
 
-    let outer = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(format!(" {} ({}) ", guild.name, guild.id));
+    let outer = theme::panel_block(format!(" {} ({}) ", guild.name, guild.id), focused);
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
+    if inner.is_empty() {
+        return;
+    }
 
     let layout = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(2), Constraint::Min(4)])
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(4),
+            Constraint::Length(2),
+        ])
         .split(inner);
 
+    let compact_tabs = layout[0].width < 68;
     let disc_lbl = if guild.discovery_status.as_deref() == Some("pending") {
-        "Disc(!)".to_string()
-    } else {
+        if compact_tabs {
+            "Disc(!)".to_string()
+        } else {
+            "Discovery(!)".to_string()
+        }
+    } else if compact_tabs {
         "Disc".to_string()
+    } else {
+        "Discovery".to_string()
     };
-    let tabs = [
-        (GuildDetailTab::Info, "Info".to_string()),
-        (GuildDetailTab::Discovery, disc_lbl),
-        (
-            GuildDetailTab::Channels,
-            format!("Ch({})", guild.channel_count),
-        ),
-        (
-            GuildDetailTab::Members,
-            format!("Mbr({})", guild.member_count),
-        ),
-        (GuildDetailTab::Roles, format!("Role({})", guild.role_count)),
-        (
-            GuildDetailTab::Invites,
-            format!("Inv({})", guild.invite_count),
-        ),
-        (GuildDetailTab::Bans, format!("Ban({})", guild.ban_count)),
-    ];
 
-    let mut sub_spans: Vec<Span> = Vec::new();
+    let tabs = if compact_tabs {
+        [
+            (GuildDetailTab::Info, "Info".to_string()),
+            (GuildDetailTab::Discovery, disc_lbl),
+            (
+                GuildDetailTab::Channels,
+                format!("Ch({})", guild.channel_count),
+            ),
+            (
+                GuildDetailTab::Members,
+                format!("Mbr({})", guild.member_count),
+            ),
+            (GuildDetailTab::Roles, format!("Role({})", guild.role_count)),
+            (
+                GuildDetailTab::Invites,
+                format!("Inv({})", guild.invite_count),
+            ),
+            (GuildDetailTab::Bans, format!("Ban({})", guild.ban_count)),
+        ]
+    } else {
+        [
+            (GuildDetailTab::Info, "Info".to_string()),
+            (GuildDetailTab::Discovery, disc_lbl),
+            (
+                GuildDetailTab::Channels,
+                format!("Channels ({})", guild.channel_count),
+            ),
+            (
+                GuildDetailTab::Members,
+                format!("Members ({})", guild.member_count),
+            ),
+            (
+                GuildDetailTab::Roles,
+                format!("Roles ({})", guild.role_count),
+            ),
+            (
+                GuildDetailTab::Invites,
+                format!("Invites ({})", guild.invite_count),
+            ),
+            (GuildDetailTab::Bans, format!("Bans ({})", guild.ban_count)),
+        ]
+    };
+
+    let mut sub_spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_x = layout[0].x;
     for (idx, (tab, label)) in tabs.into_iter().enumerate() {
         if idx > 0 {
-            sub_spans.push(Span::styled("│", Style::default().fg(Color::DarkGray)));
+            let sep = if compact_tabs { "│" } else { " │ " };
+            sub_spans.push(Span::styled(sep, Style::default().fg(theme::BORDER_MUTED)));
+            cur_x = cur_x.saturating_add(theme::display_width(sep) as u16);
         }
-        if app.guild_detail_tab == tab {
-            sub_spans.push(Span::styled(
-                format!("[{label}]"),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ));
+        let is_active = app.guild_detail_tab == tab;
+        let text = if compact_tabs {
+            label
         } else {
-            sub_spans.push(Span::styled(label, Style::default().fg(Color::Gray)));
+            format!(" {label} ")
+        };
+        let pill_w = theme::display_width(&text) as u16;
+        if cur_x < layout[0].right() {
+            app.hit_map.guilds_subtabs.push((
+                Rect::new(cur_x, layout[0].y, pill_w.min(layout[0].right() - cur_x), 1),
+                tab,
+            ));
         }
+        cur_x = cur_x.saturating_add(pill_w);
+        let style = if is_active {
+            Style::default()
+                .bg(theme::SEL_ACTIVE_BG)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::TEXT_MUTED)
+        };
+        sub_spans.push(Span::styled(text, style));
     }
     frame.render_widget(Paragraph::new(Line::from(sub_spans)), layout[0]);
 
     match app.guild_detail_tab {
-        GuildDetailTab::Info => render_info_subtab(frame, layout[1], guild, snap),
-        GuildDetailTab::Discovery => render_discovery_subtab(frame, layout[1], guild),
-        GuildDetailTab::Channels => render_channels_subtab(frame, layout[1], app, snap),
-        GuildDetailTab::Members => render_members_subtab(frame, layout[1], app, guild, snap),
-        GuildDetailTab::Roles => render_roles_subtab(frame, layout[1], app, snap),
-        GuildDetailTab::Invites => render_invites_subtab(frame, layout[1], app, snap),
-        GuildDetailTab::Bans => render_bans_subtab(frame, layout[1], app, snap),
+        GuildDetailTab::Info => {
+            app.hit_map.guilds_detail_rows = TableHitArea::default();
+            render_info_subtab(frame, layout[1], &guild, snap.as_ref());
+        }
+        GuildDetailTab::Discovery => {
+            app.hit_map.guilds_detail_rows = TableHitArea::default();
+            render_discovery_subtab(frame, layout[1], &guild);
+        }
+        GuildDetailTab::Channels => {
+            render_channels_subtab(frame, layout[1], app, snap.as_ref());
+        }
+        GuildDetailTab::Members => {
+            render_members_subtab(frame, layout[1], app, &guild, snap.as_ref());
+        }
+        GuildDetailTab::Roles => render_roles_subtab(frame, layout[1], app, snap.as_ref()),
+        GuildDetailTab::Invites => render_invites_subtab(frame, layout[1], app, snap.as_ref()),
+        GuildDetailTab::Bans => render_bans_subtab(frame, layout[1], app, snap.as_ref()),
     }
+
+    render_guild_action_bar(frame, layout[2], app.guild_detail_tab);
+}
+
+fn render_guild_action_bar(frame: &mut Frame, area: Rect, tab: GuildDetailTab) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(area);
+    let divider = "─".repeat(rows[0].width as usize);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            divider,
+            Style::default().fg(theme::BORDER_MUTED),
+        )),
+        rows[0],
+    );
+    let actions: &[(&str, &str)] = match tab {
+        GuildDetailTab::Info => &[
+            ("n", "Toggle NSFW"),
+            ("a/d/u", "Discovery"),
+            ("x", "Delete Guild"),
+            ("[/]", "Sub-tab"),
+        ],
+        GuildDetailTab::Discovery => &[
+            ("a", "Approve"),
+            ("d", "Reject"),
+            ("u", "Unlist"),
+            ("[/]", "Sub-tab"),
+        ],
+        GuildDetailTab::Channels => &[("↑/↓", "Select"), ("x", "Delete Channel")],
+        GuildDetailTab::Members => &[
+            ("Enter", "Open User"),
+            ("o", "Make Owner"),
+            ("x", "Kick"),
+            ("b", "Ban"),
+        ],
+        GuildDetailTab::Roles => &[("↑/↓", "Browse Roles"), ("[/]", "Sub-tab")],
+        GuildDetailTab::Invites => &[("↑/↓", "Select"), ("x", "Revoke Invite")],
+        GuildDetailTab::Bans => &[("↑/↓", "Select"), ("x", "Unban User")],
+    };
+    frame.render_widget(
+        Paragraph::new(theme::build_keycap_line(actions, rows[1].width)),
+        rows[1],
+    );
 }
 
 fn render_info_subtab(
@@ -220,39 +340,48 @@ fn render_info_subtab(
 ) {
     let mut lines = vec![
         Line::from(vec![
-            Span::styled("Owner   : ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{:<10}", "Owner"),
+                Style::default().fg(theme::TEXT_MUTED),
+            ),
             Span::styled(
                 &g.owner_username,
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(theme::WARN)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(" ({})", g.owner_id),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme::TEXT_DIM),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Created : ", Style::default().fg(Color::DarkGray)),
-            Span::raw(short_iso(g.created_at)),
-            Span::styled("  │  Vanity: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{:<10}", "Created"),
+                Style::default().fg(theme::TEXT_MUTED),
+            ),
+            Span::raw(theme::short_iso(g.created_at)),
+            Span::styled("  │  Vanity: ", Style::default().fg(theme::TEXT_MUTED)),
             Span::raw(g.vanity_url_code.as_deref().unwrap_or("-")),
         ]),
         Line::from(vec![
-            Span::styled("Verif   : ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{:<10}", "Verif"),
+                Style::default().fg(theme::TEXT_MUTED),
+            ),
             Span::raw(g.verification_label()),
-            Span::styled("  │  NSFW: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("  │  NSFW: ", Style::default().fg(theme::TEXT_MUTED)),
             Span::styled(
                 if g.nsfw { "yes" } else { "no" },
-                Style::default().fg(if g.nsfw { Color::Red } else { Color::Green }),
+                Style::default().fg(if g.nsfw { theme::DANGER } else { theme::OK }),
             ),
-            Span::styled("  │  Listed: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("  │  Listed: ", Style::default().fg(theme::TEXT_MUTED)),
             Span::styled(
                 if g.discoverable { "yes" } else { "no" },
                 Style::default().fg(if g.discoverable {
-                    Color::Green
+                    theme::OK
                 } else {
-                    Color::Gray
+                    theme::TEXT_MUTED
                 }),
             ),
         ]),
@@ -260,11 +389,14 @@ fn render_info_subtab(
 
     if let Some(s) = snap {
         lines.push(Line::from(vec![
-            Span::styled("Filter  : ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{:<10}", "Filter"),
+                Style::default().fg(theme::TEXT_MUTED),
+            ),
             Span::raw(s.explicit_filter_label()),
-            Span::styled("  │  Notifs: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("  │  Notifs: ", Style::default().fg(theme::TEXT_MUTED)),
             Span::raw(s.notifications_label()),
-            Span::styled("  │  AFK: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("  │  AFK: ", Style::default().fg(theme::TEXT_MUTED)),
             Span::raw(format!(
                 "{} ({}s)",
                 s.afk_channel_name.as_deref().unwrap_or("-"),
@@ -272,14 +404,17 @@ fn render_info_subtab(
             )),
         ]));
         lines.push(Line::from(vec![
-            Span::styled("System  : ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{:<10}", "System"),
+                Style::default().fg(theme::TEXT_MUTED),
+            ),
             Span::raw(
                 s.system_channel_name
                     .as_deref()
                     .map(|n| format!("#{n}"))
                     .unwrap_or_else(|| "-".to_string()),
             ),
-            Span::styled("  │  Rules: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("  │  Rules: ", Style::default().fg(theme::TEXT_MUTED)),
             Span::raw(
                 s.rules_channel_name
                     .as_deref()
@@ -290,10 +425,7 @@ fn render_info_subtab(
     }
 
     if let Some(ref desc) = g.guild_description {
-        lines.push(Line::from(vec![
-            Span::styled("Desc    : ", Style::default().fg(Color::DarkGray)),
-            Span::raw(desc.as_str()),
-        ]));
+        lines.push(theme::kv_line("Desc", 10, Span::raw(desc.as_str())));
     }
 
     lines.push(Line::from(""));
@@ -302,9 +434,9 @@ fn render_info_subtab(
         .unwrap_or_else(|| "...".to_string());
     lines.push(Line::from(vec![
         Span::styled(
-            "Counts  : ",
+            format!("{:<10}", "Totals"),
             Style::default()
-                .fg(Color::Yellow)
+                .fg(theme::ACCENT_SOFT)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!(
@@ -312,12 +444,6 @@ fn render_info_subtab(
             g.member_count, g.channel_count, g.role_count, msg_text, g.invite_count, g.ban_count
         )),
     ]));
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Actions: [n] Toggle NSFW  [a/d/u] Discovery  [x] Delete Guild  [[/]] Sub-tabs",
-        Style::default().fg(Color::DarkGray),
-    )));
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
 }
@@ -327,12 +453,15 @@ fn render_discovery_subtab(frame: &mut Frame, area: Rect, g: &AdminGuildItem) {
     match g.discovery_status.as_deref() {
         Some(status) => {
             let status_color = match status {
-                "pending" => Color::Yellow,
-                "approved" => Color::Green,
-                _ => Color::Red,
+                "pending" => theme::WARN,
+                "approved" => theme::OK,
+                _ => theme::DANGER,
             };
             lines.push(Line::from(vec![
-                Span::styled("Status   : ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("{:<10}", "Status"),
+                    Style::default().fg(theme::TEXT_MUTED),
+                ),
                 Span::styled(
                     status,
                     Style::default()
@@ -345,31 +474,38 @@ fn render_discovery_subtab(frame: &mut Frame, area: Rect, g: &AdminGuildItem) {
                 )),
             ]));
             lines.push(Line::from(vec![
-                Span::styled("Category : ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("{:<10}", "Category"),
+                    Style::default().fg(theme::TEXT_MUTED),
+                ),
                 Span::raw(g.discovery_category_name().unwrap_or("-")),
-                Span::styled("  │  Lang: ", Style::default().fg(Color::DarkGray)),
+                Span::styled("  │  Lang: ", Style::default().fg(theme::TEXT_MUTED)),
                 Span::raw(g.discovery_language.as_deref().unwrap_or("-")),
             ]));
             if let Some(ts) = g.discovery_applied_at {
-                lines.push(Line::from(vec![
-                    Span::styled("Applied  : ", Style::default().fg(Color::DarkGray)),
-                    Span::raw(short_iso(ts)),
-                ]));
+                lines.push(theme::kv_line(
+                    "Applied",
+                    10,
+                    Span::raw(theme::short_iso(ts)),
+                ));
             }
             if !g.discovery_tags.is_empty() {
-                lines.push(Line::from(vec![
-                    Span::styled("Tags     : ", Style::default().fg(Color::DarkGray)),
+                lines.push(theme::kv_line(
+                    "Tags",
+                    10,
                     Span::styled(
                         g.discovery_tags.join(", "),
-                        Style::default().fg(Color::Cyan),
+                        Style::default().fg(theme::ACCENT),
                     ),
-                ]));
+                ));
             }
             if let Some(ref desc) = g.discovery_description {
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
-                    "Listing Description:",
-                    Style::default().fg(Color::Yellow),
+                    "Listing Description",
+                    Style::default()
+                        .fg(theme::ACCENT_SOFT)
+                        .add_modifier(Modifier::BOLD),
                 )));
                 lines.push(Line::from(desc.as_str()));
             }
@@ -377,26 +513,21 @@ fn render_discovery_subtab(frame: &mut Frame, area: Rect, g: &AdminGuildItem) {
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
                     format!("Review reason: {reason}"),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(theme::WARN),
                 )));
             }
             if let Some(ref reason) = g.discovery_removal_reason {
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
                     format!("Removal reason: {reason}"),
-                    Style::default().fg(Color::Red),
+                    Style::default().fg(theme::DANGER),
                 )));
             }
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "Actions: [a] Approve  [d] Reject  [u] Unlist (approved only)",
-                Style::default().fg(Color::DarkGray),
-            )));
         }
         None => {
             lines.push(Line::from(Span::styled(
                 "This community has not applied for discovery.",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme::TEXT_DIM),
             )));
         }
     }
@@ -404,15 +535,43 @@ fn render_discovery_subtab(frame: &mut Frame, area: Rect, g: &AdminGuildItem) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
 }
 
-fn render_channels_subtab(frame: &mut Frame, area: Rect, app: &App, snap: Option<&GuildSnapshot>) {
+fn render_channels_subtab(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    snap: Option<&GuildSnapshot>,
+) {
     let Some(s) = snap else {
-        frame.render_widget(Paragraph::new("Loading channels..."), area);
+        app.hit_map.guilds_detail_rows = TableHitArea::default();
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "Loading channels...",
+                Style::default().fg(theme::TEXT_DIM),
+            )),
+            area,
+        );
         return;
     };
     if s.channels.is_empty() {
-        frame.render_widget(Paragraph::new("No channels in this community."), area);
+        app.hit_map.guilds_detail_rows = TableHitArea::default();
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "No channels in this community.",
+                Style::default().fg(theme::TEXT_DIM),
+            )),
+            area,
+        );
         return;
     }
+
+    let focused = app.guilds_focus == GuildsFocus::Detail;
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    app.hit_map.guilds_detail_rows = TableHitArea { outer: area, body };
 
     let rows: Vec<Row> = s
         .channels
@@ -429,15 +588,18 @@ fn render_channels_subtab(frame: &mut Frame, area: Rect, app: &App, snap: Option
             Row::new([
                 Cell::from(label),
                 Cell::from(nsfw).style(if c.nsfw {
-                    Style::default().fg(Color::Red)
+                    Style::default().fg(theme::DANGER)
                 } else {
-                    Style::default().fg(Color::DarkGray)
+                    Style::default().fg(theme::TEXT_DIM)
                 }),
                 Cell::from(slow),
                 Cell::from(c.message_count.to_string()),
             ])
         })
         .collect();
+
+    let selected = focused.then(|| app.guild_detail_idx.min(s.channels.len() - 1));
+    app.guilds_detail_state.select(selected);
 
     let table = Table::new(
         rows,
@@ -448,41 +610,51 @@ fn render_channels_subtab(frame: &mut Frame, area: Rect, app: &App, snap: Option
             Constraint::Min(7),
         ],
     )
-    .header(
-        Row::new(["Channel ([x] Delete)", "NSFW", "Slow", "Msgs"]).style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-    )
-    .row_highlight_style(
-        Style::default()
-            .bg(Color::Blue)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    );
+    .header(Row::new(["Channel", "NSFW", "Slow", "Msgs"]).style(theme::table_header_style()))
+    .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
+    .row_highlight_style(theme::table_highlight_style(focused));
 
-    let selected = (app.guilds_focus == GuildsFocus::Detail)
-        .then(|| app.guild_detail_idx.min(s.channels.len().saturating_sub(1)));
-    let mut state = TableState::default().with_selected(selected);
-    frame.render_stateful_widget(table, area, &mut state);
+    frame.render_stateful_widget(table, area, &mut app.guilds_detail_state);
 }
 
 fn render_members_subtab(
     frame: &mut Frame,
     area: Rect,
-    app: &App,
+    app: &mut App,
     g: &AdminGuildItem,
     snap: Option<&GuildSnapshot>,
 ) {
     let Some(s) = snap else {
-        frame.render_widget(Paragraph::new("Loading members..."), area);
+        app.hit_map.guilds_detail_rows = TableHitArea::default();
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "Loading members...",
+                Style::default().fg(theme::TEXT_DIM),
+            )),
+            area,
+        );
         return;
     };
     if s.members.is_empty() {
-        frame.render_widget(Paragraph::new("No members found."), area);
+        app.hit_map.guilds_detail_rows = TableHitArea::default();
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "No members found.",
+                Style::default().fg(theme::TEXT_DIM),
+            )),
+            area,
+        );
         return;
     }
+
+    let focused = app.guilds_focus == GuildsFocus::Detail;
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    app.hit_map.guilds_detail_rows = TableHitArea { outer: area, body };
 
     let rows: Vec<Row> = s
         .members
@@ -492,13 +664,13 @@ fn render_members_subtab(
                 (
                     format!("{} [OWNER]", m.username),
                     Style::default()
-                        .fg(Color::Yellow)
+                        .fg(theme::WARN)
                         .add_modifier(Modifier::BOLD),
                 )
             } else if m.bot {
                 (
                     format!("{} [BOT]", m.username),
-                    Style::default().fg(Color::Magenta),
+                    Style::default().fg(theme::VIOLET),
                 )
             } else {
                 (m.username.clone(), Style::default())
@@ -507,10 +679,13 @@ fn render_members_subtab(
                 Cell::from(tag).style(style),
                 Cell::from(m.nick.as_deref().unwrap_or("-").to_string()),
                 Cell::from(m.role_count.to_string()),
-                Cell::from(short_iso(m.joined_at)),
+                Cell::from(theme::short_iso(m.joined_at)),
             ])
         })
         .collect();
+
+    let selected = focused.then(|| app.guild_detail_idx.min(s.members.len() - 1));
+    app.guilds_detail_state.select(selected);
 
     let table = Table::new(
         rows,
@@ -521,41 +696,45 @@ fn render_members_subtab(
             Constraint::Min(16),
         ],
     )
-    .header(
-        Row::new([
-            "User ([Enter] Open [o] Owner [x] Kick [b] Ban)",
-            "Nick",
-            "Roles",
-            "Joined",
-        ])
-        .style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-    )
-    .row_highlight_style(
-        Style::default()
-            .bg(Color::Blue)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    );
+    .header(Row::new(["User", "Nick", "Roles", "Joined"]).style(theme::table_header_style()))
+    .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
+    .row_highlight_style(theme::table_highlight_style(focused));
 
-    let selected = (app.guilds_focus == GuildsFocus::Detail)
-        .then(|| app.guild_detail_idx.min(s.members.len().saturating_sub(1)));
-    let mut state = TableState::default().with_selected(selected);
-    frame.render_stateful_widget(table, area, &mut state);
+    frame.render_stateful_widget(table, area, &mut app.guilds_detail_state);
 }
 
-fn render_roles_subtab(frame: &mut Frame, area: Rect, app: &App, snap: Option<&GuildSnapshot>) {
+fn render_roles_subtab(frame: &mut Frame, area: Rect, app: &mut App, snap: Option<&GuildSnapshot>) {
     let Some(s) = snap else {
-        frame.render_widget(Paragraph::new("Loading roles..."), area);
+        app.hit_map.guilds_detail_rows = TableHitArea::default();
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "Loading roles...",
+                Style::default().fg(theme::TEXT_DIM),
+            )),
+            area,
+        );
         return;
     };
     if s.roles.is_empty() {
-        frame.render_widget(Paragraph::new("No roles found."), area);
+        app.hit_map.guilds_detail_rows = TableHitArea::default();
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "No roles found.",
+                Style::default().fg(theme::TEXT_DIM),
+            )),
+            area,
+        );
         return;
     }
+
+    let focused = app.guilds_focus == GuildsFocus::Detail;
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    app.hit_map.guilds_detail_rows = TableHitArea { outer: area, body };
 
     let rows: Vec<Row> = s
         .roles
@@ -568,7 +747,7 @@ fn render_roles_subtab(frame: &mut Frame, area: Rect, app: &App, snap: Option<&G
                     (r.color & 0xFF) as u8,
                 )
             } else {
-                Color::DarkGray
+                theme::TEXT_DIM
             };
             let mut flags = Vec::new();
             if r.is_admin() {
@@ -589,14 +768,17 @@ fn render_roles_subtab(frame: &mut Frame, area: Rect, app: &App, snap: Option<&G
                 ])),
                 Cell::from(r.position.to_string()),
                 Cell::from(flags_str).style(if r.is_admin() {
-                    Style::default().fg(Color::Yellow)
+                    Style::default().fg(theme::WARN)
                 } else {
-                    Style::default().fg(Color::Gray)
+                    Style::default().fg(theme::TEXT_MUTED)
                 }),
                 Cell::from(r.member_count.to_string()),
             ])
         })
         .collect();
+
+    let selected = focused.then(|| app.guild_detail_idx.min(s.roles.len() - 1));
+    app.guilds_detail_state.select(selected);
 
     let table = Table::new(
         rows,
@@ -607,35 +789,50 @@ fn render_roles_subtab(frame: &mut Frame, area: Rect, app: &App, snap: Option<&G
             Constraint::Min(6),
         ],
     )
-    .header(
-        Row::new(["Role", "Pos", "Flags", "Mbrs"]).style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-    )
-    .row_highlight_style(
-        Style::default()
-            .bg(Color::Blue)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    );
+    .header(Row::new(["Role", "Pos", "Flags", "Mbrs"]).style(theme::table_header_style()))
+    .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
+    .row_highlight_style(theme::table_highlight_style(focused));
 
-    let selected = (app.guilds_focus == GuildsFocus::Detail)
-        .then(|| app.guild_detail_idx.min(s.roles.len().saturating_sub(1)));
-    let mut state = TableState::default().with_selected(selected);
-    frame.render_stateful_widget(table, area, &mut state);
+    frame.render_stateful_widget(table, area, &mut app.guilds_detail_state);
 }
 
-fn render_invites_subtab(frame: &mut Frame, area: Rect, app: &App, snap: Option<&GuildSnapshot>) {
+fn render_invites_subtab(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    snap: Option<&GuildSnapshot>,
+) {
     let Some(s) = snap else {
-        frame.render_widget(Paragraph::new("Loading invites..."), area);
+        app.hit_map.guilds_detail_rows = TableHitArea::default();
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "Loading invites...",
+                Style::default().fg(theme::TEXT_DIM),
+            )),
+            area,
+        );
         return;
     };
     if s.invites.is_empty() {
-        frame.render_widget(Paragraph::new("No active invites."), area);
+        app.hit_map.guilds_detail_rows = TableHitArea::default();
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "No active invites.",
+                Style::default().fg(theme::TEXT_DIM),
+            )),
+            area,
+        );
         return;
     }
+
+    let focused = app.guilds_focus == GuildsFocus::Detail;
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    app.hit_map.guilds_detail_rows = TableHitArea { outer: area, body };
 
     let rows: Vec<Row> = s
         .invites
@@ -648,7 +845,7 @@ fn render_invites_subtab(frame: &mut Frame, area: Rect, app: &App, snap: Option<
             };
             let exp = i
                 .expires_at
-                .map(short_iso)
+                .map(theme::short_iso)
                 .unwrap_or_else(|| "never".to_string());
             Row::new([
                 Cell::from(i.code.clone()),
@@ -659,6 +856,9 @@ fn render_invites_subtab(frame: &mut Frame, area: Rect, app: &App, snap: Option<
             ])
         })
         .collect();
+
+    let selected = focused.then(|| app.guild_detail_idx.min(s.invites.len() - 1));
+    app.guilds_detail_state.select(selected);
 
     let table = Table::new(
         rows,
@@ -671,34 +871,47 @@ fn render_invites_subtab(frame: &mut Frame, area: Rect, app: &App, snap: Option<
         ],
     )
     .header(
-        Row::new(["Code ([x] Revoke)", "Channel", "Inviter", "Uses", "Expires"]).style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Row::new(["Code", "Channel", "Inviter", "Uses", "Expires"])
+            .style(theme::table_header_style()),
     )
-    .row_highlight_style(
-        Style::default()
-            .bg(Color::Blue)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    );
+    .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
+    .row_highlight_style(theme::table_highlight_style(focused));
 
-    let selected = (app.guilds_focus == GuildsFocus::Detail)
-        .then(|| app.guild_detail_idx.min(s.invites.len().saturating_sub(1)));
-    let mut state = TableState::default().with_selected(selected);
-    frame.render_stateful_widget(table, area, &mut state);
+    frame.render_stateful_widget(table, area, &mut app.guilds_detail_state);
 }
 
-fn render_bans_subtab(frame: &mut Frame, area: Rect, app: &App, snap: Option<&GuildSnapshot>) {
+fn render_bans_subtab(frame: &mut Frame, area: Rect, app: &mut App, snap: Option<&GuildSnapshot>) {
     let Some(s) = snap else {
-        frame.render_widget(Paragraph::new("Loading bans..."), area);
+        app.hit_map.guilds_detail_rows = TableHitArea::default();
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "Loading bans...",
+                Style::default().fg(theme::TEXT_DIM),
+            )),
+            area,
+        );
         return;
     };
     if s.bans.is_empty() {
-        frame.render_widget(Paragraph::new("No banned users."), area);
+        app.hit_map.guilds_detail_rows = TableHitArea::default();
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "No banned users.",
+                Style::default().fg(theme::TEXT_DIM),
+            )),
+            area,
+        );
         return;
     }
+
+    let focused = app.guilds_focus == GuildsFocus::Detail;
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    app.hit_map.guilds_detail_rows = TableHitArea { outer: area, body };
 
     let rows: Vec<Row> = s
         .bans
@@ -707,10 +920,13 @@ fn render_bans_subtab(frame: &mut Frame, area: Rect, app: &App, snap: Option<&Gu
             Row::new([
                 Cell::from(b.username.clone()),
                 Cell::from(b.reason.as_deref().unwrap_or("-").to_string()),
-                Cell::from(short_iso(b.banned_at)),
+                Cell::from(theme::short_iso(b.banned_at)),
             ])
         })
         .collect();
+
+    let selected = focused.then(|| app.guild_detail_idx.min(s.bans.len() - 1));
+    app.guilds_detail_state.select(selected);
 
     let table = Table::new(
         rows,
@@ -720,22 +936,9 @@ fn render_bans_subtab(frame: &mut Frame, area: Rect, app: &App, snap: Option<&Gu
             Constraint::Min(16),
         ],
     )
-    .header(
-        Row::new(["User ([x] Unban)", "Reason", "Banned At"]).style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-    )
-    .row_highlight_style(
-        Style::default()
-            .bg(Color::Blue)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    );
+    .header(Row::new(["User", "Reason", "Banned At"]).style(theme::table_header_style()))
+    .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
+    .row_highlight_style(theme::table_highlight_style(focused));
 
-    let selected = (app.guilds_focus == GuildsFocus::Detail)
-        .then(|| app.guild_detail_idx.min(s.bans.len().saturating_sub(1)));
-    let mut state = TableState::default().with_selected(selected);
-    frame.render_stateful_widget(table, area, &mut state);
+    frame.render_stateful_widget(table, area, &mut app.guilds_detail_state);
 }

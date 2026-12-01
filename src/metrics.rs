@@ -32,7 +32,12 @@ const METRICS_TOKEN_DOMAIN: &[u8] = b"rigel-internal-metrics-v1";
 pub struct LiveMetricsSnapshot {
     pub uptime_secs: u64,
     pub http_requests_total: u64,
+    #[serde(default)]
     pub http_errors_total: u64,
+    #[serde(default)]
+    pub http_4xx_total: u64,
+    #[serde(default)]
+    pub http_5xx_total: u64,
     pub http_rate_limited_total: u64,
     pub ws_sessions: usize,
     pub ws_online_users: usize,
@@ -54,7 +59,8 @@ struct CpuSample {
 struct ServerMetricsInner {
     started_at: Instant,
     http_requests_total: AtomicU64,
-    http_errors_total: AtomicU64,
+    http_4xx_total: AtomicU64,
+    http_5xx_total: AtomicU64,
     http_rate_limited_total: AtomicU64,
     ws_events_dispatched_total: AtomicU64,
     #[cfg(target_os = "linux")]
@@ -80,7 +86,8 @@ impl ServerMetrics {
             inner: Arc::new(ServerMetricsInner {
                 started_at: Instant::now(),
                 http_requests_total: AtomicU64::new(0),
-                http_errors_total: AtomicU64::new(0),
+                http_4xx_total: AtomicU64::new(0),
+                http_5xx_total: AtomicU64::new(0),
                 http_rate_limited_total: AtomicU64::new(0),
                 ws_events_dispatched_total: AtomicU64::new(0),
                 #[cfg(target_os = "linux")]
@@ -103,8 +110,10 @@ impl ServerMetrics {
                 .http_rate_limited_total
                 .fetch_add(1, Ordering::Relaxed);
         }
-        if status.is_client_error() || status.is_server_error() {
-            self.inner.http_errors_total.fetch_add(1, Ordering::Relaxed);
+        if status.is_client_error() {
+            self.inner.http_4xx_total.fetch_add(1, Ordering::Relaxed);
+        } else if status.is_server_error() {
+            self.inner.http_5xx_total.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -123,11 +132,15 @@ impl ServerMetrics {
         max_db_conns: u32,
     ) -> LiveMetricsSnapshot {
         let (ws_sessions, ws_online_users) = hub.session_stats();
+        let c4xx = self.inner.http_4xx_total.load(Ordering::Relaxed);
+        let c5xx = self.inner.http_5xx_total.load(Ordering::Relaxed);
 
         LiveMetricsSnapshot {
             uptime_secs: self.inner.started_at.elapsed().as_secs(),
             http_requests_total: self.inner.http_requests_total.load(Ordering::Relaxed),
-            http_errors_total: self.inner.http_errors_total.load(Ordering::Relaxed),
+            http_errors_total: c4xx.saturating_add(c5xx),
+            http_4xx_total: c4xx,
+            http_5xx_total: c5xx,
             http_rate_limited_total: self.inner.http_rate_limited_total.load(Ordering::Relaxed),
             ws_sessions,
             ws_online_users,
@@ -318,5 +331,19 @@ mod tests {
             local_metrics_url(&mk("fe80::1")),
             "http://[fe80::1]:3000/_internal/metrics"
         );
+    }
+
+    #[test]
+    fn record_http_tracks_4xx_5xx_and_429_separately() {
+        let m = ServerMetrics::new();
+        m.record_http(StatusCode::OK);
+        m.record_http(StatusCode::NOT_FOUND);
+        m.record_http(StatusCode::TOO_MANY_REQUESTS);
+        m.record_http(StatusCode::INTERNAL_SERVER_ERROR);
+
+        assert_eq!(m.inner.http_requests_total.load(Ordering::Relaxed), 4);
+        assert_eq!(m.inner.http_4xx_total.load(Ordering::Relaxed), 2);
+        assert_eq!(m.inner.http_5xx_total.load(Ordering::Relaxed), 1);
+        assert_eq!(m.inner.http_rate_limited_total.load(Ordering::Relaxed), 1);
     }
 }

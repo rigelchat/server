@@ -1,0 +1,571 @@
+use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+use crate::services::admin::{self, live_sync::AdminSyncEvent};
+use crate::services::updater_service;
+use crate::tui::app::{App, AppEvent};
+use crate::tui::modals::{ConfirmAction, InputPurpose, ModalState, TextInputModal};
+
+impl App {
+    pub async fn handle_modal_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        match self.modal.take() {
+            Some(ModalState::Flags(mut flags_modal)) => match code {
+                KeyCode::Esc => self.set_ok("Flag edit cancelled."),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    flags_modal.move_up();
+                    self.modal = Some(ModalState::Flags(flags_modal));
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    flags_modal.move_down();
+                    self.modal = Some(ModalState::Flags(flags_modal));
+                }
+                KeyCode::Char(' ') => {
+                    flags_modal.toggle_selected();
+                    self.modal = Some(ModalState::Flags(flags_modal));
+                }
+                KeyCode::Enter => {
+                    match admin::users::update_user_flags(
+                        &self.db,
+                        &flags_modal.user_id,
+                        flags_modal.flags,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            self.live_sync.notify(AdminSyncEvent::RefreshUser {
+                                user_id: flags_modal.user_id,
+                            });
+                            self.reload_users().await;
+                            self.set_ok(format!("Updated flags for '{}'.", flags_modal.username));
+                        }
+                        Err(err) => {
+                            let msg = format!("Failed to update flags: {err}");
+                            self.set_err(&msg);
+                            flags_modal.error = Some(msg);
+                            self.modal = Some(ModalState::Flags(flags_modal));
+                        }
+                    }
+                }
+                _ => {
+                    self.modal = Some(ModalState::Flags(flags_modal));
+                }
+            },
+            Some(ModalState::Notice { title, lines }) => {
+                if !matches!(code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' ')) {
+                    self.modal = Some(ModalState::Notice { title, lines });
+                }
+            }
+            Some(ModalState::EnumSelect(mut enum_modal)) => match code {
+                KeyCode::Esc => self.set_ok("Selection cancelled."),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    enum_modal.move_up();
+                    self.modal = Some(ModalState::EnumSelect(enum_modal));
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    enum_modal.move_down();
+                    self.modal = Some(ModalState::EnumSelect(enum_modal));
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    let Some(val) = enum_modal.selected_value() else {
+                        return;
+                    };
+                    match admin::settings::apply_setting_value(
+                        &self.store,
+                        &self.db,
+                        enum_modal.key,
+                        Some(val),
+                    )
+                    .await
+                    {
+                        Ok(updated) => {
+                            self.settings = updated;
+                            self.stats.settings_version = self.store.version();
+                            self.set_ok(format!(
+                                "Saved '{}' = '{val}' (settings v{}).",
+                                enum_modal.key, self.stats.settings_version
+                            ));
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            self.set_err(&msg);
+                            enum_modal.error = Some(msg);
+                            self.modal = Some(ModalState::EnumSelect(enum_modal));
+                        }
+                    }
+                }
+                _ => {
+                    self.modal = Some(ModalState::EnumSelect(enum_modal));
+                }
+            },
+            Some(ModalState::CreateUser(mut create_modal)) => match code {
+                KeyCode::Esc => self.set_ok("User creation cancelled."),
+                KeyCode::Up | KeyCode::BackTab => {
+                    create_modal.move_up();
+                    self.modal = Some(ModalState::CreateUser(create_modal));
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    create_modal.move_down();
+                    self.modal = Some(ModalState::CreateUser(create_modal));
+                }
+                KeyCode::Char('r') if modifiers.contains(KeyModifiers::CONTROL) => {
+                    create_modal.show_password = !create_modal.show_password;
+                    self.modal = Some(ModalState::CreateUser(create_modal));
+                }
+                KeyCode::Char(' ') if !create_modal.is_text_field() => {
+                    create_modal.toggle_current();
+                    self.modal = Some(ModalState::CreateUser(create_modal));
+                }
+                KeyCode::Backspace if create_modal.is_text_field() => {
+                    create_modal.backspace();
+                    self.modal = Some(ModalState::CreateUser(create_modal));
+                }
+                KeyCode::Char('u')
+                    if create_modal.is_text_field()
+                        && modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    create_modal.clear_field();
+                    self.modal = Some(ModalState::CreateUser(create_modal));
+                }
+                KeyCode::Char(ch)
+                    if create_modal.is_text_field()
+                        && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    create_modal.insert_char(ch);
+                    self.modal = Some(ModalState::CreateUser(create_modal));
+                }
+                KeyCode::Enter => {
+                    let email_opt = (!create_modal.email.trim().is_empty())
+                        .then_some(create_modal.email.as_str());
+                    let pw_opt = (!create_modal.password.trim().is_empty())
+                        .then_some(create_modal.password.as_str());
+                    match admin::users::create_user(
+                        &self.db,
+                        &self.store,
+                        &create_modal.username,
+                        email_opt,
+                        pw_opt,
+                        create_modal.is_bot,
+                        create_modal.is_staff,
+                    )
+                    .await
+                    {
+                        Ok((username, plain_pw)) => {
+                            self.users_page = 0;
+                            self.users_idx = 0;
+                            self.reload_users().await;
+                            self.spawn_stats_refresh();
+                            self.set_ok(format!("Created user '{username}'."));
+                            if let Some(pw) = plain_pw {
+                                self.modal = Some(ModalState::Notice {
+                                    title: format!("User Created: {username}"),
+                                    lines: vec![
+                                        format!("Username : {username}"),
+                                        format!("Password : {pw}"),
+                                        String::new(),
+                                        "Save this password now — it will not be shown again."
+                                            .to_string(),
+                                    ],
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            self.set_err(&msg);
+                            create_modal.error = Some(msg);
+                            self.modal = Some(ModalState::CreateUser(create_modal));
+                        }
+                    }
+                }
+                _ => {
+                    self.modal = Some(ModalState::CreateUser(create_modal));
+                }
+            },
+            Some(ModalState::Help { mut scroll }) => match code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?' | 'q' | ' ') => {}
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    self.modal = Some(ModalState::Help { scroll });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = scroll.saturating_add(1).min(20);
+                    self.modal = Some(ModalState::Help { scroll });
+                }
+                KeyCode::PageUp => {
+                    scroll = scroll.saturating_sub(5);
+                    self.modal = Some(ModalState::Help { scroll });
+                }
+                KeyCode::PageDown => {
+                    scroll = scroll.saturating_add(5).min(20);
+                    self.modal = Some(ModalState::Help { scroll });
+                }
+                _ => {
+                    self.modal = Some(ModalState::Help { scroll });
+                }
+            },
+            Some(ModalState::Confirm {
+                action,
+                title,
+                message,
+            }) => match code {
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                    self.execute_confirm_action(action).await;
+                }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                    self.set_ok("Action cancelled.");
+                }
+                _ => {
+                    self.modal = Some(ModalState::Confirm {
+                        action,
+                        title,
+                        message,
+                    });
+                }
+            },
+            Some(ModalState::Input(mut input_modal)) => match code {
+                KeyCode::Esc => self.set_ok("Input cancelled."),
+                KeyCode::Enter => self.submit_input_modal(input_modal).await,
+                KeyCode::Char('r')
+                    if input_modal.is_secret() && modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    input_modal.show_secret = !input_modal.show_secret;
+                    self.modal = Some(ModalState::Input(input_modal));
+                }
+                KeyCode::Backspace => {
+                    input_modal.backspace();
+                    self.modal = Some(ModalState::Input(input_modal));
+                }
+                KeyCode::Delete => {
+                    input_modal.delete();
+                    self.modal = Some(ModalState::Input(input_modal));
+                }
+                KeyCode::Left => {
+                    input_modal.move_left();
+                    self.modal = Some(ModalState::Input(input_modal));
+                }
+                KeyCode::Right => {
+                    input_modal.move_right();
+                    self.modal = Some(ModalState::Input(input_modal));
+                }
+                KeyCode::Home => {
+                    input_modal.move_home();
+                    self.modal = Some(ModalState::Input(input_modal));
+                }
+                KeyCode::End => {
+                    input_modal.move_end();
+                    self.modal = Some(ModalState::Input(input_modal));
+                }
+                KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
+                    input_modal.clear();
+                    self.modal = Some(ModalState::Input(input_modal));
+                }
+                KeyCode::Char(ch)
+                    if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    input_modal.insert_char(ch);
+                    self.modal = Some(ModalState::Input(input_modal));
+                }
+                _ => {
+                    self.modal = Some(ModalState::Input(input_modal));
+                }
+            },
+            None => {}
+        }
+    }
+
+    async fn submit_input_modal(&mut self, mut modal: TextInputModal) {
+        let trimmed = modal.input.trim().to_string();
+        let opt = (!trimmed.is_empty()).then_some(trimmed.as_str());
+
+        match modal.purpose.clone() {
+            InputPurpose::EditSetting { key } => {
+                match admin::settings::apply_setting_value(&self.store, &self.db, key, opt).await {
+                    Ok(updated) => {
+                        self.settings = updated;
+                        self.stats.settings_version = self.store.version();
+                        if key == "branding.owner_id" {
+                            self.refresh_branding_owner_name().await;
+                        }
+                        self.set_ok(format!(
+                            "Saved '{key}' (settings v{}).",
+                            self.stats.settings_version
+                        ));
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.set_err(&msg);
+                        modal.error = Some(msg);
+                        self.modal = Some(ModalState::Input(modal));
+                    }
+                }
+            }
+            InputPurpose::ResetPassword { user_id, username } => {
+                match admin::users::reset_user_password(&self.db, &user_id, opt).await {
+                    Ok(new_pw) => {
+                        self.live_sync
+                            .notify(AdminSyncEvent::CloseUserSessions { user_id });
+                        self.reload_users().await;
+                        self.spawn_stats_refresh();
+                        self.set_ok(format!(
+                            "Password reset for '{username}' (sessions revoked)."
+                        ));
+                        self.modal = Some(ModalState::Notice {
+                            title: format!("Password Reset: {username}"),
+                            lines: vec![
+                                format!("New Password : {new_pw}"),
+                                String::new(),
+                                "All active sessions for this user have been revoked.".to_string(),
+                                "Save this password now — it will not be shown again.".to_string(),
+                            ],
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.set_err(&msg);
+                        modal.error = Some(msg);
+                        self.modal = Some(ModalState::Input(modal));
+                    }
+                }
+            }
+            InputPurpose::RejectDiscovery { guild_id } => {
+                match admin::guilds::reject_discovery(&self.db, &guild_id, opt).await {
+                    Ok(()) => {
+                        self.live_sync
+                            .notify(AdminSyncEvent::GuildUpdated { guild_id });
+                        self.reload_guilds_and_discovery().await;
+                        self.spawn_stats_refresh();
+                        self.set_ok("Rejected discovery application.");
+                    }
+                    Err(err) => self.set_err(format!("Reject failed: {err}")),
+                }
+            }
+            InputPurpose::RemoveDiscovery { guild_id } => {
+                match admin::guilds::remove_discovery(&self.db, &guild_id, opt).await {
+                    Ok(()) => {
+                        self.live_sync
+                            .notify(AdminSyncEvent::GuildUpdated { guild_id });
+                        self.reload_guilds_and_discovery().await;
+                        self.spawn_stats_refresh();
+                        self.set_ok("Removed guild from discovery.");
+                    }
+                    Err(err) => self.set_err(format!("Remove failed: {err}")),
+                }
+            }
+            InputPurpose::BanGuildMember {
+                guild_id,
+                user_id,
+                username,
+            } => match admin::guilds::ban_member(&self.db, &guild_id, &user_id, opt).await {
+                Ok(()) => {
+                    self.live_sync
+                        .notify(AdminSyncEvent::GuildMemberRemoved { guild_id, user_id });
+                    self.reload_guilds_and_discovery().await;
+                    self.set_ok(format!("Banned '{username}'."));
+                }
+                Err(err) => self.set_err(format!("Ban failed: {err}")),
+            },
+        }
+    }
+
+    async fn execute_confirm_action(&mut self, action: ConfirmAction) {
+        match action {
+            ConfirmAction::RevokeSingleSession {
+                user_id,
+                username,
+                session_id,
+            } => match admin::users::revoke_single_session(&self.db, &user_id, &session_id).await {
+                Ok(true) => {
+                    self.live_sync.notify(AdminSyncEvent::CloseAuthSession {
+                        user_id,
+                        session_id,
+                    });
+                    self.reload_users().await;
+                    self.spawn_stats_refresh();
+                    self.set_ok(format!("Revoked session for '{username}'."));
+                }
+                Ok(false) => self.set_err("Session was already removed."),
+                Err(err) => self.set_err(format!("Failed to revoke session: {err}")),
+            },
+            ConfirmAction::RevokeUserSessions { user_id, username } => {
+                match admin::users::revoke_user_sessions(&self.db, &user_id).await {
+                    Ok(removed) => {
+                        self.live_sync
+                            .notify(AdminSyncEvent::CloseUserSessions { user_id });
+                        self.reload_users().await;
+                        self.spawn_stats_refresh();
+                        self.set_ok(format!("Revoked {removed} session(s) for '{username}'."));
+                    }
+                    Err(err) => self.set_err(format!("Failed to revoke sessions: {err}")),
+                }
+            }
+            ConfirmAction::ClearUserProfile { user_id, username } => {
+                match admin::users::clear_user_profile(&self.db, &user_id).await {
+                    Ok(()) => {
+                        self.live_sync
+                            .notify(AdminSyncEvent::RefreshUser { user_id });
+                        self.reload_users().await;
+                        self.set_ok(format!("Cleared profile metadata for '{username}'."));
+                    }
+                    Err(err) => self.set_err(format!("Failed to clear profile: {err}")),
+                }
+            }
+            ConfirmAction::DeleteUser { user_id, username } => {
+                match admin::users::delete_user(&self.db, &user_id).await {
+                    Ok(()) => {
+                        self.live_sync
+                            .notify(AdminSyncEvent::CloseUserSessions { user_id });
+                        self.reload_users().await;
+                        self.spawn_stats_refresh();
+                        self.set_ok(format!("Deleted user '{username}'."));
+                    }
+                    Err(err) => self.set_err(format!("{err}")),
+                }
+            }
+            ConfirmAction::DeleteGuild { guild_id, name } => {
+                match admin::guilds::delete_guild(&self.db, &guild_id).await {
+                    Ok(()) => {
+                        self.live_sync
+                            .notify(AdminSyncEvent::GuildDeleted { guild_id });
+                        self.reload_guilds_and_discovery().await;
+                        self.spawn_stats_refresh();
+                        self.set_ok(format!("Deleted community '{name}'."));
+                    }
+                    Err(err) => self.set_err(format!("{err}")),
+                }
+            }
+            ConfirmAction::TransferGuildOwnership {
+                guild_id,
+                guild_name,
+                new_owner_id,
+                new_owner_name,
+            } => {
+                match admin::guilds::transfer_ownership(&self.db, &guild_id, &new_owner_id).await {
+                    Ok(()) => {
+                        self.live_sync
+                            .notify(AdminSyncEvent::GuildUpdated { guild_id });
+                        self.reload_guilds_and_discovery().await;
+                        self.set_ok(format!(
+                            "Transferred ownership of '{guild_name}' to '{new_owner_name}'."
+                        ));
+                    }
+                    Err(err) => self.set_err(format!("Transfer failed: {err}")),
+                }
+            }
+            ConfirmAction::KickGuildMember {
+                guild_id,
+                user_id,
+                username,
+            } => match admin::guilds::kick_member(&self.db, &guild_id, &user_id).await {
+                Ok(()) => {
+                    self.live_sync
+                        .notify(AdminSyncEvent::GuildMemberRemoved { guild_id, user_id });
+                    self.reload_guilds_and_discovery().await;
+                    self.set_ok(format!("Kicked '{username}'."));
+                }
+                Err(err) => self.set_err(format!("Kick failed: {err}")),
+            },
+            ConfirmAction::UnbanGuildUser {
+                guild_id,
+                user_id,
+                username,
+            } => match admin::guilds::unban_user(&self.db, &guild_id, &user_id).await {
+                Ok(true) => {
+                    self.reload_guilds_and_discovery().await;
+                    self.set_ok(format!("Unbanned '{username}'."));
+                }
+                Ok(false) => self.set_err("Ban entry was already removed."),
+                Err(err) => self.set_err(format!("Unban failed: {err}")),
+            },
+            ConfirmAction::RevokeGuildInvite { guild_id, code } => {
+                match admin::guilds::revoke_invite(&self.db, &guild_id, &code).await {
+                    Ok(true) => {
+                        self.reload_guilds_and_discovery().await;
+                        self.set_ok(format!("Revoked invite '{code}'."));
+                    }
+                    Ok(false) => self.set_err("Invite was already removed."),
+                    Err(err) => self.set_err(format!("Revoke failed: {err}")),
+                }
+            }
+            ConfirmAction::DeleteGuildChannel {
+                guild_id,
+                channel_id,
+                channel_name,
+            } => match admin::guilds::delete_channel(&self.db, &guild_id, &channel_id).await {
+                Ok(true) => {
+                    self.live_sync.notify(AdminSyncEvent::ChannelDeleted {
+                        guild_id,
+                        channel_id,
+                    });
+                    self.reload_guilds_and_discovery().await;
+                    self.spawn_stats_refresh();
+                    self.set_ok(format!("Deleted channel '#{channel_name}'."));
+                }
+                Ok(false) => self.set_err("Channel was already deleted."),
+                Err(err) => self.set_err(format!("Delete failed: {err}")),
+            },
+            ConfirmAction::ResetSetting { key, label } => {
+                match admin::settings::reset_setting_to_default(&self.store, &self.db, key).await {
+                    Ok(updated) => {
+                        self.settings = updated;
+                        self.stats.settings_version = self.store.version();
+                        if key == "branding.owner_id" {
+                            self.refresh_branding_owner_name().await;
+                        }
+                        self.set_ok(format!(
+                            "Reset '{label}' to default (settings v{}).",
+                            self.stats.settings_version
+                        ));
+                    }
+                    Err(err) => self.set_err(format!("Reset failed: {err}")),
+                }
+            }
+            ConfirmAction::PurgeExpiredSessions => {
+                match admin::cleanup_expired_sessions(&self.db).await {
+                    Ok(removed) => {
+                        self.spawn_stats_refresh();
+                        self.spawn_system_snapshot_load();
+                        self.set_ok(format!("Purged {removed} expired session(s)."));
+                    }
+                    Err(err) => self.set_err(format!("Session cleanup failed: {err}")),
+                }
+            }
+            ConfirmAction::PurgeExpiredInvites => {
+                match admin::system::cleanup_expired_invites(&self.db).await {
+                    Ok(removed) => {
+                        self.spawn_system_snapshot_load();
+                        self.set_ok(format!("Purged {removed} expired/exhausted invite(s)."));
+                    }
+                    Err(err) => self.set_err(format!("Invite cleanup failed: {err}")),
+                }
+            }
+            ConfirmAction::ResetEmojiCache => match admin::system::reset_emoji_cache_marker() {
+                Ok(true) => {
+                    self.spawn_system_snapshot_load();
+                    self.set_ok(
+                        "Removed static/emoji/.ready. Restart rigel-server to re-sync SVGs.",
+                    );
+                }
+                Ok(false) => self.set_ok("Twemoji marker was already absent."),
+                Err(err) => self.set_err(err),
+            },
+            ConfirmAction::InstallUpdate => {
+                let Some(release) = self.update_check.as_ref().map(|c| c.release.clone()) else {
+                    self.set_err("No release metadata available.");
+                    return;
+                };
+                self.update_installing = true;
+                let tag_name = release.tag_name.clone();
+                self.set_ok(format!(
+                    "Downloading & verifying {tag_name} in background..."
+                ));
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    let result = updater_service::apply_update(&release).await;
+                    let _ = tx.send(AppEvent::UpdateApplied { tag_name, result });
+                });
+            }
+            ConfirmAction::ControlService { action } => {
+                self.set_ok(format!("Executing service {}...", action.verb()));
+                self.spawn_service_action(action);
+            }
+        }
+    }
+}

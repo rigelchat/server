@@ -1,4 +1,5 @@
 use crate::constants::flags::UserFlags;
+use crate::services::startup_service::ServiceAction;
 
 pub const USER_FLAG_ITEMS: &[(UserFlags, &str, &str)] = &[
     (UserFlags::STAFF, "STAFF", "Instance staff member"),
@@ -27,13 +28,10 @@ pub enum InputPurpose {
     EditSetting {
         key: &'static str,
     },
-    SearchSettings,
-    SearchUsers,
     ResetPassword {
         user_id: String,
         username: String,
     },
-    SearchGuilds,
     RejectDiscovery {
         guild_id: String,
     },
@@ -103,6 +101,9 @@ pub enum ConfirmAction {
     PurgeExpiredInvites,
     ResetEmojiCache,
     InstallUpdate,
+    ControlService {
+        action: ServiceAction,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +157,7 @@ pub struct CreateUserModal {
     pub username: String,
     pub email: String,
     pub password: String,
+    pub show_password: bool,
     pub is_bot: bool,
     pub is_staff: bool,
     pub email_required: bool,
@@ -167,12 +169,17 @@ impl CreateUserModal {
     pub const FIELD_COUNT: usize = 5;
 
     pub fn new(email_required: bool) -> Self {
+        Self::with_staff(email_required, false)
+    }
+
+    pub fn with_staff(email_required: bool, is_staff: bool) -> Self {
         Self {
             username: String::new(),
             email: String::new(),
             password: String::new(),
+            show_password: false,
             is_bot: false,
-            is_staff: false,
+            is_staff,
             email_required,
             selected: 0,
             error: None,
@@ -286,6 +293,7 @@ pub struct TextInputModal {
     pub nullable: bool,
     pub input: String,
     pub cursor_char: usize,
+    pub show_secret: bool,
     pub error: Option<String>,
 }
 
@@ -305,8 +313,13 @@ impl TextInputModal {
             nullable,
             input: initial,
             cursor_char,
+            show_secret: false,
             error: None,
         }
+    }
+
+    pub fn is_secret(&self) -> bool {
+        matches!(self.purpose, InputPurpose::ResetPassword { .. })
     }
 
     fn byte_index_at_char(&self, char_idx: usize) -> usize {
@@ -387,7 +400,9 @@ pub enum ModalState {
         title: String,
         lines: Vec<String>,
     },
-    Help,
+    Help {
+        scroll: u16,
+    },
 }
 
 #[cfg(test)]
@@ -397,9 +412,11 @@ mod tests {
     #[test]
     fn text_input_modal_handles_multibyte_utf8_safely() {
         let mut modal = TextInputModal::new(
-            InputPurpose::SearchUsers,
-            "Search",
-            "Filter",
+            InputPurpose::EditSetting {
+                key: "branding.name",
+            },
+            "Edit",
+            "Name",
             true,
             "Café".to_string(),
         );

@@ -3,23 +3,43 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap},
+    widgets::{Cell, Paragraph, Row, Table, Wrap},
 };
 
-use crate::tui::app::{App, USERS_PAGE_SIZE, UserDetailTab, UsersFocus};
-use crate::tui::ui_tabs::short_iso;
+use crate::tui::app::{App, TableHitArea, USERS_PAGE_SIZE, UserDetailTab, UsersFocus};
+use crate::tui::theme;
 
-pub fn render_users(frame: &mut Frame, area: Rect, app: &App) {
+pub fn render_users(frame: &mut Frame, area: Rect, app: &mut App) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
+        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
         .split(area);
 
     render_users_list(frame, cols[0], app);
     render_user_detail(frame, cols[1], app);
 }
 
-fn render_users_list(frame: &mut Frame, area: Rect, app: &App) {
+fn render_users_list(frame: &mut Frame, area: Rect, app: &mut App) {
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .split(area);
+
+    app.hit_map.users_search_bar = layout[0];
+    let shown_query = if app.users_search_active {
+        &app.users_search_buf
+    } else {
+        &app.users_search
+    };
+    theme::render_inline_search(
+        frame,
+        layout[0],
+        "Press [/] to search user, display name, email, or ID",
+        shown_query,
+        app.users_search_active,
+    );
+
+    let list_area = layout[1];
     let total_pages = app.users_total.max(1).div_ceil(u64::from(USERS_PAGE_SIZE));
     let start_num = if app.users.is_empty() {
         0
@@ -32,31 +52,54 @@ fn render_users_list(frame: &mut Frame, area: Rect, app: &App) {
         start_num + app.users.len() as u64 - 1
     };
 
-    let mut title = format!(
-        " Users ({start_num}-{end_num} / {}) [{} │ {}] ",
+    let title = format!(
+        " Users ({start_num}-{end_num} / {}) [{} · {}] ",
         app.users_total,
         app.users_filter.label(),
         app.users_sort.label(),
     );
-    if !app.users_search.is_empty() {
-        title.push_str(&format!("[search: \"{}\"] ", app.users_search));
-    }
+    let bottom_title = format!(
+        " Page {}/{} (PgUp/PgDn) ",
+        u64::from(app.users_page) + 1,
+        total_pages
+    );
+
+    let focused = app.users_focus == UsersFocus::List && !app.users_search_active;
+    let block = theme::panel_block(title, focused).title_bottom(
+        Line::from(Span::styled(
+            bottom_title,
+            Style::default().fg(theme::TEXT_DIM),
+        ))
+        .right_aligned(),
+    );
+
+    let inner = block.inner(list_area);
+    let body = Rect::new(
+        inner.x,
+        inner.y.saturating_add(1),
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+    app.hit_map.users_list = TableHitArea {
+        outer: list_area,
+        body,
+    };
 
     let rows: Vec<Row> = app
         .users
         .iter()
         .map(|u| {
             let (role_label, role_style) = if u.bot {
-                ("BOT", Style::default().fg(Color::Magenta))
+                ("BOT", Style::default().fg(theme::VIOLET))
             } else if u.is_staff() {
                 (
                     "STAFF",
                     Style::default()
-                        .fg(Color::Yellow)
+                        .fg(theme::WARN)
                         .add_modifier(Modifier::BOLD),
                 )
             } else {
-                ("USER", Style::default().fg(Color::Gray))
+                ("USER", Style::default().fg(theme::TEXT_MUTED))
             };
             Row::new([
                 Cell::from(format!("{}#{}", u.username, u.discriminator)),
@@ -67,17 +110,8 @@ fn render_users_list(frame: &mut Frame, area: Rect, app: &App) {
         })
         .collect();
 
-    let border_style = if app.users_focus == UsersFocus::List {
-        Style::default().fg(Color::Cyan)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
-
-    let bottom_title = format!(
-        " Page {}/{} (PgUp/PgDn) ",
-        u64::from(app.users_page) + 1,
-        total_pages
-    );
+    let selected = (!app.users.is_empty()).then_some(app.users_idx);
+    app.users_list_state.select(selected);
 
     let table = Table::new(
         rows,
@@ -85,114 +119,154 @@ fn render_users_list(frame: &mut Frame, area: Rect, app: &App) {
             Constraint::Percentage(52),
             Constraint::Length(7),
             Constraint::Length(7),
-            Constraint::Min(6),
+            Constraint::Min(5),
         ],
     )
-    .header(
-        Row::new(["Username", "Role", "Guilds", "Sess."]).style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-    )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(border_style)
-            .title(title)
-            .title_bottom(bottom_title),
-    )
-    .row_highlight_style(
-        Style::default()
-            .bg(Color::Blue)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    );
+    .header(Row::new(["Username", "Role", "Guilds", "Sess"]).style(theme::table_header_style()))
+    .block(block)
+    .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
+    .row_highlight_style(theme::table_highlight_style(focused));
 
-    let mut state = TableState::default().with_selected(if app.users.is_empty() {
-        None
-    } else {
-        Some(app.users_idx)
-    });
-    frame.render_stateful_widget(table, area, &mut state);
+    frame.render_stateful_widget(table, list_area, &mut app.users_list_state);
+    if app.users.len() > body.height as usize {
+        theme::render_scrollbar(frame, list_area, app.users.len(), selected.unwrap_or(0));
+    }
 }
 
-fn render_user_detail(frame: &mut Frame, area: Rect, app: &App) {
-    let border_style = if app.users_focus == UsersFocus::Detail {
-        Style::default().fg(Color::Cyan)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
+fn render_user_detail(frame: &mut Frame, area: Rect, app: &mut App) {
+    let focused = app.users_focus == UsersFocus::Detail;
+    app.hit_map.users_detail_area = area;
 
-    let Some(user) = app.users.get(app.users_idx) else {
-        let empty = Paragraph::new("No users match the current filter.").block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(border_style)
-                .title(" User Inspector "),
-        );
+    let Some(user) = app.users.get(app.users_idx).cloned() else {
+        let empty = Paragraph::new(Span::styled(
+            "No users match the current filter.",
+            Style::default().fg(theme::TEXT_MUTED),
+        ))
+        .block(theme::panel_block(" User Inspector ", focused));
         frame.render_widget(empty, area);
         return;
     };
 
-    let snap = app.user_snapshot.as_ref().filter(|s| s.user_id == user.id);
-
-    let outer = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(format!(
-            " {}#{} ({}) ",
-            user.username, user.discriminator, user.id
-        ));
+    let snap = app
+        .user_snapshot
+        .as_ref()
+        .filter(|s| s.user_id == user.id)
+        .cloned();
+    let outer = theme::panel_block(
+        format!(" {}#{} ({}) ", user.username, user.discriminator, user.id),
+        focused,
+    );
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
+    if inner.is_empty() {
+        return;
+    }
 
     let layout = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(2), Constraint::Min(4)])
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(4),
+            Constraint::Length(2),
+        ])
         .split(inner);
 
-    let sess_cnt = snap.map_or(user.session_count as usize, |s| s.sessions.len());
-    let guild_cnt = snap.map_or(user.guild_count as usize, |s| s.guilds.len());
+    let sess_cnt = snap
+        .as_ref()
+        .map_or(user.session_count as usize, |s| s.sessions.len());
+    let guild_cnt = snap
+        .as_ref()
+        .map_or(user.guild_count as usize, |s| s.guilds.len());
 
-    let sub_spans: Vec<Span> = [
+    let tabs = [
         (UserDetailTab::Profile, "Profile".to_string()),
         (UserDetailTab::Sessions, format!("Sessions ({sess_cnt})")),
         (UserDetailTab::Guilds, format!("Guilds ({guild_cnt})")),
-    ]
-    .into_iter()
-    .enumerate()
-    .flat_map(|(idx, (tab, label))| {
-        let mut items = Vec::new();
-        if idx > 0 {
-            items.push(Span::styled("  │  ", Style::default().fg(Color::DarkGray)));
-        }
-        if app.user_detail_tab == tab {
-            items.push(Span::styled(
-                format!("[{label}]"),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            items.push(Span::styled(label, Style::default().fg(Color::Gray)));
-        }
-        items
-    })
-    .collect();
+    ];
 
-    let mut tab_line = sub_spans;
-    tab_line.push(Span::styled(
+    let mut sub_spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_x = layout[0].x;
+    for (idx, (tab, label)) in tabs.into_iter().enumerate() {
+        if idx > 0 {
+            sub_spans.push(Span::styled(
+                "  │  ",
+                Style::default().fg(theme::BORDER_MUTED),
+            ));
+            cur_x = cur_x.saturating_add(5);
+        }
+        let is_active = app.user_detail_tab == tab;
+        let text = format!(" {label} ");
+        let pill_w = theme::display_width(&text) as u16;
+        if cur_x < layout[0].right() {
+            app.hit_map.users_subtabs.push((
+                Rect::new(cur_x, layout[0].y, pill_w.min(layout[0].right() - cur_x), 1),
+                tab,
+            ));
+        }
+        cur_x = cur_x.saturating_add(pill_w);
+        let style = if is_active {
+            Style::default()
+                .bg(theme::SEL_ACTIVE_BG)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::TEXT_MUTED)
+        };
+        sub_spans.push(Span::styled(text, style));
+    }
+    sub_spans.push(Span::styled(
         "   ([ / ] switch)",
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(theme::TEXT_DIM),
     ));
-    frame.render_widget(Paragraph::new(Line::from(tab_line)), layout[0]);
+    frame.render_widget(Paragraph::new(Line::from(sub_spans)), layout[0]);
 
     match app.user_detail_tab {
-        UserDetailTab::Profile => render_user_profile_subtab(frame, layout[1], user, snap),
-        UserDetailTab::Sessions => render_user_sessions_subtab(frame, layout[1], app, snap),
-        UserDetailTab::Guilds => render_user_guilds_subtab(frame, layout[1], app, snap),
+        UserDetailTab::Profile => {
+            app.hit_map.users_detail_rows = TableHitArea::default();
+            render_user_profile_subtab(frame, layout[1], &user, snap.as_ref());
+        }
+        UserDetailTab::Sessions => {
+            render_user_sessions_subtab(frame, layout[1], app, snap.as_ref())
+        }
+        UserDetailTab::Guilds => render_user_guilds_subtab(frame, layout[1], app, snap.as_ref()),
     }
+
+    render_user_action_bar(frame, layout[2], app.user_detail_tab);
+}
+
+fn render_user_action_bar(frame: &mut Frame, area: Rect, tab: UserDetailTab) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(area);
+    let divider = "─".repeat(rows[0].width as usize);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            divider,
+            Style::default().fg(theme::BORDER_MUTED),
+        )),
+        rows[0],
+    );
+    let actions: &[(&str, &str)] = match tab {
+        UserDetailTab::Profile => &[
+            ("f", "Flags"),
+            ("p", "Reset PW"),
+            ("v", "Verify"),
+            ("m", "Clear"),
+            ("o", "Revoke All"),
+            ("x", "Delete"),
+        ],
+        UserDetailTab::Sessions => &[
+            ("↑/↓", "Select"),
+            ("x", "Revoke Session"),
+            ("o", "Revoke All"),
+        ],
+        UserDetailTab::Guilds => &[("↑/↓", "Select"), ("Enter", "Open Community")],
+    };
+    frame.render_widget(
+        Paragraph::new(theme::build_keycap_line(actions, rows[1].width)),
+        rows[1],
+    );
 }
 
 fn render_user_profile_subtab(
@@ -202,60 +276,75 @@ fn render_user_profile_subtab(
     snap: Option<&crate::services::admin::users::UserSnapshot>,
 ) {
     let verif_span = if user.verified {
-        Span::styled("verified", Style::default().fg(Color::Green))
+        Span::styled("verified", Style::default().fg(theme::OK))
     } else {
-        Span::styled("unverified", Style::default().fg(Color::Yellow))
+        Span::styled("unverified", Style::default().fg(theme::WARN))
     };
 
     let mut lines = vec![
+        theme::kv_line(
+            "Display",
+            11,
+            Span::raw(user.global_name.as_deref().unwrap_or("(none)").to_string()),
+        ),
         Line::from(vec![
-            Span::styled("Display  : ", Style::default().fg(Color::DarkGray)),
-            Span::raw(user.global_name.as_deref().unwrap_or("(none)")),
-        ]),
-        Line::from(vec![
-            Span::styled("Email    : ", Style::default().fg(Color::DarkGray)),
-            Span::raw(user.email.as_deref().unwrap_or("(none)")),
+            Span::styled(
+                format!("{:<11}", "Email"),
+                Style::default().fg(theme::TEXT_MUTED),
+            ),
+            Span::raw(user.email.as_deref().unwrap_or("(none)").to_string()),
             Span::raw("  ["),
             verif_span,
             Span::raw("]"),
         ]),
         Line::from(vec![
-            Span::styled("Account  : ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{:<11}", "Account"),
+                Style::default().fg(theme::TEXT_MUTED),
+            ),
             Span::raw(if user.bot { "Bot" } else { "Human" }),
-            Span::styled("  │  Created: ", Style::default().fg(Color::DarkGray)),
-            Span::raw(short_iso(user.created_at)),
+            Span::styled("  │  Created: ", Style::default().fg(theme::TEXT_MUTED)),
+            Span::raw(theme::short_iso(user.created_at)),
         ]),
-        Line::from(vec![
-            Span::styled("Flags    : ", Style::default().fg(Color::DarkGray)),
+        theme::kv_line(
+            "Flags",
+            11,
             Span::styled(
                 user.flag_summary(),
                 Style::default().fg(if user.is_staff() {
-                    Color::Yellow
+                    theme::WARN
                 } else {
-                    Color::White
+                    Color::Reset
                 }),
             ),
-        ]),
+        ),
     ];
 
     match snap {
         Some(s) => {
             lines.push(Line::from(vec![
-                Span::styled("Password : ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("{:<11}", "Password"),
+                    Style::default().fg(theme::TEXT_MUTED),
+                ),
                 Span::raw(if s.has_password { "set" } else { "none" }),
-                Span::styled("  │  Pronouns: ", Style::default().fg(Color::DarkGray)),
-                Span::raw(s.pronouns.as_deref().unwrap_or("-")),
+                Span::styled("  │  Pronouns: ", Style::default().fg(theme::TEXT_MUTED)),
+                Span::raw(s.pronouns.as_deref().unwrap_or("-").to_string()),
             ]));
             lines.push(Line::from(vec![
-                Span::styled("Avatar   : ", Style::default().fg(Color::DarkGray)),
-                Span::raw(s.avatar.as_deref().unwrap_or("(none)")),
-                Span::styled("  │  Banner: ", Style::default().fg(Color::DarkGray)),
-                Span::raw(s.banner.as_deref().unwrap_or("(none)")),
+                Span::styled(
+                    format!("{:<11}", "Avatar"),
+                    Style::default().fg(theme::TEXT_MUTED),
+                ),
+                Span::raw(s.avatar.as_deref().unwrap_or("(none)").to_string()),
+                Span::styled("  │  Banner: ", Style::default().fg(theme::TEXT_MUTED)),
+                Span::raw(s.banner.as_deref().unwrap_or("(none)").to_string()),
             ]));
-            lines.push(Line::from(vec![
-                Span::styled("Bio      : ", Style::default().fg(Color::DarkGray)),
-                Span::raw(s.bio.as_deref().unwrap_or("(none)")),
-            ]));
+            lines.push(theme::kv_line(
+                "Bio",
+                11,
+                Span::raw(s.bio.as_deref().unwrap_or("(none)").to_string()),
+            ));
             let owned_count = s.guilds.iter().filter(|g| g.is_owner).count();
             if owned_count > 0 {
                 lines.push(Line::from(""));
@@ -263,7 +352,7 @@ fn render_user_profile_subtab(
                     format!(
                         "Note: Owns {owned_count} community(ies) — see Guilds sub-tab before deletion."
                     ),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(theme::WARN),
                 )));
             }
         }
@@ -271,16 +360,10 @@ fn render_user_profile_subtab(
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "Loading profile details...",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme::TEXT_DIM),
             )));
         }
     }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Actions: [f] Flags  [p] Reset PW  [v] Toggle Verified  [m] Clear Profile  [o] Revoke All  [x] Delete",
-        Style::default().fg(Color::DarkGray),
-    )));
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
 }
@@ -288,29 +371,40 @@ fn render_user_profile_subtab(
 fn render_user_sessions_subtab(
     frame: &mut Frame,
     area: Rect,
-    app: &App,
+    app: &mut App,
     snap: Option<&crate::services::admin::users::UserSnapshot>,
 ) {
     let Some(s) = snap else {
+        app.hit_map.users_detail_rows = TableHitArea::default();
         frame.render_widget(
             Paragraph::new(Span::styled(
                 "Loading sessions...",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme::TEXT_DIM),
             )),
             area,
         );
         return;
     };
     if s.sessions.is_empty() {
+        app.hit_map.users_detail_rows = TableHitArea::default();
         frame.render_widget(
             Paragraph::new(Span::styled(
                 "No active sessions for this user.",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme::TEXT_DIM),
             )),
             area,
         );
         return;
     }
+
+    let focused = app.users_focus == UsersFocus::Detail;
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    app.hit_map.users_detail_rows = TableHitArea { outer: area, body };
 
     let rows: Vec<Row> = s
         .sessions
@@ -322,10 +416,13 @@ fn render_user_sessions_subtab(
                 Cell::from(short_id),
                 Cell::from(sess.os.as_deref().unwrap_or("-").to_string()),
                 Cell::from(sess.platform.as_deref().unwrap_or("-").to_string()),
-                Cell::from(short_iso(last_ts)),
+                Cell::from(theme::short_iso(last_ts)),
             ])
         })
         .collect();
+
+    let selected = focused.then(|| app.user_detail_idx.min(s.sessions.len() - 1));
+    app.users_detail_state.select(selected);
 
     let table = Table::new(
         rows,
@@ -337,51 +434,51 @@ fn render_user_sessions_subtab(
         ],
     )
     .header(
-        Row::new(["Session", "OS", "Platform", "Last Active"]).style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Row::new(["Session", "OS", "Platform", "Last Active"]).style(theme::table_header_style()),
     )
-    .row_highlight_style(
-        Style::default()
-            .bg(Color::Blue)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    );
+    .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
+    .row_highlight_style(theme::table_highlight_style(focused));
 
-    let selected = (app.users_focus == UsersFocus::Detail)
-        .then(|| app.user_detail_idx.min(s.sessions.len().saturating_sub(1)));
-    let mut state = TableState::default().with_selected(selected);
-    frame.render_stateful_widget(table, area, &mut state);
+    frame.render_stateful_widget(table, area, &mut app.users_detail_state);
 }
 
 fn render_user_guilds_subtab(
     frame: &mut Frame,
     area: Rect,
-    app: &App,
+    app: &mut App,
     snap: Option<&crate::services::admin::users::UserSnapshot>,
 ) {
     let Some(s) = snap else {
+        app.hit_map.users_detail_rows = TableHitArea::default();
         frame.render_widget(
             Paragraph::new(Span::styled(
                 "Loading communities...",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme::TEXT_DIM),
             )),
             area,
         );
         return;
     };
     if s.guilds.is_empty() {
+        app.hit_map.users_detail_rows = TableHitArea::default();
         frame.render_widget(
             Paragraph::new(Span::styled(
                 "User is not a member of any community.",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme::TEXT_DIM),
             )),
             area,
         );
         return;
     }
+
+    let focused = app.users_focus == UsersFocus::Detail;
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    app.hit_map.users_detail_rows = TableHitArea { outer: area, body };
 
     let rows: Vec<Row> = s
         .guilds
@@ -391,20 +488,23 @@ fn render_user_guilds_subtab(
                 (
                     "OWNER",
                     Style::default()
-                        .fg(Color::Yellow)
+                        .fg(theme::WARN)
                         .add_modifier(Modifier::BOLD),
                 )
             } else {
-                ("Member", Style::default().fg(Color::Gray))
+                ("Member", Style::default().fg(theme::TEXT_MUTED))
             };
             Row::new([
                 Cell::from(g.guild_name.clone()),
                 Cell::from(role_lbl).style(role_style),
                 Cell::from(g.nick.as_deref().unwrap_or("-").to_string()),
-                Cell::from(short_iso(g.joined_at)),
+                Cell::from(theme::short_iso(g.joined_at)),
             ])
         })
         .collect();
+
+    let selected = focused.then(|| app.user_detail_idx.min(s.guilds.len() - 1));
+    app.users_detail_state.select(selected);
 
     let table = Table::new(
         rows,
@@ -416,21 +516,10 @@ fn render_user_guilds_subtab(
         ],
     )
     .header(
-        Row::new(["Community", "Role", "Nickname", "Joined"]).style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Row::new(["Community", "Role", "Nickname", "Joined"]).style(theme::table_header_style()),
     )
-    .row_highlight_style(
-        Style::default()
-            .bg(Color::Blue)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    );
+    .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
+    .row_highlight_style(theme::table_highlight_style(focused));
 
-    let selected = (app.users_focus == UsersFocus::Detail)
-        .then(|| app.user_detail_idx.min(s.guilds.len().saturating_sub(1)));
-    let mut state = TableState::default().with_selected(selected);
-    frame.render_stateful_widget(table, area, &mut state);
+    frame.render_stateful_widget(table, area, &mut app.users_detail_state);
 }

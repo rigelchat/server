@@ -72,6 +72,7 @@ pub struct MonitorState {
     metrics_token: String,
     pub paused: bool,
     pub server_online: bool,
+    pub db_online: bool,
     pub live: Option<LiveMetricsSnapshot>,
     prev_http_total: Option<u64>,
     prev_ws_events_total: Option<u64>,
@@ -100,6 +101,7 @@ impl MonitorState {
             metrics_token,
             paused: false,
             server_online: false,
+            db_online: true,
             live: None,
             prev_http_total: None,
             prev_ws_events_total: None,
@@ -147,6 +149,7 @@ impl MonitorState {
         if self.paused {
             return;
         }
+        self.db_online = sample.db_latency_us.is_some();
         if let Some(us) = sample.db_latency_us {
             push_bounded(&mut self.db_latency_us, us);
         }
@@ -219,17 +222,32 @@ impl MonitorState {
         }
     }
 
-    pub fn sparkline_data(series: &VecDeque<u64>, width: usize) -> Vec<u64> {
+    pub fn sparkline_points(series: &VecDeque<u64>, width: usize) -> Vec<Option<u64>> {
         if width == 0 {
             return Vec::new();
         }
         let len = series.len();
         if len >= width {
-            series.iter().skip(len - width).copied().collect()
+            series.iter().skip(len - width).copied().map(Some).collect()
         } else {
-            let mut out = vec![0u64; width - len];
-            out.extend(series.iter().copied());
+            let mut out = vec![None; width - len];
+            out.extend(series.iter().copied().map(Some));
             out
+        }
+    }
+
+    pub fn sparkline_ceiling(series: &VecDeque<u64>, width: usize, min_ceiling: u64) -> u64 {
+        let take_n = width.max(1);
+        let skip = series.len().saturating_sub(take_n);
+        let max_visible = series.iter().skip(skip).copied().max().unwrap_or(0);
+        max_visible.max(min_ceiling)
+    }
+
+    pub fn http_4xx_5xx(snap: &LiveMetricsSnapshot) -> (u64, u64) {
+        if snap.http_4xx_total == 0 && snap.http_5xx_total == 0 && snap.http_errors_total > 0 {
+            (snap.http_errors_total, 0)
+        } else {
+            (snap.http_4xx_total, snap.http_5xx_total)
         }
     }
 
@@ -280,6 +298,8 @@ mod tests {
             uptime_secs: uptime,
             http_requests_total: http,
             http_errors_total: 0,
+            http_4xx_total: 0,
+            http_5xx_total: 0,
             http_rate_limited_total: 0,
             ws_sessions: 1,
             ws_online_users: 1,
@@ -308,15 +328,18 @@ mod tests {
     }
 
     #[test]
-    fn sparkline_data_right_aligns_and_rates_reset_across_pause() {
+    fn sparkline_points_distinguishes_absent_and_zero_samples() {
         let mut series = VecDeque::new();
-        series.push_back(5);
+        series.push_back(0);
         series.push_back(9);
         assert_eq!(
-            MonitorState::sparkline_data(&series, 5),
-            vec![0, 0, 0, 5, 9]
+            MonitorState::sparkline_points(&series, 5),
+            vec![None, None, None, Some(0), Some(9)]
         );
-        assert_eq!(MonitorState::sparkline_data(&series, 1), vec![9]);
+        assert_eq!(MonitorState::sparkline_points(&series, 1), vec![Some(9)]);
+        assert_eq!(MonitorState::sparkline_ceiling(&series, 5, 10), 10);
+        series.push_back(42);
+        assert_eq!(MonitorState::sparkline_ceiling(&series, 5, 10), 42);
 
         let cfg = AppConfig {
             host: "127.0.0.1".into(),

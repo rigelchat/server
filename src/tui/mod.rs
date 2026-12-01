@@ -1,11 +1,18 @@
 mod app;
+mod handlers_directory;
+mod handlers_instance;
+mod handlers_modals;
 mod modals;
 mod monitor;
 mod settings_catalog;
+mod theme;
 mod ui;
 mod ui_guilds;
+mod ui_modals;
+mod ui_monitor;
+mod ui_overview;
+mod ui_settings;
 mod ui_system;
-mod ui_tabs;
 mod ui_users;
 
 use std::io::{self, Stdout};
@@ -15,7 +22,7 @@ use std::time::Duration;
 
 use ratatui::Terminal;
 use ratatui::crossterm::{
-    event::{self, Event, KeyEventKind},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -35,7 +42,7 @@ impl TerminalGuard {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
+        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
         Ok(Self { terminal })
@@ -45,7 +52,11 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = execute!(
+            self.terminal.backend_mut(),
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
         let _ = self.terminal.show_cursor();
     }
 }
@@ -57,11 +68,12 @@ pub async fn run(
 ) -> Result<(), String> {
     let (app_tx, mut app_rx) = mpsc::unbounded_channel::<AppEvent>();
     let mut app = App::new(config, store, db, app_tx).await?;
+    app.trigger_monitor_tick();
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
         prev_hook(info);
     }));
 
@@ -96,15 +108,19 @@ pub async fn run(
     while !app.should_quit {
         guard
             .terminal
-            .draw(|frame| ui::render(frame, &app))
+            .draw(|frame| ui::render(frame, &mut app))
             .map_err(|e| format!("Terminal draw error: {e}"))?;
 
         tokio::select! {
             Some(ev) = term_rx.recv() => {
-                if let Event::Key(key) = ev
-                    && key.kind == KeyEventKind::Press
-                {
-                    app.handle_key(key.code, key.modifiers).await;
+                match ev {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        app.handle_key(key.code, key.modifiers).await;
+                    }
+                    Event::Mouse(mouse) => {
+                        app.handle_mouse(mouse).await;
+                    }
+                    _ => {}
                 }
             }
             Some(app_ev) = app_rx.recv() => {

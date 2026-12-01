@@ -3,16 +3,27 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Tabs, Wrap},
+    widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap},
 };
 
-use crate::tui::app::{ActiveTab, App};
-use crate::tui::modals::{
-    CreateUserModal, EnumSelectModal, FlagsModal, ModalState, TextInputModal, USER_FLAG_ITEMS,
+use crate::tui::app::{ActiveTab, App, GuildsFocus, SettingsFocus, SystemSection, UsersFocus};
+use crate::tui::monitor::MonitorState;
+use crate::tui::{
+    theme, ui_guilds, ui_modals, ui_monitor, ui_overview, ui_settings, ui_system, ui_users,
 };
-use crate::tui::{ui_guilds, ui_system, ui_tabs, ui_users};
 
-pub fn render(frame: &mut Frame, app: &App) {
+const MIN_TERM_WIDTH: u16 = 68;
+const MIN_TERM_HEIGHT: u16 = 18;
+
+pub fn render(frame: &mut Frame, app: &mut App) {
+    app.hit_map.clear();
+
+    let area = frame.area();
+    if area.width < MIN_TERM_WIDTH || area.height < MIN_TERM_HEIGHT {
+        render_too_small(frame, area);
+        return;
+    }
+
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -20,14 +31,14 @@ pub fn render(frame: &mut Frame, app: &App) {
             Constraint::Min(8),
             Constraint::Length(4),
         ])
-        .split(frame.area());
+        .split(area);
 
     render_header(frame, outer[0], app);
 
     match app.tab {
-        ActiveTab::Overview => ui_tabs::render_overview(frame, outer[1], app),
-        ActiveTab::Monitor => ui_tabs::render_monitor(frame, outer[1], app),
-        ActiveTab::Settings => ui_tabs::render_settings(frame, outer[1], app),
+        ActiveTab::Overview => ui_overview::render_overview(frame, outer[1], app),
+        ActiveTab::Monitor => ui_monitor::render_monitor(frame, outer[1], app),
+        ActiveTab::Settings => ui_settings::render_settings(frame, outer[1], app),
         ActiveTab::Users => ui_users::render_users(frame, outer[1], app),
         ActiveTab::Guilds => ui_guilds::render_guilds(frame, outer[1], app),
         ActiveTab::System => ui_system::render_system(frame, outer[1], app),
@@ -36,533 +47,363 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_footer(frame, outer[2], app);
 
     if let Some(ref modal) = app.modal {
-        match modal {
-            ModalState::Input(input) => render_input_modal(frame, frame.area(), input),
-            ModalState::Flags(flags) => render_flags_modal(frame, frame.area(), flags),
-            ModalState::EnumSelect(select) => {
-                render_enum_select_modal(frame, frame.area(), select);
-            }
-            ModalState::CreateUser(create) => render_create_user_modal(frame, frame.area(), create),
-            ModalState::Confirm { title, message, .. } => {
-                render_confirm_modal(frame, frame.area(), title, message);
-            }
-            ModalState::Notice { title, lines } => {
-                render_notice_modal(frame, frame.area(), title, lines);
-            }
-            ModalState::Help => {
-                render_help_modal(frame, frame.area());
-            }
-        }
+        ui_modals::render_modal(frame, area, modal);
     }
 }
 
-fn render_header(frame: &mut Frame, area: Rect, app: &App) {
-    let titles: Vec<Line> = ActiveTab::ALL
-        .iter()
-        .map(|tab| {
-            if *tab == ActiveTab::Guilds && app.stats.pending_discovery_apps > 0 {
-                Line::from(vec![
-                    Span::raw(tab.label()),
-                    Span::styled(
-                        format!(" ({})", app.stats.pending_discovery_apps),
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ])
-            } else if *tab == ActiveTab::System
-                && app
-                    .update_check
-                    .as_ref()
-                    .is_some_and(|c| c.update_available)
-            {
-                Line::from(vec![
-                    Span::raw(tab.label()),
-                    Span::styled(
-                        " (↑)",
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ])
-            } else {
-                Line::from(tab.label())
-            }
-        })
-        .collect();
-
-    let live_tag = if app.monitor.server_online {
-        "Server: ONLINE"
-    } else {
-        "Server: OFFLINE"
-    };
-    let busy_tag = if app.is_busy() {
-        format!(" │ {} Working...", app.spinner_char())
-    } else {
-        String::new()
-    };
-    let title = format!(
-        " Rigel Admin v{} — {} ({live_tag} │ MySQL OK{busy_tag}) ",
-        env!("CARGO_PKG_VERSION"),
-        app.settings.branding.name,
-    );
-
-    let tabs = Tabs::new(titles)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(title)
-                .border_style(Style::default().fg(Color::Cyan)),
-        )
-        .select(app.tab.index())
-        .style(Style::default().fg(Color::Gray))
-        .highlight_style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-        .divider(" │ ");
-
-    frame.render_widget(tabs, area);
-}
-
-fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
-    let hints = match app.tab {
-        ActiveTab::Overview => {
-            "[1-6/Tab] Tabs  [p] Pending Guilds  [u] Users  [s] Settings  [r] Refresh  [?] Help  [q] Quit"
-        }
-        ActiveTab::Monitor => {
-            "[1-6/Tab] Tabs  [Space] Pause/Resume  [r] Refresh  [?] Help  [q] Quit"
-        }
-        ActiveTab::Settings => {
-            "[←/→] Pane  [↑/↓] Move  [/] Search  [Enter/Space] Edit  [d] Reset  [r] Refresh  [?] Help"
-        }
-        ActiveTab::Users => {
-            "[←/→] Pane  [[/]] Sub-tab  [/] Search  [t] Filter  [s] Sort  [n] New  [f] Flags  [p] Reset PW  [x] Del/Revoke  [?] Help"
-        }
-        ActiveTab::Guilds => {
-            "[←/→] Pane  [[/]] Sub-tab  [/] Search  [t/p] Filter  [s] Sort  [a/d/u] Disc  [n] NSFW  [o/b/x] Actions  [?] Help"
-        }
-        ActiveTab::System => {
-            "[←/→] Pane  [[/]] Section  [c] Check  [p] Pre-rel  [u] Install  [m] Sessions  [i] Invites  [e] Emoji  [?] Help"
-        }
-    };
-
-    let status_line = match &app.status {
-        Some(status) => {
-            let (prefix, color) = if status.is_error {
-                ("✗ ", Color::Red)
-            } else {
-                ("✓ ", Color::Green)
-            };
-            Line::from(vec![
-                Span::styled(
-                    prefix,
-                    Style::default().fg(color).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(&status.text, Style::default().fg(color)),
-            ])
-        }
-        None => Line::from(Span::styled("Ready", Style::default().fg(Color::DarkGray))),
-    };
-
-    let hints_line = Line::from(Span::styled(hints, Style::default().fg(Color::DarkGray)));
-    let footer =
-        Paragraph::new(vec![status_line, hints_line]).block(Block::default().borders(Borders::ALL));
-    frame.render_widget(footer, area);
-}
-
-fn render_input_modal(frame: &mut Frame, full_area: Rect, modal: &TextInputModal) {
-    let est_w = ((u32::from(full_area.width) * 72 / 100) as u16)
-        .saturating_sub(2)
-        .max(24) as usize;
-    let desc_rows = modal.description.chars().count().max(1).div_ceil(est_w) as u16;
-    let err_rows = u16::from(modal.error.is_some()) * 2;
-    let popup = centered_rect(72, (desc_rows + err_rows + 6).clamp(9, 16), full_area);
-    frame.render_widget(Clear, popup);
-
-    let mut hint = "Enter: Confirm  │  Esc: Cancel  │  Ctrl+U: Clear".to_string();
-    if modal.nullable {
-        hint.push_str(" (empty = clear)");
-    }
-
-    let input_w = (popup.width.saturating_sub(7) as usize).max(8);
-    let chars: Vec<char> = modal.input.chars().collect();
-    let start = if modal.cursor_char >= input_w {
-        modal.cursor_char + 1 - input_w
-    } else {
-        0
-    };
-    let end = (start + input_w).min(chars.len());
-    let local_cursor = modal.cursor_char.saturating_sub(start).min(end - start);
-    let before_cursor: String = chars[start..start + local_cursor].iter().collect();
-    let after_cursor: String = chars[start + local_cursor..end].iter().collect();
-    let left_marker = if start > 0 { "‹ " } else { "> " };
-    let right_marker = if end < chars.len() { " ›" } else { "" };
-
-    let mut lines = vec![
+fn render_too_small(frame: &mut Frame, area: Rect) {
+    let popup = theme::bounded_centered_rect(36, 56, 90, 7, area);
+    let msg = vec![
         Line::from(Span::styled(
-            modal.description.as_str(),
-            Style::default().fg(Color::Gray),
+            "Terminal too small",
+            Style::default()
+                .fg(theme::WARN)
+                .add_modifier(Modifier::BOLD),
         )),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(left_marker, Style::default().fg(Color::Cyan)),
-            Span::styled(before_cursor, Style::default().fg(Color::White)),
-            Span::styled("█", Style::default().fg(Color::Cyan)),
-            Span::styled(after_cursor, Style::default().fg(Color::White)),
-            Span::styled(right_marker, Style::default().fg(Color::Cyan)),
-        ]),
+        Line::from(format!(
+            "Current: {}x{}  │  Minimum: {MIN_TERM_WIDTH}x{MIN_TERM_HEIGHT}",
+            area.width, area.height
+        )),
+        Line::from(Span::styled(
+            "Resize window or press [q] to quit.",
+            Style::default().fg(theme::TEXT_MUTED),
+        )),
     ];
-
-    if let Some(ref err) = modal.error {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            err.as_str(),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )));
-    }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        hint,
-        Style::default().fg(Color::DarkGray),
-    )));
-
-    let border_color = if modal.error.is_some() {
-        Color::Red
-    } else {
-        Color::Cyan
-    };
-    let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(border_color))
-            .title(format!(" {} ", modal.title)),
-    );
-    frame.render_widget(widget, popup);
+    let card = Paragraph::new(msg)
+        .wrap(Wrap { trim: true })
+        .block(theme::modal_block(" Rigel Admin ", theme::WARN));
+    frame.render_widget(card, popup);
 }
 
-fn render_flags_modal(frame: &mut Frame, full_area: Rect, modal: &FlagsModal) {
-    let err_rows = u16::from(modal.error.is_some()) * 2;
-    let height = (USER_FLAG_ITEMS.len() as u16 + err_rows + 5).clamp(9, 18);
-    let popup = centered_rect(72, height, full_area);
-    frame.render_widget(Clear, popup);
+fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
+    let (live_label, live_color) = if app.monitor.paused {
+        ("⏸ PAUSED", theme::WARN)
+    } else if app.monitor.server_online {
+        ("● LIVE", theme::OK)
+    } else {
+        ("○ OFFLINE", theme::DANGER)
+    };
 
-    let mut lines: Vec<Line> = USER_FLAG_ITEMS
-        .iter()
-        .enumerate()
-        .map(|(idx, (flag, name, desc))| {
-            let checked = modal.flags.contains(*flag);
-            let is_selected = idx == modal.selected;
-            let box_str = if checked { "[x] " } else { "[ ] " };
-            let row_style = if is_selected {
-                Style::default()
-                    .bg(Color::Blue)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else if checked {
-                Style::default().fg(Color::Green)
-            } else {
-                Style::default().fg(Color::Gray)
-            };
-            Line::from(Span::styled(
-                format!(" {box_str}{name} — {desc} "),
-                row_style,
+    let db_ms = MonitorState::last_u64(&app.monitor.db_latency_us) as f64 / 1000.0;
+    let (db_label, db_color) = if !app.monitor.db_online {
+        ("DB ERR".to_string(), theme::DANGER)
+    } else if !app.monitor.db_latency_us.is_empty() {
+        let color = if db_ms >= 25.0 {
+            theme::DANGER
+        } else if db_ms >= 5.0 {
+            theme::WARN
+        } else {
+            theme::OK
+        };
+        (format!("DB {db_ms:.1}ms"), color)
+    } else {
+        ("DB OK".to_string(), theme::OK)
+    };
+
+    let left_title = Line::from(vec![
+        Span::styled(
+            format!(" Rigel Admin v{} ", env!("CARGO_PKG_VERSION")),
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("· {} ", app.settings.branding.name),
+            Style::default().fg(theme::TEXT_MUTED),
+        ),
+    ]);
+
+    let mut right_spans = vec![
+        Span::styled(
+            format!(" {live_label} "),
+            Style::default().fg(live_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("│", Style::default().fg(theme::BORDER_MUTED)),
+        Span::styled(
+            format!(" {db_label} "),
+            Style::default().fg(db_color).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if app.is_busy() {
+        right_spans.push(Span::styled("│", Style::default().fg(theme::BORDER_MUTED)));
+        right_spans.push(Span::styled(
+            format!(" {} Sync ", app.spinner_char()),
+            Style::default().fg(theme::ACCENT_SOFT),
+        ));
+    }
+    let right_title = Line::from(right_spans).right_aligned();
+
+    let header_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::BORDER_ACTIVE))
+        .padding(Padding::horizontal(1))
+        .title(left_title)
+        .title_top(right_title);
+
+    let inner = header_block.inner(area);
+    frame.render_widget(header_block, area);
+
+    if inner.is_empty() {
+        return;
+    }
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_x = inner.x;
+    for (idx, tab) in ActiveTab::ALL.into_iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(
+                " │ ",
+                Style::default().fg(theme::BORDER_MUTED),
+            ));
+            cur_x = cur_x.saturating_add(3);
+        }
+
+        let badge = if tab == ActiveTab::Guilds && app.stats.pending_discovery_apps > 0 {
+            Some((
+                format!(" ({})", app.stats.pending_discovery_apps),
+                theme::WARN,
             ))
-        })
-        .collect();
+        } else if tab == ActiveTab::System
+            && app
+                .update_check
+                .as_ref()
+                .is_some_and(|c| c.update_available)
+        {
+            Some((" ↑".to_string(), theme::OK))
+        } else {
+            None
+        };
 
-    if let Some(ref err) = modal.error {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            err.as_str(),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "[↑/↓] Move  │  [Space] Toggle  │  [Enter] Save  │  [Esc] Cancel",
-        Style::default().fg(Color::DarkGray),
-    )));
+        let is_selected = app.tab == tab;
+        let text_w = theme::display_width(tab.label())
+            + badge.as_ref().map_or(0, |(b, _)| theme::display_width(b));
+        let pill_w = (text_w + 2) as u16;
+        if cur_x < inner.right() {
+            let hit_w = pill_w.min(inner.right() - cur_x);
+            app.hit_map
+                .tab_rects
+                .push((Rect::new(cur_x, inner.y, hit_w, 1), tab));
+        }
+        cur_x = cur_x.saturating_add(pill_w);
 
-    let widget = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan))
-            .title(format!(
-                " Edit Flags: {} ({}) ",
-                modal.username, modal.user_id
-            )),
-    );
-    frame.render_widget(widget, popup);
-}
-
-fn render_confirm_modal(frame: &mut Frame, full_area: Rect, title: &str, message: &str) {
-    let popup = centered_rect(64, 8, full_area);
-    frame.render_widget(Clear, popup);
-
-    let lines = vec![
-        Line::from(Span::styled(message, Style::default().fg(Color::White))),
-        Line::from(""),
-        Line::from(Span::styled(
-            "[y / Enter] Confirm   │   [n / Esc] Cancel",
+        let base_style = if is_selected {
             Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )),
-    ];
-
-    let widget = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Red))
-            .title(format!(" Confirm: {title} ")),
-    );
-    frame.render_widget(widget, popup);
-}
-
-fn render_notice_modal(frame: &mut Frame, full_area: Rect, title: &str, notice_lines: &[String]) {
-    let height = (notice_lines.len() as u16 + 5).clamp(7, 16);
-    let popup = centered_rect(76, height, full_area);
-    frame.render_widget(Clear, popup);
-
-    let mut lines: Vec<Line> = notice_lines
-        .iter()
-        .map(|l| Line::from(Span::styled(l.as_str(), Style::default().fg(Color::White))))
-        .collect();
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "[Enter / Esc] Close",
-        Style::default().fg(Color::DarkGray),
-    )));
-
-    let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Green))
-            .title(format!(" {title} ")),
-    );
-    frame.render_widget(widget, popup);
-}
-
-fn render_create_user_modal(frame: &mut Frame, full_area: Rect, modal: &CreateUserModal) {
-    let err_rows = u16::from(modal.error.is_some()) * 2;
-    let popup = centered_rect(72, (12 + err_rows).clamp(12, 18), full_area);
-    frame.render_widget(Clear, popup);
-
-    let email_label = if modal.email_required && !modal.is_bot {
-        "Email *  "
-    } else {
-        "Email    "
-    };
-    let pw_display = if modal.is_bot {
-        "(disabled for bot)".to_string()
-    } else if modal.password.is_empty() {
-        "(empty = auto-generate)".to_string()
-    } else {
-        modal.password.clone()
-    };
-
-    let rows: [(usize, &str, String, bool); 5] = [
-        (0, "Username*", modal.username.clone(), true),
-        (1, email_label, modal.email.clone(), true),
-        (2, "Password ", pw_display, true),
-        (
-            3,
-            "Bot      ",
-            if modal.is_bot {
-                "[x] Bot account".to_string()
-            } else {
-                "[ ] Human account".to_string()
-            },
-            false,
-        ),
-        (
-            4,
-            "Staff    ",
-            if modal.is_bot {
-                "[ ] (human accounts only)".to_string()
-            } else if modal.is_staff {
-                "[x] STAFF flag".to_string()
-            } else {
-                "[ ] Regular user".to_string()
-            },
-            false,
-        ),
-    ];
-
-    let mut lines: Vec<Line> = rows
-        .into_iter()
-        .map(|(idx, label, value, is_text)| {
-            let active = modal.selected == idx;
-            let cursor = if active && is_text && !(idx == 2 && modal.is_bot) {
-                "█"
-            } else {
-                ""
-            };
-            let style = if active {
-                Style::default()
-                    .bg(Color::Blue)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            Line::from(Span::styled(format!(" {label} : {value}{cursor} "), style))
-        })
-        .collect();
-
-    if let Some(ref err) = modal.error {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            err.as_str(),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "[↑/↓/Tab] Field  │  [Space] Toggle  │  [Ctrl+U] Clear  │  [Enter] Create  │  [Esc] Cancel",
-        Style::default().fg(Color::DarkGray),
-    )));
-
-    let border_color = if modal.error.is_some() {
-        Color::Red
-    } else {
-        Color::Cyan
-    };
-    let widget = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(border_color))
-            .title(" Create User Account "),
-    );
-    frame.render_widget(widget, popup);
-}
-
-fn render_enum_select_modal(frame: &mut Frame, full_area: Rect, modal: &EnumSelectModal) {
-    let err_rows = u16::from(modal.error.is_some()) * 2;
-    let height = (modal.options.len() as u16 + err_rows + 8).clamp(9, 18);
-    let popup = centered_rect(68, height, full_area);
-    frame.render_widget(Clear, popup);
-
-    let mut lines: Vec<Line> = vec![
-        Line::from(Span::styled(
-            modal.description,
-            Style::default().fg(Color::Gray),
-        )),
-        Line::from(""),
-    ];
-
-    for (idx, opt) in modal.options.iter().enumerate() {
-        let is_selected = idx == modal.selected;
-        let bullet = if is_selected { "(●) " } else { "( ) " };
-        let style = if is_selected {
-            Style::default()
-                .bg(Color::Blue)
+                .bg(theme::SEL_ACTIVE_BG)
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::White)
+            Style::default().fg(theme::TEXT_MUTED)
         };
-        lines.push(Line::from(Span::styled(format!(" {bullet}{opt} "), style)));
+
+        spans.push(Span::styled(format!(" {} ", tab.label()), base_style));
+        if let Some((b_text, b_color)) = badge {
+            let mut b_style = Style::default().fg(b_color).add_modifier(Modifier::BOLD);
+            if is_selected {
+                b_style = b_style.bg(theme::SEL_ACTIVE_BG);
+            }
+            spans.pop();
+            spans.push(Span::styled(format!(" {}", tab.label()), base_style));
+            spans.push(Span::styled(b_text, b_style));
+            spans.push(Span::styled(" ", base_style));
+        }
     }
 
-    if let Some(ref err) = modal.error {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            err.as_str(),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "[↑/↓] Choose  │  [Enter/Space] Apply  │  [Esc] Cancel",
-        Style::default().fg(Color::DarkGray),
-    )));
+    frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+}
 
-    let border_color = if modal.error.is_some() {
-        Color::Red
+fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
+    let hints: &[(&str, &str)] = if app.is_inline_search_active() {
+        &[
+            ("Type", "Filter"),
+            ("Enter", "Apply"),
+            ("Ctrl+U", "Clear"),
+            ("Esc", "Cancel"),
+        ]
     } else {
-        Color::Cyan
+        match app.tab {
+            ActiveTab::Overview => &[
+                ("←/→", "Pane"),
+                ("↑/↓", "Select"),
+                ("Enter", "Act / Open"),
+                ("p", "Pending Guilds"),
+                ("u", "Users"),
+                ("s", "Settings"),
+                ("m", "Maint."),
+                ("r", "Refresh"),
+            ],
+            ActiveTab::Monitor => &[
+                ("Space", "Pause/Resume"),
+                ("r", "Refresh"),
+                ("1-6/Tab", "Tabs"),
+                ("?", "Help"),
+                ("q", "Quit"),
+            ],
+            ActiveTab::Settings => match app.settings_focus {
+                SettingsFocus::Categories => &[
+                    ("↑/↓", "Category"),
+                    ("→/Enter", "Settings"),
+                    ("/", "Search"),
+                    ("r", "Refresh"),
+                    ("?", "Help"),
+                ],
+                SettingsFocus::Items => &[
+                    ("←", "Categories"),
+                    ("↑/↓", "Select"),
+                    ("Enter/Space", "Edit"),
+                    ("d", "Reset Default"),
+                    ("/", "Search"),
+                    ("Esc", "Clear/Back"),
+                ],
+            },
+            ActiveTab::Users => match app.users_focus {
+                UsersFocus::List => &[
+                    ("→/Enter", "Inspect"),
+                    ("/", "Search"),
+                    ("t", "Filter"),
+                    ("s", "Sort"),
+                    ("PgUp/Dn", "Page"),
+                    ("n", "New User"),
+                    ("x", "Delete"),
+                ],
+                UsersFocus::Detail => &[
+                    ("←", "List"),
+                    ("[/]", "Sub-tab"),
+                    ("Enter", "Open/Edit"),
+                    ("f", "Flags"),
+                    ("p", "Reset PW"),
+                    ("v", "Verify"),
+                    ("m", "Clear"),
+                    ("o", "Revoke All"),
+                    ("x", "Del/Revoke"),
+                ],
+            },
+            ActiveTab::Guilds => match app.guilds_focus {
+                GuildsFocus::List => &[
+                    ("→/Enter", "Inspect"),
+                    ("/", "Search"),
+                    ("t/p", "Filter"),
+                    ("s", "Sort"),
+                    ("a/d/u", "Discovery"),
+                    ("n", "NSFW"),
+                    ("x", "Delete"),
+                ],
+                GuildsFocus::Detail => &[
+                    ("←", "List"),
+                    ("[/]", "Sub-tab"),
+                    ("Enter", "Open Member"),
+                    ("a/d/u", "Discovery"),
+                    ("n", "NSFW"),
+                    ("o", "Owner"),
+                    ("b", "Ban"),
+                    ("x", "Action/Del"),
+                ],
+            },
+            ActiveTab::System => match app.system_section {
+                SystemSection::Updates => &[
+                    ("←/→", "Pane"),
+                    ("[/]", "Section"),
+                    ("c", "Check Releases"),
+                    ("p", "Pre-releases"),
+                    ("u", "Install Update"),
+                    ("PgUp/Dn", "Scroll"),
+                ],
+                SystemSection::Database => &[
+                    ("←/→", "Pane"),
+                    ("[/]", "Table"),
+                    ("↑/↓", "Scroll"),
+                    ("m", "Purge Sess."),
+                    ("i", "Purge Invites"),
+                    ("e", "Reset Emoji"),
+                ],
+                SystemSection::Environment => &[
+                    ("←/→", "Pane"),
+                    ("[/]", "Section"),
+                    ("↑/↓", "Scroll"),
+                    ("r", "Refresh"),
+                    ("?", "Help"),
+                ],
+                SystemSection::Service => &[
+                    ("←/→", "Pane"),
+                    ("[/]", "Section"),
+                    ("c", "Status"),
+                    ("s", "Start"),
+                    ("t", "Stop"),
+                    ("x", "Restart"),
+                ],
+            },
+        }
     };
-    let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(border_color))
-            .title(format!(" Select {} ({}) ", modal.label, modal.key)),
-    );
-    frame.render_widget(widget, popup);
-}
 
-fn render_help_modal(frame: &mut Frame, full_area: Rect) {
-    let lines = vec![
-        Line::from(Span::styled(
-            "Global",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  1..6 / Tab / Shift+Tab : Switch tabs"),
-        Line::from("  r                      : Refresh all data"),
-        Line::from("  ?                      : Toggle this help"),
-        Line::from("  q / Ctrl+C             : Quit"),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Tabs",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  Overview : [p] Pending Guilds  [u] Users  [s] Settings  [m] Maintenance"),
-        Line::from("  Monitor  : [Space] Pause / Resume live sampling"),
-        Line::from("  Settings : ←/→ pane, / search, Enter/Space edit, d reset default"),
-        Line::from("  Users    : ←/→ pane, [/] sub-tab, / search, t filter, s sort, PgUp/PgDn"),
-        Line::from(
-            "             n new user, f flags, p reset pw, v verify, m clear, o/x revoke/del",
-        ),
-        Line::from("  Guilds   : ←/→ pane, [/] sub-tab, / search, t/p filter, s sort, PgUp/PgDn"),
-        Line::from("             a/d/u discovery, n NSFW, o owner, b ban, x kick/unban/revoke/del"),
-        Line::from("  System   : ←/→ pane, [/] section, c check, p pre-rel, u install, PgUp/PgDn"),
-        Line::from("             m purge sessions, i purge invites, e reset Twemoji cache"),
-        Line::from(""),
-        Line::from(Span::styled(
-            "[Esc / Enter / ?] Close",
-            Style::default().fg(Color::DarkGray),
-        )),
-    ];
-    let popup = centered_rect(
-        80,
-        (lines.len() as u16 + 2).min(full_area.height),
-        full_area,
-    );
-    frame.render_widget(Clear, popup);
-    let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan))
-            .title(" Keyboard Shortcuts "),
-    );
-    frame.render_widget(widget, popup);
-}
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::BORDER_MUTED))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.is_empty() {
+        return;
+    }
 
-fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
-    let clamped_height = height.min(area.height);
-    let vertical = Layout::default()
+    let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(area.height.saturating_sub(clamped_height) / 2),
-            Constraint::Length(clamped_height),
-            Constraint::Min(0),
-        ])
-        .split(area);
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(inner);
 
-    Layout::default()
+    let (status_prefix, status_text, status_color) = match &app.status {
+        Some(s) if s.is_error => ("✗ ", s.text.as_str(), theme::DANGER),
+        Some(s) => ("✓ ", s.text.as_str(), theme::OK),
+        None => ("• ", "Ready", theme::TEXT_MUTED),
+    };
+    let global_cue = " ? Help  │  q Quit";
+    let cue_w = theme::display_width(global_cue) as u16;
+    let status_budget = rows[0]
+        .width
+        .saturating_sub(cue_w + theme::display_width(status_prefix) as u16)
+        as usize;
+    let clipped_status: String = status_text.chars().take(status_budget).collect();
+
+    let top_cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100u16.saturating_sub(percent_x)) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100u16.saturating_sub(percent_x)) / 2),
-        ])
-        .split(vertical[1])[1]
+        .constraints([Constraint::Min(10), Constraint::Length(cue_w)])
+        .split(rows[0]);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                status_prefix,
+                Style::default()
+                    .fg(status_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(clipped_status, Style::default().fg(status_color)),
+        ])),
+        top_cols[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "?",
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Help  │  ", Style::default().fg(theme::TEXT_DIM)),
+            Span::styled(
+                "q",
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Quit", Style::default().fg(theme::TEXT_DIM)),
+        ]))
+        .right_aligned(),
+        top_cols[1],
+    );
+
+    frame.render_widget(
+        Paragraph::new(theme::build_keycap_line(hints, rows[1].width)),
+        rows[1],
+    );
 }
