@@ -36,7 +36,7 @@ Most self-hosted chat backends ask you to run a stack of containers (a message b
 
 Because Rigel stays headless on the web side, administration happens right in your terminal with `rigel-server admin`. You can watch live traffic, gateway sessions, memory footprint, and MySQL latency, moderate communities or users, and update server policies without restarting:
 
-![Rigel Admin Monitor](assets/monitor.png)
+![Rigel Admin Monitor](assets/admin-monitor.png)
 
 ## Getting Started
 
