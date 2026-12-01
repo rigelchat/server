@@ -42,6 +42,16 @@ pub(super) fn render_systemd_unit(scope: ServiceScope, exe_path: &str, work_dir:
     };
     let wd = quote_systemd_arg(work_dir, false);
     let exec = quote_systemd_arg(exe_path, true);
+    let hardening = match scope {
+        ServiceScope::System => format!(
+            "NoNewPrivileges=yes\n\
+             PrivateTmp=yes\n\
+             ProtectSystem=strict\n\
+             ProtectHome=read-only\n\
+             ReadWritePaths={wd}\n"
+        ),
+        ServiceScope::User => "NoNewPrivileges=yes\n".to_string(),
+    };
 
     format!(
         "[Unit]\n\
@@ -55,6 +65,7 @@ pub(super) fn render_systemd_unit(scope: ServiceScope, exe_path: &str, work_dir:
          ExecStart={exec}\n\
          Restart=on-failure\n\
          RestartSec=5\n\
+         {hardening}\
          \n\
          [Install]\n\
          WantedBy={wanted_by}\n"
@@ -82,14 +93,26 @@ fn systemd_unit_path(scope: ServiceScope) -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "linux")]
+fn systemctl_bin() -> &'static str {
+    if std::path::Path::new("/usr/bin/systemctl").exists() {
+        "/usr/bin/systemctl"
+    } else if std::path::Path::new("/bin/systemctl").exists() {
+        "/bin/systemctl"
+    } else {
+        "systemctl"
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn run_systemctl(scope: ServiceScope, args: &[&str]) -> Result<String, String> {
+    let bin = systemctl_bin();
     match scope {
-        ServiceScope::System => run_command("systemctl", args),
+        ServiceScope::System => run_command(bin, args),
         ServiceScope::User => {
             let mut full_args = Vec::with_capacity(args.len() + 1);
             full_args.push("--user");
             full_args.extend_from_slice(args);
-            run_command("systemctl", &full_args)
+            run_command(bin, &full_args)
         }
     }
 }
@@ -267,7 +290,8 @@ pub(super) fn control_systemd(
                 ServiceScope::System => &["status", SYSTEMD_UNIT_NAME, "--no-pager"],
                 ServiceScope::User => &["--user", "status", SYSTEMD_UNIT_NAME, "--no-pager"],
             };
-            let output = exec_command_output("systemctl", args, &[])?;
+            let bin = systemctl_bin();
+            let output = exec_command_output(bin, args, &[])?;
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             if !stdout.is_empty() {
@@ -310,6 +334,10 @@ mod tests {
         assert!(sys_unit.contains("mysql.service"));
         assert!(sys_unit.contains(r#"WorkingDirectory="/opt/rigel/100%%data""#));
         assert!(sys_unit.contains(r#"ExecStart="/opt/rigel/my server/rigel-server""#));
+        assert!(sys_unit.contains("NoNewPrivileges=yes"));
+        assert!(sys_unit.contains("PrivateTmp=yes"));
+        assert!(sys_unit.contains("ProtectSystem=strict"));
+        assert!(sys_unit.contains(r#"ReadWritePaths="/opt/rigel/100%%data""#));
 
         let user_unit = render_systemd_unit(
             ServiceScope::User,
@@ -317,6 +345,7 @@ mod tests {
             "/home/alice/rigel",
         );
         assert!(user_unit.contains("WantedBy=default.target"));
+        assert!(user_unit.contains("NoNewPrivileges=yes"));
         assert!(!user_unit.contains("mysql.service"));
     }
 }

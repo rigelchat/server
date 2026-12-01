@@ -7,7 +7,7 @@
 #![allow(dead_code)]
 
 use std::cmp::Ordering;
-use std::sync::atomic::{AtomicU16, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAXIMUM_WORKER_ID: u64 = 0b11111;
@@ -22,7 +22,7 @@ pub struct Snowflake {
     epoch: u64,
     process_id: u64,
     worker_id: u64,
-    increment: AtomicU16,
+    state: AtomicU64,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -49,7 +49,7 @@ impl Snowflake {
             epoch,
             process_id: 1,
             worker_id: 0,
-            increment: AtomicU16::new(0),
+            state: AtomicU64::new(0),
         }
     }
 
@@ -76,25 +76,55 @@ impl Snowflake {
     pub fn generate(&self, options: Option<GenerateOptions>) -> u64 {
         let opts = options.unwrap_or_default();
 
-        let timestamp = opts.timestamp.unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(self.epoch)
-        });
-
         let worker_id = opts.worker_id.unwrap_or(self.worker_id) & MAXIMUM_WORKER_ID;
         let process_id = opts.process_id.unwrap_or(self.process_id) & MAXIMUM_PROCESS_ID;
 
-        let increment = opts.increment.unwrap_or_else(|| {
-            let current = self.increment.fetch_add(1, AtomicOrdering::Relaxed);
-            current & MAXIMUM_INCREMENT
-        }) as u64;
+        let now_rel_ms = opts
+            .timestamp
+            .unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(self.epoch)
+            })
+            .saturating_sub(self.epoch);
 
-        (timestamp.saturating_sub(self.epoch) << 22)
-            | (worker_id << 17)
-            | (process_id << 12)
-            | increment
+        let (rel_ts, increment) = match (opts.timestamp, opts.increment) {
+            (Some(_), Some(inc)) => (now_rel_ms, (inc & MAXIMUM_INCREMENT) as u64),
+            (_, Some(inc)) => (now_rel_ms, (inc & MAXIMUM_INCREMENT) as u64),
+            (Some(_), None) => {
+                let next_seq =
+                    self.state.fetch_add(1, AtomicOrdering::Relaxed) & (MAXIMUM_INCREMENT as u64);
+                (now_rel_ms, next_seq)
+            }
+            (None, None) => {
+                let max_seq = MAXIMUM_INCREMENT as u64;
+                let mut prev = self.state.load(AtomicOrdering::Relaxed);
+                loop {
+                    let prev_ts = prev >> 12;
+                    let prev_seq = prev & max_seq;
+                    let (next_ts, next_seq) = if prev == 0 || now_rel_ms > prev_ts {
+                        (now_rel_ms, 0)
+                    } else if prev_seq < max_seq {
+                        (prev_ts, prev_seq + 1)
+                    } else {
+                        (prev_ts.saturating_add(1), 0)
+                    };
+                    let next = (next_ts << 12) | next_seq;
+                    match self.state.compare_exchange_weak(
+                        prev,
+                        next,
+                        AtomicOrdering::AcqRel,
+                        AtomicOrdering::Relaxed,
+                    ) {
+                        Ok(_) => break (next_ts, next_seq),
+                        Err(actual) => prev = actual,
+                    }
+                }
+            }
+        };
+
+        (rel_ts << 22) | (worker_id << 17) | (process_id << 12) | increment
     }
 
     pub fn deconstruct(&self, id: u64) -> DeconstructedSnowflake {
@@ -128,6 +158,7 @@ impl Snowflake {
 pub fn validate_snowflake(field: &str, value: &str) -> Result<(), crate::error::AppError> {
     if value.is_empty()
         || value.len() > crate::constants::limits::MAX_SNOWFLAKE_LENGTH
+        || (value.len() > 1 && value.starts_with('0'))
         || !value.bytes().all(|b| b.is_ascii_digit())
         || value.parse::<u64>().is_err()
     {
@@ -173,9 +204,25 @@ mod tests {
     #[test]
     fn validate_snowflake_checks_bounds_and_digits() {
         assert!(validate_snowflake("after", "123456789012345678").is_ok());
+        assert!(validate_snowflake("after", "0").is_ok());
+        assert!(validate_snowflake("after", "012345").is_err());
         assert!(validate_snowflake("after", "").is_err());
         assert!(validate_snowflake("after", "abc").is_err());
         assert!(validate_snowflake("after", "99999999999999999999").is_err());
         assert!(validate_snowflake("after", "123456789012345678901").is_err());
+    }
+
+    #[test]
+    fn generate_is_strictly_monotonic_past_4096_per_ms() {
+        let sf = Snowflake::new(1420070400000);
+        let mut prev = sf.generate(None);
+        for _ in 0..5_000 {
+            let next = sf.generate(None);
+            assert!(
+                next > prev,
+                "snowflake must strictly increase: {next} <= {prev}"
+            );
+            prev = next;
+        }
     }
 }

@@ -73,7 +73,8 @@ pub struct AuditLogOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uses: Option<u32>,
     /// Internal marker for actions targeting or scoped inside thread/forum channels.
-    #[serde(default, skip_serializing)]
+    /// Persisted in DB `options_json` and stripped by `into_public()` before external serialization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_scoped: Option<bool>,
 }
 
@@ -178,7 +179,11 @@ mod tests {
         };
         assert!(stored_only.clone().into_public().is_none());
 
-        let pub_opts = opts.into_public().unwrap();
+        let raw_stored = serde_json::to_string(&opts).unwrap();
+        let reloaded: AuditLogOptions = serde_json::from_str(&raw_stored).unwrap();
+        assert_eq!(reloaded.thread_scoped, Some(true));
+
+        let pub_opts = reloaded.into_public().unwrap();
         let val = serde_json::to_value(&pub_opts).unwrap();
         assert_eq!(val["channel_id"], "123");
         assert!(val.get("thread_scoped").is_none());

@@ -46,10 +46,6 @@ pub async fn handle(session_id: &str, state: &AppState, cmd: RequestGuildMembers
     }
 
     let now_ms = now_millis();
-    if !state.hub.admit_member_request_account(&user_id, now_ms) {
-        return;
-    }
-
     let connected_guilds: Vec<&str> = cmd
         .guild_ids
         .iter()
@@ -62,6 +58,9 @@ pub async fn handle(session_id: &str, state: &AppState, cmd: RequestGuildMembers
 
     let is_full_list = cmd.is_full_list();
     for guild_id in connected_guilds {
+        if !state.hub.admit_member_request_account(&user_id, now_ms) {
+            break;
+        }
         match state
             .hub
             .admit_member_request_guild(&user_id, guild_id, is_bot, is_full_list, now_ms)

@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sqlx::{FromRow, MySql, QueryBuilder};
 
 use crate::AppState;
 use crate::constants::channel::ChannelType;
 use crate::constants::flags::PermissionFlags;
+use crate::constants::gateway::{LARGE_GUILD_THRESHOLD, READY_MAX_PRESENCES, events};
 use crate::error::AppError;
 use crate::models::channel::{
     ChannelOverwriteRow, ChannelResponse, ChannelRow, ForumTag, ForumTagRow, PermissionOverwrite,
@@ -39,28 +40,6 @@ struct SelfMemberBatchRow {
     joined_at: u64,
     nick: Option<String>,
     communication_disabled_until: Option<u64>,
-}
-
-#[derive(FromRow)]
-struct GuildMemberBatchRow {
-    guild_id: String,
-    user_id: String,
-    joined_at: u64,
-    nick: Option<String>,
-    communication_disabled_until: Option<u64>,
-    username: String,
-    discriminator: String,
-    global_name: Option<String>,
-    avatar: Option<String>,
-    bot: bool,
-    public_flags: u32,
-}
-
-#[derive(FromRow)]
-struct GuildMemberBatchRoleRow {
-    guild_id: String,
-    user_id: String,
-    role_id: String,
 }
 
 struct GuildsBaseData {
@@ -373,76 +352,91 @@ async fn build_full_gateway_guilds_batch(
     state: &AppState,
     guild_ids: &[String],
     user_id: &str,
+    can_use_threads: bool,
 ) -> Result<Vec<GatewayGuild<GuildMemberResponse>>, AppError> {
     let mut base = load_guilds_base_data(state, guild_ids).await?;
     if base.guilds.is_empty() {
         return Ok(vec![]);
     }
 
-    let mut mqb = QueryBuilder::<MySql>::new(
-        r#"
-        SELECT
-            gm.guild_id, gm.user_id, gm.joined_at, gm.nick, gm.communication_disabled_until,
-            u.username, u.discriminator, u.global_name, u.avatar, u.bot, u.public_flags
-        FROM guild_members gm
-        INNER JOIN users u ON u.id = gm.user_id
-        WHERE gm.guild_id IN (
-        "#,
+    let mut cqb = QueryBuilder::<MySql>::new(
+        "SELECT guild_id, COUNT(*) AS cnt FROM guild_members WHERE guild_id IN (",
     );
-    let mut sep = mqb.separated(", ");
+    let mut sep = cqb.separated(", ");
     for g in &base.guilds {
         sep.push_bind(&g.id);
     }
-    mqb.push(") ORDER BY gm.joined_at ASC");
-    let member_rows = mqb
-        .build_query_as::<GuildMemberBatchRow>()
-        .fetch_all(&state.db)
-        .await?;
-
-    let mut mrqb = QueryBuilder::<MySql>::new(
-        "SELECT guild_id, user_id, role_id FROM guild_member_roles WHERE role_id != guild_id AND guild_id IN (",
-    );
-    let mut sep = mrqb.separated(", ");
-    for g in &base.guilds {
-        sep.push_bind(&g.id);
-    }
-    mrqb.push(")");
-    let role_rows = mrqb
-        .build_query_as::<GuildMemberBatchRoleRow>()
-        .fetch_all(&state.db)
-        .await?;
-
-    let mut roles_by_guild_user: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
-    for r in role_rows {
-        roles_by_guild_user
-            .entry(r.guild_id)
-            .or_default()
-            .entry(r.user_id)
-            .or_default()
-            .push(r.role_id);
-    }
-
-    let mut members_by_guild: HashMap<String, Vec<GuildMemberBatchRow>> = HashMap::new();
-    for m in member_rows {
-        members_by_guild
-            .entry(m.guild_id.clone())
-            .or_default()
-            .push(m);
-    }
+    cqb.push(") GROUP BY guild_id");
+    let count_rows: Vec<(String, i64)> = cqb.build_query_as().fetch_all(&state.db).await?;
+    let member_counts: HashMap<String, usize> = count_rows
+        .into_iter()
+        .map(|(gid, c)| (gid, c.max(0) as usize))
+        .collect();
 
     let mut out = Vec::with_capacity(base.guilds.len());
     for guild in base.guilds {
-        let raw_members = members_by_guild.remove(&guild.id).unwrap_or_default();
-        let mut guild_member_roles = roles_by_guild_user.remove(&guild.id).unwrap_or_default();
+        let total_members = member_counts.get(&guild.id).copied().unwrap_or(1).max(1);
+        let live_presences = state.hub.guild_live_presences(&guild.id);
+
+        let raw_members: Vec<GuildMemberUserRow> = if total_members <= LARGE_GUILD_THRESHOLD {
+            sqlx::query_as::<_, GuildMemberUserRow>(&format!(
+                "{} WHERE gm.guild_id = ? ORDER BY gm.joined_at ASC",
+                GuildMemberUserRow::SELECT_FROM
+            ))
+            .bind(&guild.id)
+            .fetch_all(&state.db)
+            .await?
+        } else {
+            let mut selected_ids: Vec<&str> = Vec::with_capacity(LARGE_GUILD_THRESHOLD);
+            let mut seen: HashSet<&str> = HashSet::with_capacity(LARGE_GUILD_THRESHOLD);
+            selected_ids.push(user_id);
+            seen.insert(user_id);
+            for uid in live_presences.keys() {
+                if selected_ids.len() >= LARGE_GUILD_THRESHOLD {
+                    break;
+                }
+                if seen.insert(uid.as_str()) {
+                    selected_ids.push(uid.as_str());
+                }
+            }
+            let mut mqb = QueryBuilder::<MySql>::new(format!(
+                "{} WHERE gm.guild_id = ",
+                GuildMemberUserRow::SELECT_FROM
+            ));
+            mqb.push_bind(&guild.id);
+            mqb.push(" AND gm.user_id IN (");
+            let mut sep = mqb.separated(", ");
+            for uid in &selected_ids {
+                sep.push_bind(*uid);
+            }
+            mqb.push(") ORDER BY gm.joined_at ASC");
+            mqb.build_query_as::<GuildMemberUserRow>()
+                .fetch_all(&state.db)
+                .await?
+        };
+
+        let fetched_user_ids: Vec<String> = raw_members.iter().map(|m| m.user_id.clone()).collect();
+        let mut guild_member_roles = crate::services::queries::fetch_member_roles_for_users(
+            &state.db,
+            &guild.id,
+            &fetched_user_ids,
+        )
+        .await?;
         let viewer_roles = guild_member_roles.get(user_id).cloned().unwrap_or_default();
 
-        let roles = base.roles_by_guild.remove(&guild.id).unwrap_or_default();
+        let mut roles = base.roles_by_guild.remove(&guild.id).unwrap_or_default();
         let role_perms = base
             .role_perms_by_guild
             .remove(&guild.id)
             .unwrap_or_default();
+        if !can_use_threads {
+            let mask = !PermissionFlags::THREAD_GATED_BITS.bits();
+            for r in &mut roles {
+                r.permissions &= mask;
+            }
+        }
         let all_channels = base.channels_by_guild.remove(&guild.id).unwrap_or_default();
-        let channels = permission_service::filter_visible_channels_with_context(
+        let mut channels = permission_service::filter_visible_channels_with_context(
             &guild.owner_id,
             &guild.id,
             user_id,
@@ -450,6 +444,12 @@ async fn build_full_gateway_guilds_batch(
             &viewer_roles,
             all_channels,
         );
+        if !can_use_threads {
+            channels.retain(|c| !ChannelType::is_forum_like(c.base.kind));
+            for c in &mut channels {
+                c.strip_thread_fields();
+            }
+        }
 
         let joined_at = raw_members
             .iter()
@@ -461,25 +461,12 @@ async fn build_full_gateway_guilds_batch(
             .into_iter()
             .map(|m| {
                 let m_roles = guild_member_roles.remove(&m.user_id).unwrap_or_default();
-                GuildMemberUserRow {
-                    user_id: m.user_id,
-                    joined_at: m.joined_at,
-                    nick: m.nick,
-                    communication_disabled_until: m.communication_disabled_until,
-                    username: m.username,
-                    discriminator: m.discriminator,
-                    global_name: m.global_name,
-                    avatar: m.avatar,
-                    bot: m.bot,
-                    public_flags: m.public_flags,
-                }
-                .into_member_response(m_roles)
+                m.into_member_response(m_roles)
             })
             .collect();
 
-        let member_count = members.len().max(1) as u64;
+        let member_count = total_members as u64;
         let online_count = base.online_counts.get(&guild.id).copied().unwrap_or(0);
-        let live_presences = state.hub.guild_live_presences(&guild.id);
         let presences: Vec<GatewayPresence> = if live_presences.is_empty() {
             vec![]
         } else {
@@ -499,13 +486,20 @@ async fn build_full_gateway_guilds_batch(
                         guild_id: None,
                     })
                 })
+                .take(READY_MAX_PRESENCES)
                 .collect()
         };
 
-        let threads = Some(
-            crate::services::thread::fetch_guild_ready_threads(state, &guild.id, user_id, false)
+        let threads = if can_use_threads {
+            Some(
+                crate::services::thread::fetch_guild_ready_threads(
+                    state, &guild.id, user_id, false,
+                )
                 .await?,
-        );
+            )
+        } else {
+            None
+        };
         out.push(GatewayGuild {
             id: guild.id.clone(),
             joined_at,
@@ -530,10 +524,48 @@ pub async fn build_full_gateway_guild(
     state: &AppState,
     guild_id: &str,
     user_id: &str,
+    can_use_threads: bool,
 ) -> Result<GatewayGuild<GuildMemberResponse>, AppError> {
-    build_full_gateway_guilds_batch(state, &[guild_id.to_string()], user_id)
+    build_full_gateway_guilds_batch(state, &[guild_id.to_string()], user_id, can_use_threads)
         .await?
         .into_iter()
         .next()
         .ok_or_else(AppError::unknown_guild)
+}
+
+pub async fn dispatch_guild_create_to_user(
+    state: &AppState,
+    guild_id: &str,
+    user_id: &str,
+) -> Result<(), AppError> {
+    let sessions = state.hub.sessions_for_user(user_id);
+    if sessions.is_empty() {
+        return Ok(());
+    }
+
+    let (thread_sessions, legacy_sessions): (Vec<_>, Vec<_>) =
+        sessions.into_iter().partition(|s| s.has_channel_threads());
+
+    let mut gateway_guild =
+        build_full_gateway_guild(state, guild_id, user_id, !thread_sessions.is_empty()).await?;
+
+    if !thread_sessions.is_empty() {
+        state.dispatch_to_sessions(&thread_sessions, events::GUILD_CREATE, &gateway_guild);
+    }
+    if !legacy_sessions.is_empty() {
+        gateway_guild.threads = None;
+        let mask = !PermissionFlags::THREAD_GATED_BITS.bits();
+        for r in &mut gateway_guild.roles {
+            r.permissions &= mask;
+        }
+        gateway_guild
+            .channels
+            .retain(|c| !ChannelType::is_forum_like(c.base.kind));
+        for c in &mut gateway_guild.channels {
+            c.strip_thread_fields();
+        }
+        state.dispatch_to_sessions(&legacy_sessions, events::GUILD_CREATE, &gateway_guild);
+    }
+
+    Ok(())
 }

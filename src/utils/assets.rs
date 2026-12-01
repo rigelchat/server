@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::time::Duration;
 
@@ -8,9 +8,13 @@ use tar::Archive;
 use tracing::{info, warn};
 
 const TWEMOJI_ARCHIVE_URL: &str =
-    "https://github.com/jdecked/twemoji/archive/refs/heads/main.tar.gz";
+    "https://github.com/jdecked/twemoji/archive/refs/tags/v15.1.0.tar.gz";
 const EMOJI_DIR: &str = "static/emoji";
 const READY_MARKER: &str = "static/emoji/.ready";
+const MAX_TWEMOJI_ARCHIVE_BYTES: usize = 50 * 1024 * 1024;
+const MAX_SVG_FILES: usize = 5_000;
+const MAX_SINGLE_SVG_BYTES: usize = 256 * 1024;
+const MAX_TOTAL_SVG_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn spawn_emoji_sync() {
     if Path::new(READY_MARKER).exists() {
@@ -24,23 +28,57 @@ pub fn spawn_emoji_sync() {
     });
 }
 
+fn is_allowed_twemoji_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    matches!(lower.as_str(), "github.com" | "codeload.github.com")
+        || lower.ends_with(".githubusercontent.com")
+}
+
 async fn download_twemoji() -> Result<(), String> {
     info!("Twemoji assets missing, downloading SVGs into {EMOJI_DIR}...");
 
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects");
+        }
+        if !is_allowed_twemoji_url(attempt.url()) {
+            return attempt.error("Blocked redirect to untrusted host or non-HTTPS URL");
+        }
+        attempt.follow()
+    });
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
+        .redirect(redirect_policy)
         .build()
         .map_err(|e| e.to_string())?;
-    let bytes = client
+    let mut resp = client
         .get(TWEMOJI_ARCHIVE_URL)
         .send()
         .await
         .map_err(|e| e.to_string())?
         .error_for_status()
-        .map_err(|e| e.to_string())?
-        .bytes()
-        .await
         .map_err(|e| e.to_string())?;
+
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_TWEMOJI_ARCHIVE_BYTES
+    {
+        return Err("Twemoji archive exceeds maximum allowed size.".to_string());
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_TWEMOJI_ARCHIVE_BYTES {
+            return Err("Twemoji archive exceeded maximum download size.".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
 
     let count = tokio::task::spawn_blocking(move || extract_svgs(&bytes))
         .await
@@ -48,6 +86,17 @@ async fn download_twemoji() -> Result<(), String> {
 
     info!(count, "Twemoji SVGs extracted successfully");
     Ok(())
+}
+
+fn is_safe_svg_filename(name: &str) -> bool {
+    if name.len() < 5 || name.len() > 64 || !name.ends_with(".svg") {
+        return false;
+    }
+    let stem = &name[..name.len() - 4];
+    !stem.is_empty()
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'-' || b == b'_')
 }
 
 fn extract_svgs(tar_gz: &[u8]) -> Result<usize, String> {
@@ -59,9 +108,10 @@ fn extract_svgs(tar_gz: &[u8]) -> Result<usize, String> {
     let entries = archive.entries().map_err(|e| e.to_string())?;
 
     let mut count = 0usize;
+    let mut total_bytes = 0usize;
 
     for entry_res in entries {
-        let mut entry = entry_res.map_err(|e| e.to_string())?;
+        let entry = entry_res.map_err(|e| e.to_string())?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
@@ -85,13 +135,33 @@ fn extract_svgs(tar_gz: &[u8]) -> Result<usize, String> {
                 continue;
             }
 
-            let Some(file_name) = path.file_name() else {
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            if !is_safe_svg_filename(file_name) {
+                continue;
+            }
             dest_dir.join(file_name)
         };
 
-        entry.unpack(&target).map_err(|e| e.to_string())?;
+        if count >= MAX_SVG_FILES {
+            return Err("Twemoji archive exceeded maximum SVG file count.".to_string());
+        }
+
+        let mut svg_bytes = Vec::new();
+        entry
+            .take((MAX_SINGLE_SVG_BYTES + 1) as u64)
+            .read_to_end(&mut svg_bytes)
+            .map_err(|e| e.to_string())?;
+        if svg_bytes.len() > MAX_SINGLE_SVG_BYTES {
+            return Err("Twemoji SVG entry exceeded maximum single-file size.".to_string());
+        }
+        total_bytes = total_bytes.saturating_add(svg_bytes.len());
+        if total_bytes > MAX_TOTAL_SVG_BYTES {
+            return Err("Twemoji extraction exceeded maximum total unpacked size.".to_string());
+        }
+
+        fs::write(&target, &svg_bytes).map_err(|e| e.to_string())?;
         count += 1;
     }
 

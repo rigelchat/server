@@ -3,6 +3,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use sqlx::mysql::MySqlPool;
 
+use crate::cache::RuntimeCaches;
 use crate::config::AppConfig;
 use crate::gateway::hub::GatewayHub;
 use crate::gateway::session::GatewaySession;
@@ -16,6 +17,7 @@ pub struct AppState {
     pub metrics: ServerMetrics,
     pub db: MySqlPool,
     pub hub: GatewayHub,
+    pub caches: RuntimeCaches,
 }
 
 impl AppState {
@@ -44,9 +46,12 @@ impl AppState {
         event_name: &str,
         data: &T,
     ) {
+        let require_threads = event_name.starts_with("THREAD_");
         let targets: Vec<&Arc<GatewaySession>> = sessions
             .iter()
-            .filter(|s| !s.ignores_event(event_name))
+            .filter(|s| {
+                !s.ignores_event(event_name) && (!require_threads || s.has_channel_threads())
+            })
             .collect();
         if targets.is_empty() {
             return;

@@ -40,11 +40,20 @@ pub fn compute_base_permissions(
         .unwrap_or(0);
 
     let mut perms = PermissionFlags::from_bits_truncate(everyone_perms);
-    let member_set: HashSet<&str> = member_role_ids.iter().map(String::as_str).collect();
-
-    for role in roles {
-        if member_set.contains(role.id.as_str()) {
-            perms |= PermissionFlags::from_bits_truncate(role.permissions);
+    if !member_role_ids.is_empty() {
+        if member_role_ids.len() <= 8 {
+            for role in roles {
+                if member_role_ids.iter().any(|rid| rid == &role.id) {
+                    perms |= PermissionFlags::from_bits_truncate(role.permissions);
+                }
+            }
+        } else {
+            let member_set: HashSet<&str> = member_role_ids.iter().map(String::as_str).collect();
+            for role in roles {
+                if member_set.contains(role.id.as_str()) {
+                    perms |= PermissionFlags::from_bits_truncate(role.permissions);
+                }
+            }
         }
     }
 
@@ -66,39 +75,62 @@ fn apply_channel_overwrites(
         return PermissionFlags::all();
     }
 
+    if overwrites.is_empty() {
+        return if base.contains(PermissionFlags::VIEW_CHANNEL) {
+            base
+        } else {
+            PermissionFlags::empty()
+        };
+    }
+
     let mut perms = base;
+    let overwrite_mask = !PermissionFlags::ADMINISTRATOR;
 
     if let Some(ow) = overwrites
         .iter()
         .find(|o| o.kind == OverwriteType::Role as u32 && o.id == guild_id)
     {
-        perms &= !PermissionFlags::from_bits_truncate(ow.deny);
-        perms |= PermissionFlags::from_bits_truncate(ow.allow);
+        perms &= !(PermissionFlags::from_bits_truncate(ow.deny) & overwrite_mask);
+        perms |= PermissionFlags::from_bits_truncate(ow.allow) & overwrite_mask;
     }
 
-    let member_set: HashSet<&str> = member_role_ids.iter().map(String::as_str).collect();
-    let mut role_allow = PermissionFlags::empty();
-    let mut role_deny = PermissionFlags::empty();
+    if !member_role_ids.is_empty() {
+        let mut role_allow = PermissionFlags::empty();
+        let mut role_deny = PermissionFlags::empty();
 
-    for ow in overwrites {
-        if ow.kind == OverwriteType::Role as u32
-            && ow.id != guild_id
-            && member_set.contains(ow.id.as_str())
-        {
-            role_allow |= PermissionFlags::from_bits_truncate(ow.allow);
-            role_deny |= PermissionFlags::from_bits_truncate(ow.deny);
+        if member_role_ids.len() <= 8 {
+            for ow in overwrites {
+                if ow.kind == OverwriteType::Role as u32
+                    && ow.id != guild_id
+                    && member_role_ids.iter().any(|rid| rid == &ow.id)
+                {
+                    role_allow |= PermissionFlags::from_bits_truncate(ow.allow) & overwrite_mask;
+                    role_deny |= PermissionFlags::from_bits_truncate(ow.deny) & overwrite_mask;
+                }
+            }
+        } else {
+            let member_set: HashSet<&str> = member_role_ids.iter().map(String::as_str).collect();
+            for ow in overwrites {
+                if ow.kind == OverwriteType::Role as u32
+                    && ow.id != guild_id
+                    && member_set.contains(ow.id.as_str())
+                {
+                    role_allow |= PermissionFlags::from_bits_truncate(ow.allow) & overwrite_mask;
+                    role_deny |= PermissionFlags::from_bits_truncate(ow.deny) & overwrite_mask;
+                }
+            }
         }
-    }
 
-    perms &= !role_deny;
-    perms |= role_allow;
+        perms &= !role_deny;
+        perms |= role_allow;
+    }
 
     if let Some(ow) = overwrites
         .iter()
         .find(|o| o.kind == OverwriteType::Member as u32 && o.id == user_id)
     {
-        perms &= !PermissionFlags::from_bits_truncate(ow.deny);
-        perms |= PermissionFlags::from_bits_truncate(ow.allow);
+        perms &= !(PermissionFlags::from_bits_truncate(ow.deny) & overwrite_mask);
+        perms |= PermissionFlags::from_bits_truncate(ow.allow) & overwrite_mask;
     }
 
     if !perms.contains(PermissionFlags::VIEW_CHANNEL) {
@@ -106,6 +138,33 @@ fn apply_channel_overwrites(
     }
 
     perms
+}
+
+pub(crate) fn channel_is_publicly_viewable(guild_id: &str, ctx: &ChannelPermissionContext) -> bool {
+    let everyone_bits = ctx
+        .roles
+        .iter()
+        .find(|r| r.id == guild_id)
+        .map(|r| r.permissions)
+        .unwrap_or(0);
+    let mut everyone_perms = PermissionFlags::from_bits_truncate(everyone_bits);
+    if !everyone_perms.contains(PermissionFlags::ADMINISTRATOR)
+        && let Some(ow) = ctx
+            .overwrites
+            .iter()
+            .find(|o| o.kind == OverwriteType::Role as u32 && o.id == guild_id)
+    {
+        everyone_perms &= !PermissionFlags::from_bits_truncate(ow.deny);
+        everyone_perms |= PermissionFlags::from_bits_truncate(ow.allow);
+    }
+    if !everyone_perms.contains(PermissionFlags::VIEW_CHANNEL) {
+        return false;
+    }
+
+    let view_bit = PermissionFlags::VIEW_CHANNEL.bits();
+    !ctx.overwrites.iter().any(|ow| {
+        !(ow.kind == OverwriteType::Role as u32 && ow.id == guild_id) && (ow.deny & view_bit) != 0
+    })
 }
 
 pub fn compute_channel_permissions(
@@ -284,6 +343,36 @@ pub async fn compute_user_thread_permissions_conn(
     Ok((parent_perms, thread_perms))
 }
 
+pub async fn compute_user_parent_permissions_batch_conn(
+    conn: &mut MySqlConnection,
+    guild_id: &str,
+    user_id: &str,
+    parent_ids: &[String],
+) -> Result<HashMap<String, PermissionFlags>, AppError> {
+    let mut out = HashMap::with_capacity(parent_ids.len());
+    if parent_ids.is_empty() {
+        return Ok(out);
+    }
+
+    let (owner_id, roles, member_roles) =
+        load_guild_role_context_conn(conn, guild_id, user_id).await?;
+    let base = compute_base_permissions(&owner_id, guild_id, user_id, &roles, &member_roles);
+    if base.contains(PermissionFlags::ADMINISTRATOR) {
+        for pid in parent_ids {
+            out.insert(pid.clone(), PermissionFlags::all());
+        }
+        return Ok(out);
+    }
+
+    let overwrites_by_ch = queries::fetch_channel_overwrites_map(conn, parent_ids).await?;
+    for pid in parent_ids {
+        let ows = overwrites_by_ch.get(pid).map(Vec::as_slice).unwrap_or(&[]);
+        let perms = compute_channel_permissions(base, guild_id, user_id, &member_roles, ows);
+        out.insert(pid.clone(), perms);
+    }
+    Ok(out)
+}
+
 pub async fn compute_user_channel_permissions(
     state: &AppState,
     guild_id: &str,
@@ -451,6 +540,66 @@ pub async fn filter_visible_channels(
     ))
 }
 
+async fn load_channel_permission_context(
+    state: &AppState,
+    guild_id: &str,
+    channel_id: &str,
+) -> Option<ChannelPermissionContext> {
+    let mut conn = match state.db.acquire().await {
+        Ok(c) => c,
+        Err(err) => {
+            error!(error = %err, guild_id = %guild_id, "Failed to acquire DB connection for channel dispatch");
+            return None;
+        }
+    };
+    let owner_id = match sqlx::query_scalar::<_, String>("SELECT owner_id FROM guilds WHERE id = ?")
+        .bind(guild_id)
+        .fetch_optional(&mut *conn)
+        .await
+    {
+        Ok(Some(id)) => id,
+        Ok(None) => return None,
+        Err(err) => {
+            error!(error = %err, guild_id = %guild_id, "Failed to load guild owner for channel dispatch");
+            return None;
+        }
+    };
+
+    let roles: Vec<RolePerm> = match sqlx::query_as(
+        "SELECT id, permissions FROM roles WHERE guild_id = ?",
+    )
+    .bind(guild_id)
+    .fetch_all(&mut *conn)
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            error!(error = %err, guild_id = %guild_id, "Failed to load guild roles for channel dispatch");
+            return None;
+        }
+    };
+
+    let overwrites: Vec<PermissionOverwrite> = match sqlx::query_as::<_, ChannelOverwriteRow>(
+        "SELECT channel_id, type, target_id, allow, deny FROM channel_permission_overwrites WHERE channel_id = ?",
+    )
+    .bind(channel_id)
+    .fetch_all(&mut *conn)
+    .await
+    {
+        Ok(rows) => rows.into_iter().map(PermissionOverwrite::from).collect(),
+        Err(err) => {
+            error!(error = %err, channel_id = %channel_id, "Failed to load channel overwrites for channel dispatch");
+            return None;
+        }
+    };
+
+    Some(ChannelPermissionContext {
+        owner_id,
+        roles,
+        overwrites,
+    })
+}
+
 pub async fn compute_sessions_channel_permissions_with_ctx(
     state: &AppState,
     guild_id: &str,
@@ -465,57 +614,13 @@ pub async fn compute_sessions_channel_permissions_with_ctx(
     let owned_ctx;
     let ctx = match ctx {
         Some(c) => c,
-        None => {
-            let owner_id = match sqlx::query_scalar::<_, String>(
-                "SELECT owner_id FROM guilds WHERE id = ?",
-            )
-            .bind(guild_id)
-            .fetch_optional(&state.db)
-            .await
-            {
-                Ok(Some(id)) => id,
-                Ok(None) => return HashMap::new(),
-                Err(err) => {
-                    error!(error = %err, guild_id = %guild_id, "Failed to load guild owner for channel dispatch");
-                    return HashMap::new();
-                }
-            };
-
-            let roles: Vec<RolePerm> = match sqlx::query_as(
-                "SELECT id, permissions FROM roles WHERE guild_id = ?",
-            )
-            .bind(guild_id)
-            .fetch_all(&state.db)
-            .await
-            {
-                Ok(r) => r,
-                Err(err) => {
-                    error!(error = %err, guild_id = %guild_id, "Failed to load guild roles for channel dispatch");
-                    return HashMap::new();
-                }
-            };
-
-            let overwrites: Vec<PermissionOverwrite> = match sqlx::query_as::<_, ChannelOverwriteRow>(
-                "SELECT channel_id, type, target_id, allow, deny FROM channel_permission_overwrites WHERE channel_id = ?",
-            )
-            .bind(channel_id)
-            .fetch_all(&state.db)
-            .await
-            {
-                Ok(rows) => rows.into_iter().map(PermissionOverwrite::from).collect(),
-                Err(err) => {
-                    error!(error = %err, channel_id = %channel_id, "Failed to load channel overwrites for channel dispatch");
-                    return HashMap::new();
-                }
-            };
-
-            owned_ctx = ChannelPermissionContext {
-                owner_id,
-                roles,
-                overwrites,
-            };
-            &owned_ctx
-        }
+        None => match load_channel_permission_context(state, guild_id, channel_id).await {
+            Some(c) => {
+                owned_ctx = c;
+                &owned_ctx
+            }
+            None => return HashMap::new(),
+        },
     };
 
     let user_ids: Vec<String> = sessions
@@ -580,9 +685,30 @@ pub async fn filter_sessions_for_channel_with_ctx(
         return sessions;
     }
 
-    let perms_by_user =
-        compute_sessions_channel_permissions_with_ctx(state, guild_id, channel_id, ctx, &sessions)
-            .await;
+    let owned_ctx;
+    let ctx = match ctx {
+        Some(c) => c,
+        None => match load_channel_permission_context(state, guild_id, channel_id).await {
+            Some(c) => {
+                owned_ctx = c;
+                &owned_ctx
+            }
+            None => return Vec::new(),
+        },
+    };
+
+    if channel_is_publicly_viewable(guild_id, ctx) {
+        return sessions;
+    }
+
+    let perms_by_user = compute_sessions_channel_permissions_with_ctx(
+        state,
+        guild_id,
+        channel_id,
+        Some(ctx),
+        &sessions,
+    )
+    .await;
 
     sessions
         .into_iter()
@@ -609,6 +735,163 @@ pub async fn dispatch_channel_with_ctx<T: Serialize>(
         sessions.retain(|s| s.has_channel_threads());
     }
     state.dispatch_to_sessions(&sessions, event_name, data);
+}
+
+pub async fn filter_sessions_for_thread_with_ctx(
+    state: &AppState,
+    guild_id: &str,
+    parent_id: &str,
+    thread_id: &str,
+    thread_kind: u32,
+    ctx: Option<&ChannelPermissionContext>,
+    extra_allowed_user_ids: &[&str],
+) -> Vec<Arc<GatewaySession>> {
+    let mut sessions = state.hub.sessions_for_guild(guild_id);
+    sessions.retain(|s| s.has_channel_threads());
+    if sessions.is_empty() {
+        return sessions;
+    }
+
+    let owned_ctx;
+    let ctx = match ctx {
+        Some(c) => c,
+        None => match load_channel_permission_context(state, guild_id, parent_id).await {
+            Some(c) => {
+                owned_ctx = c;
+                &owned_ctx
+            }
+            None => return Vec::new(),
+        },
+    };
+
+    let is_private = thread_kind == ChannelType::PrivateThread as u32;
+    if !is_private && channel_is_publicly_viewable(guild_id, ctx) {
+        return sessions;
+    }
+
+    let perms_by_user = compute_sessions_channel_permissions_with_ctx(
+        state,
+        guild_id,
+        parent_id,
+        Some(ctx),
+        &sessions,
+    )
+    .await;
+
+    if !is_private {
+        return sessions
+            .into_iter()
+            .filter(|s| {
+                s.user_id().is_some_and(|uid| {
+                    perms_by_user
+                        .get(&uid)
+                        .is_some_and(|p| p.contains(PermissionFlags::VIEW_CHANNEL))
+                })
+            })
+            .collect();
+    }
+
+    let extra_set: HashSet<&str> = extra_allowed_user_ids.iter().copied().collect();
+    let candidate_user_ids: Vec<String> = perms_by_user
+        .iter()
+        .filter(|(uid, perms)| {
+            perms.contains(PermissionFlags::VIEW_CHANNEL)
+                && !perms.contains(PermissionFlags::MANAGE_THREADS)
+                && !extra_set.contains(uid.as_str())
+        })
+        .map(|(uid, _)| uid.clone())
+        .collect();
+
+    let mut thread_member_ids: HashSet<String> = HashSet::new();
+    for chunk in candidate_user_ids.chunks(500) {
+        let mut qb =
+            QueryBuilder::<MySql>::new("SELECT user_id FROM thread_members WHERE thread_id = ");
+        qb.push_bind(thread_id);
+        qb.push(" AND user_id IN (");
+        let mut sep = qb.separated(", ");
+        for uid in chunk {
+            sep.push_bind(uid);
+        }
+        qb.push(")");
+        match qb.build_query_scalar::<String>().fetch_all(&state.db).await {
+            Ok(rows) => thread_member_ids.extend(rows),
+            Err(err) => {
+                error!(
+                    error = %err,
+                    thread_id = %thread_id,
+                    "Failed to load private thread members for gateway dispatch"
+                );
+                return Vec::new();
+            }
+        }
+    }
+
+    sessions
+        .into_iter()
+        .filter(|s| {
+            s.user_id().is_some_and(|uid| {
+                let Some(perms) = perms_by_user.get(&uid) else {
+                    return false;
+                };
+                perms.contains(PermissionFlags::VIEW_CHANNEL)
+                    && (perms.contains(PermissionFlags::MANAGE_THREADS)
+                        || thread_member_ids.contains(&uid)
+                        || extra_set.contains(uid.as_str()))
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_thread_with_ctx<T: Serialize>(
+    state: &AppState,
+    guild_id: &str,
+    parent_id: &str,
+    thread_id: &str,
+    thread_kind: u32,
+    ctx: Option<&ChannelPermissionContext>,
+    event_name: &str,
+    data: &T,
+) {
+    dispatch_thread_with_extra_users(
+        state,
+        guild_id,
+        parent_id,
+        thread_id,
+        thread_kind,
+        ctx,
+        &[],
+        event_name,
+        data,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_thread_with_extra_users<T: Serialize>(
+    state: &AppState,
+    guild_id: &str,
+    parent_id: &str,
+    thread_id: &str,
+    thread_kind: u32,
+    ctx: Option<&ChannelPermissionContext>,
+    extra_allowed_user_ids: &[&str],
+    event_name: &str,
+    data: &T,
+) {
+    let sessions = filter_sessions_for_thread_with_ctx(
+        state,
+        guild_id,
+        parent_id,
+        thread_id,
+        thread_kind,
+        ctx,
+        extra_allowed_user_ids,
+    )
+    .await;
+    if !sessions.is_empty() {
+        state.dispatch_to_sessions(&sessions, event_name, data);
+    }
 }
 
 /// Dispatches an event to all sessions connected to `guild_id` that hold `required_perm`
@@ -652,6 +935,18 @@ pub async fn dispatch_guild_with_permission<T: Serialize>(
             return;
         }
     };
+
+    let everyone_perms = roles
+        .iter()
+        .find(|r| r.id == guild_id)
+        .map(|r| PermissionFlags::from_bits_truncate(r.permissions))
+        .unwrap_or_else(PermissionFlags::empty);
+    if everyone_perms.contains(PermissionFlags::ADMINISTRATOR)
+        || everyone_perms.contains(required_perm)
+    {
+        state.dispatch_to_sessions(&sessions, event_name, data);
+        return;
+    }
 
     let user_ids: Vec<String> = sessions
         .iter()
@@ -888,5 +1183,82 @@ mod tests {
                 .collect();
 
         assert_eq!(visible, vec!["cat_empty", "cat_mixed", "ch_public"]);
+    }
+
+    #[test]
+    fn overwrites_cannot_grant_administrator_bit() {
+        let base = PermissionFlags::VIEW_CHANNEL;
+        let overwrites = vec![ow_member(
+            "u1",
+            PermissionFlags::ADMINISTRATOR | PermissionFlags::SEND_MESSAGES,
+            PermissionFlags::empty(),
+        )];
+        let perms = compute_channel_permissions(base, "g1", "u1", &[], &overwrites);
+        assert!(perms.contains(PermissionFlags::VIEW_CHANNEL));
+        assert!(perms.contains(PermissionFlags::SEND_MESSAGES));
+        assert!(!perms.contains(PermissionFlags::ADMINISTRATOR));
+    }
+
+    #[test]
+    fn channel_is_publicly_viewable_fast_path_checks_all_denies() {
+        let roles = vec![RolePerm {
+            id: "g1".to_string(),
+            permissions: PermissionFlags::VIEW_CHANNEL.bits(),
+        }];
+        let public_ctx = ChannelPermissionContext {
+            owner_id: "owner".to_string(),
+            roles: roles.clone(),
+            overwrites: vec![ow_role(
+                "r1",
+                PermissionFlags::SEND_MESSAGES,
+                PermissionFlags::SEND_TTS_MESSAGES,
+            )],
+        };
+        assert!(channel_is_publicly_viewable("g1", &public_ctx));
+
+        let everyone_denied = ChannelPermissionContext {
+            owner_id: "owner".to_string(),
+            roles: roles.clone(),
+            overwrites: vec![ow_role(
+                "g1",
+                PermissionFlags::empty(),
+                PermissionFlags::VIEW_CHANNEL,
+            )],
+        };
+        assert!(!channel_is_publicly_viewable("g1", &everyone_denied));
+
+        let member_denied = ChannelPermissionContext {
+            owner_id: "owner".to_string(),
+            roles,
+            overwrites: vec![ow_member(
+                "u1",
+                PermissionFlags::empty(),
+                PermissionFlags::VIEW_CHANNEL,
+            )],
+        };
+        assert!(!channel_is_publicly_viewable("g1", &member_denied));
+    }
+
+    #[test]
+    fn compute_base_permissions_handles_more_than_eight_member_roles() {
+        let mut roles = vec![RolePerm {
+            id: "g1".to_string(),
+            permissions: PermissionFlags::VIEW_CHANNEL.bits(),
+        }];
+        let mut member_roles = Vec::new();
+        for i in 0..12 {
+            let rid = format!("r{i}");
+            roles.push(RolePerm {
+                id: rid.clone(),
+                permissions: if i == 11 {
+                    PermissionFlags::MANAGE_MESSAGES.bits()
+                } else {
+                    0
+                },
+            });
+            member_roles.push(rid);
+        }
+        let perms = compute_base_permissions("owner", "g1", "u1", &roles, &member_roles);
+        assert!(perms.contains(PermissionFlags::VIEW_CHANNEL | PermissionFlags::MANAGE_MESSAGES));
     }
 }

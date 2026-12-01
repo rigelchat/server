@@ -7,11 +7,10 @@ use tracing::{debug, error, warn};
 
 use crate::AppState;
 use crate::constants::flags::SessionFlags;
-use crate::constants::gateway::{
-    MAX_GATEWAY_SESSIONS_PER_USER, MAX_IGNORED_EVENTS, READY_VERSION, close_codes, events,
-};
+use crate::constants::gateway::{MAX_IGNORED_EVENTS, READY_VERSION, close_codes, events};
 use crate::constants::limits::MAX_SESSION_PROPERTY_LENGTH;
 use crate::constants::user::PresenceStatus;
+use crate::gateway::hub::AuthenticateRejection;
 use crate::models::gateway::IdentifyPayload;
 use crate::models::gateway::ready::{ReadyData, RtcRegion};
 use crate::models::guild::GatewayGuild;
@@ -67,7 +66,7 @@ pub async fn handle(session_id: &str, state: &AppState, payload: IdentifyPayload
         }
     };
 
-    match auth_service::is_session_active(state, &auth_session_id, &user_id).await {
+    match auth_service::is_session_active_fresh(state, &auth_session_id, &user_id).await {
         Ok(Some(_)) => {}
         Ok(None) => {
             session.close(close_codes::AUTHENTICATION_FAILED);
@@ -100,13 +99,6 @@ pub async fn handle(session_id: &str, state: &AppState, payload: IdentifyPayload
             return;
         }
     };
-
-    if !user_row.bot && state.hub.sessions_for_user(&user_id).len() >= MAX_GATEWAY_SESSIONS_PER_USER
-    {
-        warn!(user_id = %user_id, "Max concurrent gateway sessions reached for user");
-        session.close(close_codes::RATE_LIMITED);
-        return;
-    }
 
     let os: String = payload
         .properties
@@ -217,7 +209,21 @@ pub async fn handle(session_id: &str, state: &AppState, payload: IdentifyPayload
     let user_summary = PartialUser::from(&user_row);
     let current_user = CurrentUser::from_row(user_row, profile);
 
-    let Some(session) = state.hub.authenticate(
+    // Re-verify auth session right before registering in hub to close IDENTIFY TOCTOU windows.
+    match auth_service::is_session_active_fresh(state, &auth_session_id, &user_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            session.close(close_codes::AUTHENTICATION_FAILED);
+            return;
+        }
+        Err(err) => {
+            error!(error = %err, "Database error re-verifying session during identify");
+            session.close(close_codes::UNKNOWN_ERROR);
+            return;
+        }
+    }
+
+    let session = match state.hub.authenticate(
         session_id,
         user_id.clone(),
         auth_session_id.clone(),
@@ -230,15 +236,15 @@ pub async fn handle(session_id: &str, state: &AppState, payload: IdentifyPayload
         ignored_events,
         user_summary.clone(),
         custom_status.clone(),
-    ) else {
-        return;
+    ) {
+        Ok(s) => s,
+        Err(AuthenticateRejection::MaxSessionsReached) => {
+            warn!(user_id = %user_id, "Max concurrent gateway sessions reached for user");
+            session.close(close_codes::RATE_LIMITED);
+            return;
+        }
+        Err(AuthenticateRejection::SessionMissing) => return,
     };
-
-    if let Some(ref gid) = initial_guild_id
-        && guild_ids.contains(gid)
-    {
-        session.set_guild_active(gid, true);
-    }
 
     let guilds: Vec<GatewayGuild> = match guild::build_gateway_guilds_batch(
         state,
@@ -256,6 +262,23 @@ pub async fn handle(session_id: &str, state: &AppState, payload: IdentifyPayload
             return;
         }
     };
+
+    let active_guild_set: HashSet<String> = guilds.iter().map(|g| g.id.clone()).collect();
+    for gid in &guild_ids {
+        if !active_guild_set.contains(gid) {
+            state.hub.remove_user_guild(&user_id, gid);
+        }
+    }
+    let guild_ids: Vec<String> = guild_ids
+        .into_iter()
+        .filter(|gid| active_guild_set.contains(gid))
+        .collect();
+
+    if let Some(ref gid) = initial_guild_id
+        && active_guild_set.contains(gid)
+    {
+        session.set_guild_active(gid, true);
+    }
 
     let read_states = match read_state_service::fetch_ready_read_states(
         state,
@@ -320,7 +343,7 @@ pub async fn handle(session_id: &str, state: &AppState, payload: IdentifyPayload
         .await;
         let active_guilds: Vec<&String> = my_guilds
             .iter()
-            .filter(|gid| !state.hub.guild_member_list_subscribers(gid).is_empty())
+            .filter(|gid| state.hub.has_member_list_subscribers(gid))
             .collect();
         futures_util::future::join_all(
             active_guilds

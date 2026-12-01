@@ -254,10 +254,12 @@ pub async fn ban_member(
         .await?
         .ok_or_else(AppError::unknown_guild)?;
 
-    let user_exists: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM users WHERE id = ? LIMIT 1")
-        .bind(target_user_id)
-        .fetch_optional(&mut *tx)
-        .await?;
+    // Lock target user row in deterministic (guild -> user) order to serialize against concurrent joins.
+    let user_exists: Option<(i32,)> =
+        sqlx::query_as("SELECT 1 FROM users WHERE id = ? LIMIT 1 FOR UPDATE")
+            .bind(target_user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
     if user_exists.is_none() {
         return Err(AppError::unknown_user());
     }
@@ -322,11 +324,23 @@ pub async fn ban_member(
 
     tx.commit().await?;
 
-    if delete_seconds > 0 {
-        let cutoff_ms = now_ms.saturating_sub(delete_seconds.saturating_mul(1000));
-        message_service::purge_user_guild_messages(state, guild_id, target_user_id, cutoff_ms)
-            .await?;
+    if was_member {
+        member_service::after_member_removed(state, guild_id, target_user_id, removed_threads)
+            .await;
     }
+
+    permission_service::dispatch_guild_with_permission(
+        state,
+        guild_id,
+        PermissionFlags::BAN_MEMBERS,
+        false,
+        events::GUILD_BAN_ADD,
+        &GuildBanEvent {
+            guild_id,
+            user: GuildMemberRemoveUser { id: target_user_id },
+        },
+    )
+    .await;
 
     let prev_snap = previous_ban.as_ref().map(|(mod_id, bat, exp, r)| {
         ban_audit_snapshot(target_user_id, mod_id, *bat, *exp, r.as_deref())
@@ -358,20 +372,19 @@ pub async fn ban_member(
     )
     .await;
 
-    state
-        .dispatch_guild(
-            events::GUILD_BAN_ADD,
-            &GuildBanEvent {
-                guild_id,
-                user: GuildMemberRemoveUser { id: target_user_id },
-            },
-            guild_id,
-        )
-        .await;
-
-    if was_member {
-        member_service::after_member_removed(state, guild_id, target_user_id, removed_threads)
-            .await;
+    if delete_seconds > 0 {
+        let cutoff_ms = now_ms.saturating_sub(delete_seconds.saturating_mul(1000));
+        if let Err(err) =
+            message_service::purge_user_guild_messages(state, guild_id, target_user_id, cutoff_ms)
+                .await
+        {
+            tracing::error!(
+                error = %err,
+                guild_id = %guild_id,
+                user_id = %target_user_id,
+                "Failed to purge banned user's messages"
+            );
+        }
     }
 
     Ok(())
@@ -453,16 +466,18 @@ pub async fn unban_member(
     )
     .await;
 
-    state
-        .dispatch_guild(
-            events::GUILD_BAN_REMOVE,
-            &GuildBanEvent {
-                guild_id,
-                user: GuildMemberRemoveUser { id: target_user_id },
-            },
+    permission_service::dispatch_guild_with_permission(
+        state,
+        guild_id,
+        PermissionFlags::BAN_MEMBERS,
+        false,
+        events::GUILD_BAN_REMOVE,
+        &GuildBanEvent {
             guild_id,
-        )
-        .await;
+            user: GuildMemberRemoveUser { id: target_user_id },
+        },
+    )
+    .await;
 
     Ok(())
 }

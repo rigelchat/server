@@ -26,9 +26,11 @@ use crate::services::{
 };
 use crate::settings::GuildCreationPolicy;
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
-use crate::utils::validation::{reject_control_chars, validate_asset_opt};
+use crate::utils::validation::{
+    reject_control_chars, reject_multiline_control_chars, validate_asset_opt,
+};
 
-use super::gateway::build_full_gateway_guild;
+use super::gateway::dispatch_guild_create_to_user;
 use super::template::prepare_template;
 
 pub async fn create_guild(
@@ -113,62 +115,73 @@ pub async fn create_guild(
         .execute(&mut *tx)
         .await?;
 
-        for r in tpl.roles {
-            sqlx::query(
-                r#"
-                INSERT INTO roles (id, guild_id, position, name, color, unicode_emoji, hoist, mentionable, permissions)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                "#,
-            )
-            .bind(&r.id)
-            .bind(&guild_id)
-            .bind(r.position)
-            .bind(&r.name)
-            .bind(r.color)
-            .bind(&r.unicode_emoji)
-            .bind(r.hoist)
-            .bind(r.mentionable)
-            .bind(r.permissions)
-            .execute(&mut *tx)
-            .await?;
+        for chunk in tpl.roles.chunks(500) {
+            let mut qb = QueryBuilder::<MySql>::new(
+                "INSERT INTO roles (id, guild_id, position, name, color, unicode_emoji, hoist, mentionable, permissions) ",
+            );
+            qb.push_values(chunk, |mut b, r| {
+                b.push_bind(&r.id)
+                    .push_bind(&guild_id)
+                    .push_bind(r.position)
+                    .push_bind(&r.name)
+                    .push_bind(r.color)
+                    .push_bind(&r.unicode_emoji)
+                    .push_bind(r.hoist)
+                    .push_bind(r.mentionable)
+                    .push_bind(r.permissions);
+            });
+            qb.build().execute(&mut *tx).await?;
         }
 
-        for ch in tpl.channels {
-            sqlx::query(
-                r#"
-                INSERT INTO channels (
-                    id, type, position, guild_id, parent_id, name, topic, nsfw,
-                    rate_limit_per_user, bitrate, user_limit, voice_connection_limit
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                "#,
-            )
-            .bind(&ch.id)
-            .bind(ch.kind)
-            .bind(ch.position)
-            .bind(&guild_id)
-            .bind(&ch.parent_id)
-            .bind(&ch.name)
-            .bind(&ch.topic)
-            .bind(ch.nsfw)
-            .bind(ch.rate_limit_per_user)
-            .bind(ch.bitrate)
-            .bind(ch.user_limit)
-            .bind(ch.voice_connection_limit)
-            .execute(&mut *tx)
-            .await?;
-
-            for ow in ch.overwrites {
-                sqlx::query(
-                    "INSERT INTO channel_permission_overwrites (type, channel_id, target_id, allow, deny) VALUES (?, ?, ?, ?, ?)",
-                )
-                .bind(OverwriteType::Role as u32)
-                .bind(&ch.id)
-                .bind(&ow.target_id)
-                .bind(ow.allow)
-                .bind(ow.deny)
-                .execute(&mut *tx)
-                .await?;
+        // Insert categories before children so parent_id FKs resolve cleanly in batched inserts.
+        let (cats, non_cats): (Vec<&_>, Vec<&_>) = tpl
+            .channels
+            .iter()
+            .partition(|ch| ch.kind == ChannelType::GuildCategory as u32);
+        for group in [cats, non_cats] {
+            for chunk in group.chunks(500) {
+                let mut qb = QueryBuilder::<MySql>::new(
+                    "INSERT INTO channels (id, type, position, guild_id, parent_id, name, topic, nsfw, rate_limit_per_user, bitrate, user_limit, voice_connection_limit) ",
+                );
+                qb.push_values(chunk, |mut b, ch| {
+                    b.push_bind(&ch.id)
+                        .push_bind(ch.kind)
+                        .push_bind(ch.position)
+                        .push_bind(&guild_id)
+                        .push_bind(&ch.parent_id)
+                        .push_bind(&ch.name)
+                        .push_bind(&ch.topic)
+                        .push_bind(ch.nsfw)
+                        .push_bind(ch.rate_limit_per_user)
+                        .push_bind(ch.bitrate)
+                        .push_bind(ch.user_limit)
+                        .push_bind(ch.voice_connection_limit);
+                });
+                qb.build().execute(&mut *tx).await?;
             }
+        }
+
+        let all_overwrites: Vec<(&str, &str, u64, u64)> = tpl
+            .channels
+            .iter()
+            .flat_map(|ch| {
+                ch.overwrites
+                    .iter()
+                    .map(move |ow| (ch.id.as_str(), ow.target_id.as_str(), ow.allow, ow.deny))
+            })
+            .collect();
+        for chunk in all_overwrites.chunks(500) {
+            let mut qb = QueryBuilder::<MySql>::new(
+                "INSERT INTO channel_permission_overwrites (type, channel_id, target_id, allow, deny) ",
+            );
+            qb.push_values(chunk, |mut b, (ch_id, target_id, allow, deny)| {
+                b.push_bind(OverwriteType::Role as u32)
+                    .push_bind(*ch_id)
+                    .push_bind(*target_id)
+                    .push_bind(*allow)
+                    .push_bind(*deny);
+            });
+            qb.build().execute(&mut *tx).await?;
         }
     } else {
         let text_category_id = DISCORD_SNOWFLAKE.generate(None).to_string();
@@ -266,13 +279,14 @@ pub async fn create_guild(
 
     state.add_user_guild(owner_id, &guild_id).await;
 
-    let gateway_guild = build_full_gateway_guild(state, &guild_id, owner_id).await?;
-    let props = gateway_guild.properties.clone();
-    state
-        .dispatch_user(events::GUILD_CREATE, &gateway_guild, owner_id)
-        .await;
+    let guild_row = sqlx::query_as::<_, GuildRow>("SELECT * FROM guilds WHERE id = ?")
+        .bind(&guild_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(AppError::unknown_guild)?;
+    dispatch_guild_create_to_user(state, &guild_id, owner_id).await?;
 
-    Ok(props)
+    Ok(Guild::from(guild_row))
 }
 
 pub async fn get_guild(
@@ -401,14 +415,15 @@ pub async fn update_guild(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if let Some(text) = value
-            && text.chars().count() > MAX_GUILD_DESCRIPTION_LENGTH
-        {
-            return Err(AppError::validation(
-                "description",
-                ValidationCode::ContentExceedsMaxLength,
-                "Description must not exceed 300 characters.",
-            ));
+        if let Some(text) = value {
+            if text.chars().count() > MAX_GUILD_DESCRIPTION_LENGTH {
+                return Err(AppError::validation(
+                    "description",
+                    ValidationCode::ContentExceedsMaxLength,
+                    "Description must not exceed 300 characters.",
+                ));
+            }
+            reject_multiline_control_chars("description", text)?;
         }
         sep.push("description = ");
         sep.push_bind_unseparated(value.map(str::to_string));

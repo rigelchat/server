@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+use sqlx::{MySql, QueryBuilder};
+
 use crate::AppState;
 use crate::constants::audit_log::AuditLogActionType;
 use crate::constants::flags::PermissionFlags;
@@ -40,11 +42,12 @@ pub async fn modify_role_positions(
 
     let mut tx = state.db.begin().await?;
 
-    let owner_id: String = sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ?")
-        .bind(guild_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(AppError::unknown_guild)?;
+    let owner_id: String =
+        sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ? FOR UPDATE")
+            .bind(guild_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::unknown_guild)?;
 
     let is_owner = user_id == owner_id;
     let highest_pos = if is_owner {
@@ -102,14 +105,23 @@ pub async fn modify_role_positions(
         return Ok(());
     }
 
-    for (id, new_pos) in updates {
-        sqlx::query("UPDATE roles SET position = ? WHERE id = ? AND guild_id = ?")
-            .bind(new_pos)
-            .bind(&id)
-            .bind(guild_id)
-            .execute(&mut *tx)
-            .await?;
+    let mut qb = QueryBuilder::<MySql>::new("UPDATE roles SET position = CASE id ");
+    for (id, new_pos) in &updates {
+        qb.push("WHEN ")
+            .push_bind(id)
+            .push(" THEN ")
+            .push_bind(*new_pos)
+            .push(" ");
     }
+    qb.push("END WHERE guild_id = ")
+        .push_bind(guild_id)
+        .push(" AND id IN (");
+    let mut sep = qb.separated(", ");
+    for (id, _) in &updates {
+        sep.push_bind(id);
+    }
+    qb.push(")");
+    qb.build().execute(&mut *tx).await?;
 
     tx.commit().await?;
 
@@ -183,11 +195,12 @@ pub async fn modify_role_hoist_positions(
 
     let mut tx = state.db.begin().await?;
 
-    let owner_id: String = sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ?")
-        .bind(guild_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(AppError::unknown_guild)?;
+    let owner_id: String =
+        sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ? FOR UPDATE")
+            .bind(guild_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::unknown_guild)?;
 
     let is_owner = user_id == owner_id;
     let highest_pos = if is_owner {
@@ -230,20 +243,35 @@ pub async fn modify_role_hoist_positions(
     }
 
     let mut changed_roles = Vec::new();
+    let mut hoist_updates: Vec<(String, i32)> = Vec::new();
     for (id, hoist_pos) in final_hoist {
         if let Some(orig) = by_id.get(&id)
             && orig.hoist_position != Some(hoist_pos)
         {
-            sqlx::query("UPDATE roles SET hoist_position = ? WHERE id = ? AND guild_id = ?")
-                .bind(hoist_pos)
-                .bind(&id)
-                .bind(guild_id)
-                .execute(&mut *tx)
-                .await?;
+            hoist_updates.push((id, hoist_pos));
             let mut updated = Role::from(orig.clone());
             updated.hoist_position = Some(hoist_pos);
             changed_roles.push(updated);
         }
+    }
+    if !hoist_updates.is_empty() {
+        let mut qb = QueryBuilder::<MySql>::new("UPDATE roles SET hoist_position = CASE id ");
+        for (id, hoist_pos) in &hoist_updates {
+            qb.push("WHEN ")
+                .push_bind(id)
+                .push(" THEN ")
+                .push_bind(*hoist_pos)
+                .push(" ");
+        }
+        qb.push("END WHERE guild_id = ")
+            .push_bind(guild_id)
+            .push(" AND id IN (");
+        let mut sep = qb.separated(", ");
+        for (id, _) in &hoist_updates {
+            sep.push_bind(id);
+        }
+        qb.push(")");
+        qb.build().execute(&mut *tx).await?;
     }
 
     tx.commit().await?;
@@ -304,8 +332,21 @@ pub async fn reset_role_hoist_positions(
 
     let mut tx = state.db.begin().await?;
 
+    let owner_id: String =
+        sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ? FOR UPDATE")
+            .bind(guild_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::unknown_guild)?;
+    let is_owner = owner_id == user_id;
+    let highest_pos = if is_owner {
+        u32::MAX
+    } else {
+        super::highest_member_role_position(&mut *tx, guild_id, user_id).await?
+    };
+
     let rows = sqlx::query_as::<_, RoleRow>(&format!(
-        "SELECT {} FROM roles WHERE guild_id = ? AND hoist_position IS NOT NULL FOR UPDATE",
+        "SELECT {} FROM roles WHERE guild_id = ? AND hoist_position IS NOT NULL ORDER BY position ASC FOR UPDATE",
         RoleRow::SELECT_COLS
     ))
     .bind(guild_id)
@@ -315,6 +356,10 @@ pub async fn reset_role_hoist_positions(
     if rows.is_empty() {
         tx.commit().await?;
         return Ok(());
+    }
+
+    if !is_owner && rows.iter().any(|r| r.position >= highest_pos) {
+        return Err(AppError::missing_permissions());
     }
 
     sqlx::query(

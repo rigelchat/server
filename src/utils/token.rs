@@ -26,14 +26,14 @@ pub fn sign(user_id: &str, secret: &str) -> Result<TokenData, &'static str> {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
 
-    let msg = format!("{payload64}.{session_id}");
-
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).map_err(|_| "Invalid HMAC key")?;
-    mac.update(msg.as_bytes());
+    mac.update(payload64.as_bytes());
+    mac.update(b".");
+    mac.update(session_id.as_bytes());
     let signature64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
 
     Ok(TokenData {
-        token: format!("{msg}.{signature64}"),
+        token: format!("{payload64}.{session_id}.{signature64}"),
         session_id,
         created_at,
     })
@@ -60,15 +60,25 @@ pub fn verify(token: &str, secret: &str) -> Result<TokenClaims, String> {
         return Err("Invalid session segment".to_string());
     }
 
+    // URL-safe base64 without padding of a 32-byte HMAC-SHA256 digest is always 43 ASCII bytes.
+    if signature64.len() != 43 {
+        return Err("Invalid signature encoding".to_string());
+    }
+    let mut sig_buf = [0u8; 32];
+    let decoded_len = URL_SAFE_NO_PAD
+        .decode_slice(signature64.as_bytes(), &mut sig_buf)
+        .map_err(|_| "Invalid signature encoding".to_string())?;
+    if decoded_len != 32 {
+        return Err("Invalid signature encoding".to_string());
+    }
+
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
         .map_err(|_| "Invalid HMAC key".to_string())?;
-    mac.update(format!("{payload64}.{session_id}").as_bytes());
+    mac.update(payload64.as_bytes());
+    mac.update(b".");
+    mac.update(session_id.as_bytes());
 
-    let sig_bytes = URL_SAFE_NO_PAD
-        .decode(signature64)
-        .map_err(|_| "Invalid signature encoding".to_string())?;
-
-    mac.verify_slice(&sig_bytes)
+    mac.verify_slice(&sig_buf)
         .map_err(|_| "Invalid token signature".to_string())?;
 
     let user_id_bytes = URL_SAFE_NO_PAD

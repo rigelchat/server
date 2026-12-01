@@ -60,7 +60,7 @@ async fn run_server() {
 
     let addr = format!("{}:{}", config.host, config.port);
     let hub = GatewayHub::new();
-    hub.spawn_heartbeat_reaper();
+    hub.spawn_heartbeat_reaper(db.clone());
 
     let state = AppState {
         config,
@@ -68,6 +68,7 @@ async fn run_server() {
         metrics: ServerMetrics::new(),
         db,
         hub,
+        caches: rigel_server::cache::RuntimeCaches::default(),
     };
     let app = build_app(state);
 

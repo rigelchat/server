@@ -7,12 +7,14 @@ use sha2::Sha256;
 
 use crate::AppState;
 use crate::config::AppConfig;
+use crate::constants::flags::PermissionFlags;
 use crate::constants::gateway::{close_codes, events};
 use crate::models::gateway::events::{
     GuildDeleteEvent, GuildMemberRemoveEvent, GuildMemberRemoveUser,
 };
 use crate::models::guild::{Guild, GuildRow};
 use crate::models::user::PartialUser;
+use crate::services::permission_service;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -126,6 +128,7 @@ impl AdminSyncClient {
 pub async fn apply_event(state: &AppState, event: AdminSyncEvent) {
     match event {
         AdminSyncEvent::CloseUserSessions { user_id } => {
+            state.caches.sessions.invalidate_user(&user_id);
             for session in state.hub.sessions_for_user(&user_id) {
                 session.close(close_codes::AUTHENTICATION_FAILED);
             }
@@ -134,6 +137,7 @@ pub async fn apply_event(state: &AppState, event: AdminSyncEvent) {
             user_id,
             session_id,
         } => {
+            state.caches.sessions.invalidate_session(&session_id);
             state.hub.close_auth_session(&user_id, &session_id);
         }
         AdminSyncEvent::RefreshUser { user_id } => {
@@ -212,16 +216,18 @@ pub async fn apply_event(state: &AppState, event: AdminSyncEvent) {
                     session.remove_member_list_subscription(&guild_id);
                 }
             }
-            state
-                .dispatch_guild(
-                    events::CHANNEL_DELETE,
-                    &MinimalChannelDeleteEvent {
-                        id: &channel_id,
-                        guild_id: &guild_id,
-                    },
-                    &guild_id,
-                )
-                .await;
+            permission_service::dispatch_guild_with_permission(
+                state,
+                &guild_id,
+                PermissionFlags::VIEW_CHANNEL,
+                false,
+                events::CHANNEL_DELETE,
+                &MinimalChannelDeleteEvent {
+                    id: &channel_id,
+                    guild_id: &guild_id,
+                },
+            )
+            .await;
         }
     }
 }

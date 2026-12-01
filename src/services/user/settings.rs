@@ -5,11 +5,11 @@ use sqlx::{MySql, QueryBuilder};
 use crate::AppState;
 use crate::constants::gateway::events;
 use crate::constants::limits::{
-    MAX_ASSET_HASH_LENGTH, MAX_EXTRA_SETTINGS_BYTES, MAX_FOLDER_ICON_LENGTH,
+    MAX_AFK_TIMEOUT, MAX_ASSET_HASH_LENGTH, MAX_EXTRA_SETTINGS_BYTES, MAX_FOLDER_ICON_LENGTH,
     MAX_FOLDER_NAME_LENGTH, MAX_GRADIENT_PRESET_LENGTH, MAX_GUILD_FOLDERS, MAX_LOCALE_LENGTH,
     MAX_SETTINGS_LIST_ITEMS, MAX_SYNCED_PREFS_BYTES, MIN_AFK_TIMEOUT,
 };
-use crate::constants::user::{DEFAULT_AFK_TIMEOUT, VALID_STATUSES, VALID_THEMES};
+use crate::constants::user::{VALID_STATUSES, VALID_THEMES};
 use crate::error::{AppError, ValidationCode};
 use crate::models::rest::users::UpdateSettingsRequest;
 use crate::models::user::{
@@ -91,7 +91,7 @@ pub async fn update_settings(
 
     if let Some(afk_timeout) = payload.afk_timeout {
         separated.push("afk_timeout = ");
-        separated.push_bind_unseparated(afk_timeout.clamp(MIN_AFK_TIMEOUT, DEFAULT_AFK_TIMEOUT));
+        separated.push_bind_unseparated(afk_timeout.clamp(MIN_AFK_TIMEOUT, MAX_AFK_TIMEOUT));
         has_col_updates = true;
     }
 
@@ -269,20 +269,26 @@ pub async fn update_settings(
         has_extra_updates = true;
     }
     if let Some(domains) = payload.trusted_domains {
-        if domains.len() > MAX_SETTINGS_LIST_ITEMS
-            || domains.iter().any(|d| {
-                d.trim().is_empty()
-                    || d.len() > MAX_ASSET_HASH_LENGTH
-                    || d.chars().any(char::is_control)
-            })
-        {
+        if domains.len() > MAX_SETTINGS_LIST_ITEMS {
             return Err(AppError::validation(
                 "trusted_domains",
                 ValidationCode::InvalidFormat,
                 "Invalid trusted_domains list.",
             ));
         }
-        extras.trusted_domains = domains;
+        let mut normalized = Vec::with_capacity(domains.len());
+        for raw in domains {
+            let trimmed = raw.trim();
+            if !is_valid_trusted_domain(trimmed) {
+                return Err(AppError::validation(
+                    "trusted_domains",
+                    ValidationCode::InvalidFormat,
+                    "Invalid trusted_domains list.",
+                ));
+            }
+            normalized.push(trimmed.to_string());
+        }
+        extras.trusted_domains = normalized;
         has_extra_updates = true;
     }
 
@@ -333,11 +339,9 @@ pub async fn update_settings(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            if folder
-                .name
-                .as_ref()
-                .is_some_and(|n| n.chars().count() > MAX_FOLDER_NAME_LENGTH)
-                || folder.icon.len() > MAX_FOLDER_ICON_LENGTH
+            if folder.name.as_ref().is_some_and(|n| {
+                n.chars().count() > MAX_FOLDER_NAME_LENGTH || n.chars().any(char::is_control)
+            }) || folder.icon.len() > MAX_FOLDER_ICON_LENGTH
                 || folder.icon.chars().any(char::is_control)
             {
                 return Err(AppError::validation(
@@ -463,4 +467,27 @@ fn validate_guild_id_list(field: &str, ids: &[String]) -> Result<(), AppError> {
         validate_snowflake(field, id)?;
     }
     Ok(())
+}
+
+fn is_valid_trusted_domain(domain: &str) -> bool {
+    if domain.is_empty()
+        || domain.len() > MAX_ASSET_HASH_LENGTH
+        || domain.chars().any(|c| c.is_control() || c.is_whitespace())
+        || domain.contains('/')
+        || domain.contains('\\')
+        || domain.contains('@')
+        || domain.contains('?')
+        || domain.contains('#')
+    {
+        return false;
+    }
+    let host = if let Some((h, port)) = domain.split_once(':') {
+        if port.is_empty() || port.contains(':') || port.parse::<u16>().is_err() {
+            return false;
+        }
+        h
+    } else {
+        domain
+    };
+    !host.is_empty() && !host.starts_with('.') && !host.ends_with('.')
 }

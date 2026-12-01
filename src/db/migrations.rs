@@ -2,7 +2,33 @@ use chrono::Utc;
 use sqlx::mysql::MySqlPool;
 use tracing::info;
 
+const MIGRATION_LOCK_NAME: &str = "rigel_schema_migrations";
+const MIGRATION_LOCK_TIMEOUT_SECS: u32 = 30;
+
 pub async fn run(pool: &MySqlPool) -> Result<u32, sqlx::Error> {
+    let mut lock_conn = pool.acquire().await?;
+    let acquired: Option<i32> = sqlx::query_scalar("SELECT GET_LOCK(?, ?)")
+        .bind(MIGRATION_LOCK_NAME)
+        .bind(MIGRATION_LOCK_TIMEOUT_SECS)
+        .fetch_one(&mut *lock_conn)
+        .await?;
+    if acquired != Some(1) {
+        return Err(sqlx::Error::Protocol(format!(
+            "Failed to acquire MySQL migration lock '{MIGRATION_LOCK_NAME}' within {MIGRATION_LOCK_TIMEOUT_SECS}s"
+        )));
+    }
+
+    let result = run_unlocked(pool).await;
+    let _ = sqlx::query("SELECT RELEASE_LOCK(?)")
+        .bind(MIGRATION_LOCK_NAME)
+        .execute(&mut *lock_conn)
+        .await;
+    drop(lock_conn);
+
+    result
+}
+
+async fn run_unlocked(pool: &MySqlPool) -> Result<u32, sqlx::Error> {
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -126,6 +152,52 @@ pub async fn run(pool: &MySqlPool) -> Result<u32, sqlx::Error> {
         info!(
             version,
             name = "add_moderation_and_audit_logs",
+            "Applied database migration"
+        );
+    }
+
+    if version < 4 {
+        ensure_index(
+            pool,
+            "messages",
+            "idx_messages_channel_author_ts",
+            "ALTER TABLE messages ADD INDEX idx_messages_channel_author_ts (channel_id, author_id, timestamp)",
+        )
+        .await?;
+        ensure_index(
+            pool,
+            "messages",
+            "idx_messages_author_ts",
+            "ALTER TABLE messages ADD INDEX idx_messages_author_ts (author_id, timestamp)",
+        )
+        .await?;
+        ensure_index(
+            pool,
+            "guild_members",
+            "idx_guild_members_guild_joined",
+            "ALTER TABLE guild_members ADD INDEX idx_guild_members_guild_joined (guild_id, joined_at)",
+        )
+        .await?;
+        ensure_index(
+            pool,
+            "channel_threads",
+            "idx_channel_threads_parent_owner_ts",
+            "ALTER TABLE channel_threads ADD INDEX idx_channel_threads_parent_owner_ts (parent_id, owner_id, create_timestamp)",
+        )
+        .await?;
+        ensure_index(
+            pool,
+            "channels",
+            "idx_channels_guild_parent",
+            "ALTER TABLE channels ADD INDEX idx_channels_guild_parent (guild_id, parent_id)",
+        )
+        .await?;
+
+        record(pool, 4, "add_performance_indexes").await?;
+        version = 4;
+        info!(
+            version,
+            name = "add_performance_indexes",
             "Applied database migration"
         );
     }

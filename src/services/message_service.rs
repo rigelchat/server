@@ -33,6 +33,7 @@ struct ChannelMetaRow {
     guild_id: String,
     #[sqlx(rename = "type")]
     channel_type: u32,
+    rate_limit_per_user: u32,
 }
 
 #[derive(FromRow)]
@@ -70,6 +71,16 @@ fn validate_message_content(content: &str) -> Result<(), AppError> {
             format!("Text must not exceed {MAX_MESSAGE_LENGTH} characters."),
         ));
     }
+    if content
+        .chars()
+        .any(|c| c == '\0' || (c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+    {
+        return Err(AppError::validation(
+            "content",
+            ValidationCode::InvalidFormat,
+            "Message content contains invalid control characters.",
+        ));
+    }
     Ok(())
 }
 
@@ -102,11 +113,16 @@ fn parse_snowflake_opt(field: &str, value: Option<&str>) -> Result<Option<u64>, 
 }
 
 async fn get_channel_meta(state: &AppState, channel_id: &str) -> Result<ChannelMetaRow, AppError> {
-    sqlx::query_as::<_, ChannelMetaRow>("SELECT guild_id, type FROM channels WHERE id = ?")
-        .bind(channel_id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(AppError::unknown_channel)
+    if validate_snowflake("channel_id", channel_id).is_err() {
+        return Err(AppError::unknown_channel());
+    }
+    sqlx::query_as::<_, ChannelMetaRow>(
+        "SELECT guild_id, type, rate_limit_per_user FROM channels WHERE id = ?",
+    )
+    .bind(channel_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(AppError::unknown_channel)
 }
 
 async fn fetch_message_member(
@@ -208,7 +224,7 @@ pub async fn hydrate_messages(
         for mid in &all_msg_ids {
             sep.push_bind(mid);
         }
-        mqb.push(") ORDER BY CAST(u.id AS UNSIGNED) ASC");
+        mqb.push(")");
 
         let m_rows = mqb
             .build_query_as::<MessageMentionUserRow>()
@@ -229,6 +245,9 @@ pub async fn hydrate_messages(
                     flags: r.public_flags,
                 });
         }
+        for users in mentions_by_msg.values_mut() {
+            users.sort_unstable_by_key(|u| u.id.parse::<u64>().unwrap_or(0));
+        }
 
         let mut rqb = QueryBuilder::<MySql>::new(
             "SELECT message_id, role_id FROM message_mention_roles WHERE message_id IN (",
@@ -237,11 +256,14 @@ pub async fn hydrate_messages(
         for mid in &all_msg_ids {
             sep.push_bind(mid);
         }
-        rqb.push(") ORDER BY CAST(role_id AS UNSIGNED) ASC");
+        rqb.push(")");
 
         let r_rows: Vec<(String, String)> = rqb.build_query_as().fetch_all(&state.db).await?;
         for (mid, rid) in r_rows {
             role_mentions_by_msg.entry(mid).or_default().push(rid);
+        }
+        for roles in role_mentions_by_msg.values_mut() {
+            roles.sort_unstable_by_key(|rid| rid.parse::<u64>().unwrap_or(0));
         }
     }
 
@@ -338,23 +360,22 @@ pub async fn get_messages(
         return Err(AppError::unknown_channel());
     }
 
-    let perms = permission_service::require_channel_permission(
-        state,
-        &meta.guild_id,
-        channel_id,
-        user_id,
-        PermissionFlags::VIEW_CHANNEL,
-    )
-    .await?;
-    if !ChannelType::supports_messages(meta.channel_type) {
-        return Err(AppError::invalid_channel_type());
-    }
-
     let read_perms = if ChannelType::is_thread(meta.channel_type) {
         thread::require_thread_message_access(state, channel_id, user_id)
             .await?
             .thread_perms
     } else {
+        let perms = permission_service::require_channel_permission(
+            state,
+            &meta.guild_id,
+            channel_id,
+            user_id,
+            PermissionFlags::VIEW_CHANNEL,
+        )
+        .await?;
+        if !ChannelType::supports_messages(meta.channel_type) {
+            return Err(AppError::invalid_channel_type());
+        }
         perms
     };
 
@@ -455,10 +476,6 @@ pub async fn create_message(
     {
         return Err(AppError::unknown_channel());
     }
-    if !ChannelType::supports_messages(meta.channel_type) {
-        return Err(AppError::cannot_send_in_non_text_channel());
-    }
-
     let is_thread = ChannelType::is_thread(meta.channel_type);
     let (perm_ctx, member_roles, sender_perms, thread_ctx) = if is_thread {
         let ctx = thread::require_thread_message_access(state, channel_id, user_id).await?;
@@ -474,22 +491,49 @@ pub async fn create_message(
         let perms = ctx.thread_perms;
         (None, None, perms, Some(ctx))
     } else {
+        // Check channel visibility before channel type so outsiders cannot probe channel kinds.
         let (ctx, roles, perms) = permission_service::require_channel_permission_with_ctx(
             state,
             &meta.guild_id,
             channel_id,
             user_id,
-            PermissionFlags::VIEW_CHANNEL | PermissionFlags::SEND_MESSAGES,
+            PermissionFlags::VIEW_CHANNEL,
         )
         .await?;
+        if !ChannelType::supports_messages(meta.channel_type) {
+            return Err(AppError::cannot_send_in_non_text_channel());
+        }
+        if !perms.contains(PermissionFlags::SEND_MESSAGES) {
+            return Err(AppError::missing_permissions());
+        }
         (ctx, roles, perms, None)
     };
 
     member_service::ensure_not_timed_out(state, &meta.guild_id, user_id, sender_perms).await?;
 
+    let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+    if meta.rate_limit_per_user > 0
+        && !is_bot
+        && !sender_perms.contains(PermissionFlags::BYPASS_SLOWMODE)
+        && crate::services::typing_service::compute_message_send_cooldown_ms(
+            state,
+            channel_id,
+            user_id,
+            meta.rate_limit_per_user,
+            now_ms,
+        )
+        .await?
+        .is_some()
+    {
+        return Err(AppError::slowmode_rate_limited());
+    }
+
     let (message_reference, referenced_message, reply_author_id) = match payload.message_reference {
         None => (None, None, None),
         Some(ref_input) => {
+            if !sender_perms.contains(PermissionFlags::READ_MESSAGE_HISTORY) {
+                return Err(AppError::missing_permissions());
+            }
             let ref_kind = ref_input
                 .kind
                 .unwrap_or(MessageReferenceType::Default as u8);
@@ -532,7 +576,7 @@ pub async fn create_message(
             .await?;
 
             let (hydrated_target, target_author_id) = match target_row {
-                Some(row) => {
+                Some(mut row) => {
                     if row.kind != MessageType::Default as u32
                         && row.kind != MessageType::Reply as u32
                     {
@@ -542,6 +586,8 @@ pub async fn create_message(
                             "Cannot reply to a system message.",
                         ));
                     }
+                    // Clear grandparent ref before hydrating to avoid a wasted DB query.
+                    row.referenced_message_id = None;
                     let mut list =
                         hydrate_messages(state, vec![row], user_id, can_use_threads).await?;
                     let target = list.pop().map(|mut m| {
@@ -587,8 +633,9 @@ pub async fn create_message(
     )
     .await?;
 
-    let message_id = DISCORD_SNOWFLAKE.generate(None).to_string();
-    let timestamp = Utc::now().timestamp_millis() as u64;
+    let message_id_num = DISCORD_SNOWFLAKE.generate(None);
+    let message_id = message_id_num.to_string();
+    let timestamp = Utc::now().timestamp_millis().max(0) as u64;
 
     let mut tx = state.db.begin().await?;
 
@@ -632,27 +679,6 @@ pub async fn create_message(
     )
     .await?;
 
-    let thread_post_effects = if let Some(ref ctx) = thread_ctx {
-        Some(
-            thread::apply_thread_message_created(
-                &mut tx,
-                ctx,
-                user_id,
-                &message_id,
-                timestamp,
-                is_bot,
-            )
-            .await?,
-        )
-    } else {
-        sqlx::query("UPDATE channels SET last_message_id = ? WHERE id = ?")
-            .bind(&message_id)
-            .bind(channel_id)
-            .execute(&mut *tx)
-            .await?;
-        None
-    };
-
     if !suppress_notifications {
         let parent_id = thread_ctx.as_ref().map(|ctx| ctx.row.parent_id.as_str());
         mention_service::increment_mention_counts_tx(
@@ -676,6 +702,31 @@ pub async fn create_message(
         )
         .await?;
     }
+
+    // Update hot channel row last to minimize exclusive lock duration across mention fan-out.
+    let thread_post_effects = if let Some(ref ctx) = thread_ctx {
+        Some(
+            thread::apply_thread_message_created(
+                &mut tx,
+                ctx,
+                user_id,
+                &message_id,
+                timestamp,
+                is_bot,
+            )
+            .await?,
+        )
+    } else {
+        sqlx::query(
+            "UPDATE channels SET last_message_id = ? WHERE id = ? AND (last_message_id IS NULL OR CAST(last_message_id AS UNSIGNED) < ?)",
+        )
+        .bind(&message_id)
+        .bind(channel_id)
+        .bind(message_id_num)
+        .execute(&mut *tx)
+        .await?;
+        None
+    };
 
     tx.commit().await?;
 
@@ -715,19 +766,29 @@ pub async fn create_message(
         member,
     };
 
-    let dispatch_channel_id = thread_ctx
-        .as_ref()
-        .map_or(channel_id, |ctx| ctx.row.parent_id.as_str());
-
-    permission_service::dispatch_channel_with_ctx(
-        state,
-        &meta.guild_id,
-        dispatch_channel_id,
-        perm_ctx.as_ref(),
-        events::MESSAGE_CREATE,
-        &event,
-    )
-    .await;
+    if let Some(ref ctx) = thread_ctx {
+        permission_service::dispatch_thread_with_ctx(
+            state,
+            &meta.guild_id,
+            &ctx.row.parent_id,
+            channel_id,
+            meta.channel_type,
+            perm_ctx.as_ref(),
+            events::MESSAGE_CREATE,
+            &event,
+        )
+        .await;
+    } else {
+        permission_service::dispatch_channel_with_ctx(
+            state,
+            &meta.guild_id,
+            channel_id,
+            perm_ctx.as_ref(),
+            events::MESSAGE_CREATE,
+            &event,
+        )
+        .await;
+    }
 
     if !is_bot {
         crate::services::read_state_service::dispatch_message_ack(
@@ -757,6 +818,9 @@ pub async fn edit_message(
     can_use_threads: bool,
     payload: EditMessageRequest,
 ) -> Result<Message, AppError> {
+    if validate_snowflake("message_id", message_id).is_err() {
+        return Err(AppError::unknown_message());
+    }
     let meta = get_channel_meta(state, channel_id).await?;
     if !can_use_threads
         && (ChannelType::is_forum_like(meta.channel_type)
@@ -810,7 +874,16 @@ pub async fn edit_message(
         if payload.flags.is_none() || !perms.contains(PermissionFlags::MANAGE_MESSAGES) {
             return Err(AppError::cannot_edit_other_message());
         }
+        member_service::ensure_not_timed_out(state, &meta.guild_id, user_id, perms).await?;
     } else {
+        let send_perm = if is_thread {
+            PermissionFlags::SEND_MESSAGES_IN_THREADS
+        } else {
+            PermissionFlags::SEND_MESSAGES
+        };
+        if !perms.contains(send_perm) {
+            return Err(AppError::missing_permissions());
+        }
         member_service::ensure_not_timed_out(state, &meta.guild_id, user_id, perms).await?;
     }
 
@@ -917,18 +990,29 @@ pub async fn edit_message(
         member,
     };
 
-    let dispatch_channel_id = thread_ctx
-        .as_ref()
-        .map_or(channel_id, |ctx| ctx.row.parent_id.as_str());
-    permission_service::dispatch_channel_with_ctx(
-        state,
-        &meta.guild_id,
-        dispatch_channel_id,
-        perm_ctx.as_ref(),
-        events::MESSAGE_UPDATE,
-        &event,
-    )
-    .await;
+    if let Some(ref ctx) = thread_ctx {
+        permission_service::dispatch_thread_with_ctx(
+            state,
+            &meta.guild_id,
+            &ctx.row.parent_id,
+            channel_id,
+            meta.channel_type,
+            perm_ctx.as_ref(),
+            events::MESSAGE_UPDATE,
+            &event,
+        )
+        .await;
+    } else {
+        permission_service::dispatch_channel_with_ctx(
+            state,
+            &meta.guild_id,
+            channel_id,
+            perm_ctx.as_ref(),
+            events::MESSAGE_UPDATE,
+            &event,
+        )
+        .await;
+    }
 
     Ok(updated)
 }
@@ -941,6 +1025,9 @@ pub async fn delete_message(
     can_use_threads: bool,
     audit_reason: Option<&str>,
 ) -> Result<(), AppError> {
+    if validate_snowflake("message_id", message_id).is_err() {
+        return Err(AppError::unknown_message());
+    }
     let meta = get_channel_meta(state, channel_id).await?;
     if !can_use_threads
         && (ChannelType::is_forum_like(meta.channel_type)
@@ -951,6 +1038,12 @@ pub async fn delete_message(
     let is_thread = ChannelType::is_thread(meta.channel_type);
     let (perm_ctx, perms, thread_ctx) = if is_thread {
         let ctx = thread::require_thread_message_access(state, channel_id, user_id).await?;
+        if ctx.row.archived {
+            return Err(AppError::thread_archived());
+        }
+        if ctx.row.locked && !ctx.is_moderator {
+            return Err(AppError::thread_locked());
+        }
         (None, ctx.thread_perms, Some(ctx))
     } else {
         let (ctx, _, p) = permission_service::require_channel_permission_with_ctx(
@@ -963,6 +1056,8 @@ pub async fn delete_message(
         .await?;
         (ctx, p, None)
     };
+
+    member_service::ensure_not_timed_out(state, &meta.guild_id, user_id, perms).await?;
 
     let (author_id, kind): (String, u32) =
         sqlx::query_as("SELECT author_id, type FROM messages WHERE id = ? AND channel_id = ?")
@@ -1003,22 +1098,34 @@ pub async fn delete_message(
 
     tx.commit().await?;
 
-    let dispatch_channel_id = thread_ctx
-        .as_ref()
-        .map_or(channel_id, |ctx| ctx.row.parent_id.as_str());
-    permission_service::dispatch_channel_with_ctx(
-        state,
-        &meta.guild_id,
-        dispatch_channel_id,
-        perm_ctx.as_ref(),
-        events::MESSAGE_DELETE,
-        &MessageDeleteEvent {
-            id: message_id,
+    let delete_event = MessageDeleteEvent {
+        id: message_id,
+        channel_id,
+        guild_id: &meta.guild_id,
+    };
+    if let Some(ref ctx) = thread_ctx {
+        permission_service::dispatch_thread_with_ctx(
+            state,
+            &meta.guild_id,
+            &ctx.row.parent_id,
             channel_id,
-            guild_id: &meta.guild_id,
-        },
-    )
-    .await;
+            meta.channel_type,
+            perm_ctx.as_ref(),
+            events::MESSAGE_DELETE,
+            &delete_event,
+        )
+        .await;
+    } else {
+        permission_service::dispatch_channel_with_ctx(
+            state,
+            &meta.guild_id,
+            channel_id,
+            perm_ctx.as_ref(),
+            events::MESSAGE_DELETE,
+            &delete_event,
+        )
+        .await;
+    }
 
     if !meta.guild_id.is_empty() {
         audit_log_service::record_best_effort(
@@ -1102,14 +1209,21 @@ pub async fn bulk_delete_messages(
     }
 
     let is_thread = ChannelType::is_thread(meta.channel_type);
-    let (perm_ctx, thread_ctx) = if is_thread {
+    let (perm_ctx, perms, thread_ctx) = if is_thread {
         let ctx = thread::require_thread_message_access(state, channel_id, user_id).await?;
         if !ctx.thread_perms.contains(PermissionFlags::MANAGE_MESSAGES) {
             return Err(AppError::missing_permissions());
         }
-        (None, Some(ctx))
+        if ctx.row.archived {
+            return Err(AppError::thread_archived());
+        }
+        if ctx.row.locked && !ctx.is_moderator {
+            return Err(AppError::thread_locked());
+        }
+        let perms = ctx.thread_perms;
+        (None, perms, Some(ctx))
     } else {
-        let (ctx, _, _) = permission_service::require_channel_permission_with_ctx(
+        let (ctx, _, perms) = permission_service::require_channel_permission_with_ctx(
             state,
             &meta.guild_id,
             channel_id,
@@ -1117,18 +1231,27 @@ pub async fn bulk_delete_messages(
             PermissionFlags::VIEW_CHANNEL | PermissionFlags::MANAGE_MESSAGES,
         )
         .await?;
-        (ctx, None)
+        (ctx, perms, None)
     };
+
+    member_service::ensure_not_timed_out(state, &meta.guild_id, user_id, perms).await?;
+
+    let target_id_nums: Vec<u64> = target_ids
+        .iter()
+        .filter_map(|id| id.parse::<u64>().ok())
+        .collect();
+    if target_id_nums.is_empty() {
+        return Ok(());
+    }
 
     let mut tx = state.db.begin().await?;
 
-    // Lock in deterministic id_num order to prevent deadlocks across overlapping bulk deletes.
     let mut select_qb = QueryBuilder::<MySql>::new("SELECT id FROM messages WHERE channel_id = ");
     select_qb.push_bind(channel_id);
-    select_qb.push(" AND id IN (");
+    select_qb.push(" AND id_num IN (");
     let mut sep = select_qb.separated(", ");
-    for id in &target_ids {
-        sep.push_bind(id);
+    for id_num in &target_id_nums {
+        sep.push_bind(*id_num);
     }
     select_qb.push(") ORDER BY id_num ASC FOR UPDATE");
     let existing_ids: Vec<String> = select_qb.build_query_scalar().fetch_all(&mut *tx).await?;
@@ -1167,22 +1290,34 @@ pub async fn bulk_delete_messages(
 
     tx.commit().await?;
 
-    let dispatch_channel_id = thread_ctx
-        .as_ref()
-        .map_or(channel_id, |ctx| ctx.row.parent_id.as_str());
-    permission_service::dispatch_channel_with_ctx(
-        state,
-        &meta.guild_id,
-        dispatch_channel_id,
-        perm_ctx.as_ref(),
-        events::MESSAGE_DELETE_BULK,
-        &MessageDeleteBulkEvent {
-            ids: &existing_ids,
+    let bulk_event = MessageDeleteBulkEvent {
+        ids: &existing_ids,
+        channel_id,
+        guild_id: Some(&meta.guild_id),
+    };
+    if let Some(ref ctx) = thread_ctx {
+        permission_service::dispatch_thread_with_ctx(
+            state,
+            &meta.guild_id,
+            &ctx.row.parent_id,
             channel_id,
-            guild_id: Some(&meta.guild_id),
-        },
-    )
-    .await;
+            meta.channel_type,
+            perm_ctx.as_ref(),
+            events::MESSAGE_DELETE_BULK,
+            &bulk_event,
+        )
+        .await;
+    } else {
+        permission_service::dispatch_channel_with_ctx(
+            state,
+            &meta.guild_id,
+            channel_id,
+            perm_ctx.as_ref(),
+            events::MESSAGE_DELETE_BULK,
+            &bulk_event,
+        )
+        .await;
+    }
 
     if !meta.guild_id.is_empty() && !existing_ids.is_empty() {
         audit_log_service::record_best_effort(
@@ -1243,6 +1378,7 @@ struct PurgeMessageRow {
 }
 
 struct ChannelPurgeGroup {
+    channel_type: u32,
     parent_id: Option<String>,
     msg_ids: Vec<String>,
     thread_decrement: u32,
@@ -1290,6 +1426,7 @@ pub async fn purge_user_guild_messages(
             let entry = grouped
                 .entry(row.channel_id)
                 .or_insert_with(|| ChannelPurgeGroup {
+                    channel_type: row.channel_type,
                     parent_id: row.parent_id,
                     msg_ids: Vec::new(),
                     thread_decrement: 0,
@@ -1359,21 +1496,37 @@ pub async fn purge_user_guild_messages(
         tx.commit().await?;
 
         for (channel_id, group) in &grouped {
-            let dispatch_channel_id = group.parent_id.as_deref().unwrap_or(channel_id);
             for chunk in group.msg_ids.chunks(MAX_BULK_DELETE_MESSAGES) {
-                permission_service::dispatch_channel_with_ctx(
-                    state,
-                    guild_id,
-                    dispatch_channel_id,
-                    None,
-                    events::MESSAGE_DELETE_BULK,
-                    &MessageDeleteBulkEvent {
-                        ids: chunk,
+                let evt = MessageDeleteBulkEvent {
+                    ids: chunk,
+                    channel_id,
+                    guild_id: Some(guild_id),
+                };
+                if ChannelType::is_thread(group.channel_type)
+                    && let Some(ref parent_id) = group.parent_id
+                {
+                    permission_service::dispatch_thread_with_ctx(
+                        state,
+                        guild_id,
+                        parent_id,
                         channel_id,
-                        guild_id: Some(guild_id),
-                    },
-                )
-                .await;
+                        group.channel_type,
+                        None,
+                        events::MESSAGE_DELETE_BULK,
+                        &evt,
+                    )
+                    .await;
+                } else {
+                    permission_service::dispatch_channel_with_ctx(
+                        state,
+                        guild_id,
+                        channel_id,
+                        None,
+                        events::MESSAGE_DELETE_BULK,
+                        &evt,
+                    )
+                    .await;
+                }
             }
         }
 

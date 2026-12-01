@@ -151,7 +151,8 @@ pub fn mask_database_url(raw: &str) -> String {
     let Some((scheme, rest)) = raw.split_once("://") else {
         return "***".to_string();
     };
-    let Some((authority, tail)) = rest.split_once('@') else {
+    // Split on the LAST `@` so passwords containing `@` are never leaked into the host tail.
+    let Some((authority, tail)) = rest.rsplit_once('@') else {
         return raw.to_string();
     };
     let masked_auth = match authority.split_once(':') {
@@ -173,6 +174,10 @@ mod tests {
 
         assert_eq!(
             mask_database_url("mysql://rigel:supersecret@127.0.0.1:3306/rigel"),
+            "mysql://rigel:***@127.0.0.1:3306/rigel"
+        );
+        assert_eq!(
+            mask_database_url("mysql://rigel:p@ss@word@127.0.0.1:3306/rigel"),
             "mysql://rigel:***@127.0.0.1:3306/rigel"
         );
         assert_eq!(

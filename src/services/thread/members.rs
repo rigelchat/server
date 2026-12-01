@@ -83,6 +83,9 @@ pub async fn join_thread(
         check_thread_view_access(&mut tx, &row, user_id).await?;
     let is_mod = parent_perms.contains(PermissionFlags::MANAGE_THREADS);
 
+    member_service::ensure_not_timed_out_conn(&mut tx, &row.guild_id, user_id, parent_perms)
+        .await?;
+
     if row.archived {
         return Err(AppError::thread_archived());
     }
@@ -118,10 +121,12 @@ pub async fn join_thread(
     added.member = Some(gm);
     added.presence = Some(pres);
 
-    permission_service::dispatch_channel_with_ctx(
+    permission_service::dispatch_thread_with_ctx(
         state,
         &row.guild_id,
         &row.parent_id,
+        thread_id,
+        row.kind,
         None,
         events::THREAD_MEMBERS_UPDATE,
         &ThreadMembersUpdateEvent {
@@ -184,7 +189,7 @@ pub async fn add_thread_member(
     member_service::ensure_not_timed_out_conn(&mut tx, &row.guild_id, actor_id, actor_parent_perms)
         .await?;
 
-    if !member_service::is_member(state, &row.guild_id, target_user_id).await? {
+    if !member_service::is_member_conn(&mut tx, &row.guild_id, target_user_id).await? {
         return Err(AppError::unknown_member());
     }
 
@@ -269,10 +274,12 @@ pub async fn add_thread_member(
     added.member = Some(gm);
     added.presence = Some(pres);
 
-    permission_service::dispatch_channel_with_ctx(
+    permission_service::dispatch_thread_with_ctx(
         state,
         &row.guild_id,
         &row.parent_id,
+        thread_id,
+        row.kind,
         None,
         events::THREAD_MEMBERS_UPDATE,
         &ThreadMembersUpdateEvent {
@@ -332,10 +339,12 @@ pub async fn add_thread_member(
         let actor_gm = fetch_guild_member_response(state, &row.guild_id, actor_id)
             .await
             .map(|r| r.member);
-        permission_service::dispatch_channel_with_ctx(
+        permission_service::dispatch_thread_with_ctx(
             state,
             &row.guild_id,
             &row.parent_id,
+            thread_id,
+            row.kind,
             None,
             events::MESSAGE_CREATE,
             &GatewayMessageEvent {
@@ -380,11 +389,14 @@ pub async fn leave_thread(
         .ok_or_else(AppError::unknown_thread_member)?;
     tx.commit().await?;
 
-    permission_service::dispatch_channel_with_ctx(
+    permission_service::dispatch_thread_with_extra_users(
         state,
         &row.guild_id,
         &row.parent_id,
+        thread_id,
+        row.kind,
         None,
+        &[user_id],
         events::THREAD_MEMBERS_UPDATE,
         &ThreadMembersUpdateEvent {
             id: thread_id.to_string(),
@@ -438,6 +450,9 @@ pub async fn remove_thread_member(
     if row.archived {
         return Err(AppError::thread_archived());
     }
+    if row.locked && !actor_is_mod {
+        return Err(AppError::thread_locked());
+    }
 
     let member_count = remove_thread_member_tx(&mut tx, thread_id, target_user_id)
         .await?
@@ -464,11 +479,14 @@ pub async fn remove_thread_member(
 
     tx.commit().await?;
 
-    permission_service::dispatch_channel_with_ctx(
+    permission_service::dispatch_thread_with_extra_users(
         state,
         &row.guild_id,
         &row.parent_id,
+        thread_id,
+        row.kind,
         None,
+        &[target_user_id],
         events::THREAD_MEMBERS_UPDATE,
         &ThreadMembersUpdateEvent {
             id: thread_id.to_string(),
@@ -516,10 +534,12 @@ pub async fn remove_thread_member(
         let actor_gm = fetch_guild_member_response(state, &row.guild_id, actor_id)
             .await
             .map(|r| r.member);
-        permission_service::dispatch_channel_with_ctx(
+        permission_service::dispatch_thread_with_ctx(
             state,
             &row.guild_id,
             &row.parent_id,
+            thread_id,
+            row.kind,
             None,
             events::MESSAGE_CREATE,
             &GatewayMessageEvent {
@@ -631,8 +651,9 @@ pub async fn list_thread_members(
             .build_query_as::<GuildMemberUserRow>()
             .fetch_all(&state.db)
             .await?;
+        let user_ids: Vec<String> = member_rows.iter().map(|m| m.user_id.clone()).collect();
         let mut roles_by_user =
-            queries::fetch_guild_member_roles_map(&state.db, &row.guild_id).await?;
+            queries::fetch_member_roles_for_users(&state.db, &row.guild_id, &user_ids).await?;
         for mr in gm_rows {
             let roles = roles_by_user.remove(&mr.user_id).unwrap_or_default();
             let uid = mr.user_id.clone();
@@ -654,10 +675,14 @@ pub async fn modify_thread_member_settings(
     thread_id: &str,
     user_id: &str,
     is_bot: bool,
+    can_use_threads: bool,
     payload: ModifyThreadMemberSettingsRequest,
 ) -> Result<Option<ThreadMember>, AppError> {
     if is_bot {
         return Err(AppError::access_denied());
+    }
+    if !can_use_threads {
+        return Err(AppError::not_found());
     }
 
     let mut tx = state.db.begin().await?;
@@ -678,14 +703,26 @@ pub async fn modify_thread_member_settings(
     }
 
     let next_muted = payload.muted.unwrap_or(current.muted);
-    let next_mute_config = match payload.mute_config {
-        Some(Some(val)) => Some(
-            serde_json::to_string(&val)
-                .map_err(|e| AppError::internal(format!("Failed to serialize mute_config: {e}")))?,
-        ),
-        Some(None) => None,
-        None => current.mute_config.clone(),
-    };
+    let next_mute_config =
+        match payload.mute_config {
+            Some(Some(mut cfg)) => {
+                if let Some(ref end_time) = cfg.end_time {
+                    let trimmed = end_time.trim();
+                    if trimmed.is_empty()
+                        || trimmed.len() > crate::constants::limits::MAX_EXPIRES_AT_LENGTH
+                        || chrono::DateTime::parse_from_rfc3339(trimmed).is_err()
+                    {
+                        return Err(AppError::invalid_thread_notification_settings());
+                    }
+                    cfg.end_time = Some(trimmed.to_string());
+                }
+                Some(serde_json::to_string(&cfg).map_err(|e| {
+                    AppError::internal(format!("Failed to serialize mute_config: {e}"))
+                })?)
+            }
+            Some(None) => None,
+            None => current.mute_config.clone(),
+        };
 
     if next_flags == current.flags
         && next_muted == current.muted

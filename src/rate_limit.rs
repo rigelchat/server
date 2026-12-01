@@ -7,16 +7,19 @@ use axum::{
     Json,
     body::Body,
     extract::{ConnectInfo, State},
-    http::{HeaderName, HeaderValue, Method, Request, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
 use serde::Serialize;
 
-const MAX_TRACKED_BUCKETS: usize = 20_000;
-const CLEANUP_THRESHOLD: usize = 10_000;
-const MAX_CLIENT_KEY_LEN: usize = 64;
+use crate::config::AppConfig;
+
+const SHARD_COUNT: usize = 16;
+const MAX_CLIENTS_PER_SHARD: usize = 1_500;
+const MAX_SCOPED_BUCKETS_PER_CLIENT: usize = 128;
+const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_SCOPE_ID_LEN: usize = 32;
 
 const HEADER_RATELIMIT_SCOPE: HeaderName = HeaderName::from_static("x-ratelimit-scope");
@@ -38,11 +41,19 @@ struct RateLimitBody {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BucketKind {
     Global,
+    GatewayConnect,
     AuthStrict,
     AuthProbe,
+    UserSelfUpdate,
+    InviteLookup,
+    InviteJoin,
+    GuildCreate,
+    GuildDelete,
     ReadStateAckBulk,
+    ChannelMessageCreate,
     ChannelTyping,
     ChannelThreadCreate,
+    ChannelThreadSearch,
     MessageDelete,
     MessageBulkDelete,
     DiscoveryApply,
@@ -67,11 +78,19 @@ impl BucketKind {
     const fn policy(self) -> (u32, Duration) {
         match self {
             Self::Global => (50, Duration::from_secs(1)),
+            Self::GatewayConnect => (20, Duration::from_secs(60)),
             Self::AuthStrict => (15, Duration::from_secs(60)),
             Self::AuthProbe => (30, Duration::from_secs(60)),
+            Self::UserSelfUpdate => (10, Duration::from_secs(60)),
+            Self::InviteLookup => (30, Duration::from_secs(60)),
+            Self::InviteJoin => (10, Duration::from_secs(60)),
+            Self::GuildCreate => (5, Duration::from_secs(60)),
+            Self::GuildDelete => (5, Duration::from_secs(60)),
             Self::ReadStateAckBulk => (20, Duration::from_secs(10)),
+            Self::ChannelMessageCreate => (30, Duration::from_secs(10)),
             Self::ChannelTyping => (20, Duration::from_secs(10)),
             Self::ChannelThreadCreate => (10, Duration::from_secs(10)),
+            Self::ChannelThreadSearch => (20, Duration::from_secs(10)),
             Self::MessageDelete => (20, Duration::from_secs(10)),
             Self::MessageBulkDelete => (10, Duration::from_secs(10)),
             Self::DiscoveryApply => (5, Duration::from_secs(60)),
@@ -121,6 +140,14 @@ impl BucketKind {
             Self::GuildRoleDelete => "0000000000000016",
             Self::ApiWrite => "0000000000000017",
             Self::ApiRead => "0000000000000018",
+            Self::GatewayConnect => "0000000000000019",
+            Self::UserSelfUpdate => "000000000000001a",
+            Self::InviteLookup => "000000000000001b",
+            Self::InviteJoin => "000000000000001c",
+            Self::GuildCreate => "000000000000001d",
+            Self::GuildDelete => "000000000000001e",
+            Self::ChannelMessageCreate => "000000000000001f",
+            Self::ChannelThreadSearch => "0000000000000020",
         }
     }
 }
@@ -138,14 +165,245 @@ struct Bucket {
     reset_at: Instant,
 }
 
-#[derive(Clone, Default)]
+impl Bucket {
+    fn hit(
+        &mut self,
+        limit: u32,
+        window: Duration,
+        now: Instant,
+    ) -> Result<RateLimitQuota, RateLimitQuota> {
+        if now < self.reset_at {
+            let reset_after = self.reset_at.saturating_duration_since(now);
+            if self.count >= limit {
+                return Err(RateLimitQuota {
+                    limit,
+                    remaining: 0,
+                    reset_after,
+                });
+            }
+            self.count += 1;
+            Ok(RateLimitQuota {
+                limit,
+                remaining: limit.saturating_sub(self.count),
+                reset_after,
+            })
+        } else {
+            self.count = 1;
+            self.reset_at = now + window;
+            Ok(RateLimitQuota {
+                limit,
+                remaining: limit.saturating_sub(1),
+                reset_after: window,
+            })
+        }
+    }
+
+    fn new_hit(limit: u32, window: Duration, now: Instant) -> (Self, RateLimitQuota) {
+        (
+            Self {
+                count: 1,
+                reset_at: now + window,
+            },
+            RateLimitQuota {
+                limit,
+                remaining: limit.saturating_sub(1),
+                reset_after: window,
+            },
+        )
+    }
+}
+
+enum ScopeBuckets {
+    Single(Bucket),
+    Scoped(HashMap<String, Bucket>),
+}
+
+impl ScopeBuckets {
+    fn is_expired(&self, now: Instant) -> bool {
+        match self {
+            Self::Single(b) => now >= b.reset_at,
+            Self::Scoped(map) => map.values().all(|b| now >= b.reset_at),
+        }
+    }
+
+    fn sweep(&mut self, now: Instant) {
+        if let Self::Scoped(map) = self {
+            map.retain(|_, b| now < b.reset_at);
+        }
+    }
+}
+
+struct ClientBuckets {
+    global: Option<Bucket>,
+    routes: HashMap<BucketKind, ScopeBuckets>,
+    last_seen: Instant,
+}
+
+impl ClientBuckets {
+    fn new(now: Instant) -> Self {
+        Self {
+            global: None,
+            routes: HashMap::new(),
+            last_seen: now,
+        }
+    }
+
+    fn has_active_auth_strict(&self, now: Instant) -> bool {
+        self.routes
+            .get(&BucketKind::AuthStrict)
+            .is_some_and(|sb| !sb.is_expired(now))
+    }
+
+    fn is_fully_expired(&self, now: Instant) -> bool {
+        self.global.is_none_or(|b| now >= b.reset_at)
+            && self.routes.values().all(|sb| sb.is_expired(now))
+    }
+
+    fn sweep(&mut self, now: Instant) {
+        if self.global.is_some_and(|b| now >= b.reset_at) {
+            self.global = None;
+        }
+        self.routes.retain(|_, sb| {
+            sb.sweep(now);
+            !sb.is_expired(now)
+        });
+    }
+
+    fn hit_route(
+        &mut self,
+        kind: BucketKind,
+        scope: Option<&str>,
+        now: Instant,
+    ) -> Result<RateLimitQuota, RateLimitQuota> {
+        let (limit, window) = kind.policy();
+        match scope {
+            None => match self.routes.get_mut(&kind) {
+                Some(ScopeBuckets::Single(b)) => b.hit(limit, window, now),
+                _ => {
+                    let (b, q) = Bucket::new_hit(limit, window, now);
+                    self.routes.insert(kind, ScopeBuckets::Single(b));
+                    Ok(q)
+                }
+            },
+            Some(raw_scope) => {
+                let entry = self
+                    .routes
+                    .entry(kind)
+                    .or_insert_with(|| ScopeBuckets::Scoped(HashMap::new()));
+                let ScopeBuckets::Scoped(map) = entry else {
+                    let mut map = HashMap::new();
+                    let (b, q) = Bucket::new_hit(limit, window, now);
+                    map.insert(raw_scope.to_string(), b);
+                    *entry = ScopeBuckets::Scoped(map);
+                    return Ok(q);
+                };
+
+                if let Some(bucket) = map.get_mut(raw_scope) {
+                    return bucket.hit(limit, window, now);
+                }
+
+                if map.len() >= MAX_SCOPED_BUCKETS_PER_CLIENT {
+                    map.retain(|_, b| now < b.reset_at);
+                }
+                let effective_scope = if map.len() >= MAX_SCOPED_BUCKETS_PER_CLIENT {
+                    "_overflow"
+                } else {
+                    raw_scope
+                };
+                if let Some(bucket) = map.get_mut(effective_scope) {
+                    bucket.hit(limit, window, now)
+                } else {
+                    let (b, q) = Bucket::new_hit(limit, window, now);
+                    map.insert(effective_scope.to_string(), b);
+                    Ok(q)
+                }
+            }
+        }
+    }
+}
+
+struct RateLimitShard {
+    clients: HashMap<String, ClientBuckets>,
+    last_sweep: Instant,
+}
+
+impl Default for RateLimitShard {
+    fn default() -> Self {
+        Self {
+            clients: HashMap::new(),
+            last_sweep: Instant::now(),
+        }
+    }
+}
+
+impl RateLimitShard {
+    fn ensure_capacity(&mut self, now: Instant) -> bool {
+        if self.clients.len() < MAX_CLIENTS_PER_SHARD {
+            if now.saturating_duration_since(self.last_sweep) >= SWEEP_INTERVAL
+                && self.clients.len() >= MAX_CLIENTS_PER_SHARD / 2
+            {
+                self.sweep_expired(now);
+            }
+            return true;
+        }
+
+        self.sweep_expired(now);
+        if self.clients.len() < MAX_CLIENTS_PER_SHARD {
+            return true;
+        }
+
+        // Evict only the stalest non-AuthStrict entries so brute-force lockouts are never cleared.
+        let evict_target = (MAX_CLIENTS_PER_SHARD / 10).max(1);
+        let mut candidates: Vec<(Instant, String)> = self
+            .clients
+            .iter()
+            .filter(|(_, cb)| !cb.has_active_auth_strict(now))
+            .map(|(k, cb)| (cb.last_seen, k.clone()))
+            .collect();
+        candidates.sort_unstable_by_key(|(seen, _)| *seen);
+        for (_, key) in candidates.into_iter().take(evict_target) {
+            self.clients.remove(&key);
+        }
+
+        self.clients.len() < MAX_CLIENTS_PER_SHARD
+    }
+
+    fn sweep_expired(&mut self, now: Instant) {
+        self.last_sweep = now;
+        self.clients.retain(|_, cb| {
+            cb.sweep(now);
+            !cb.is_fully_expired(now)
+        });
+    }
+}
+
+#[derive(Clone)]
 pub struct RateLimiter {
-    buckets: Arc<Mutex<HashMap<(BucketKind, String), Bucket>>>,
+    shards: Arc<[Mutex<RateLimitShard>; SHARD_COUNT]>,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RateLimiter {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            shards: Arc::new(std::array::from_fn(|_| {
+                Mutex::new(RateLimitShard::default())
+            })),
+        }
+    }
+
+    fn shard_for(&self, client_key: &str) -> &Mutex<RateLimitShard> {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in client_key.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        &self.shards[(hash as usize) % SHARD_COUNT]
     }
 
     pub fn check(&self, kind: BucketKind, client_key: &str, now: Instant) -> Result<(), Duration> {
@@ -160,62 +418,108 @@ impl RateLimiter {
         client_key: &str,
         now: Instant,
     ) -> Result<RateLimitQuota, RateLimitQuota> {
-        let (limit, window) = kind.policy();
-        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let (base_key, scope) = match client_key.split_once("::") {
+            Some((base, sc)) => (base, Some(sc)),
+            None => (client_key, None),
+        };
+        let mut shard = self
+            .shard_for(base_key)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
 
-        if map.len() >= CLEANUP_THRESHOLD {
-            map.retain(|_, bucket| now < bucket.reset_at);
-            if map.len() >= MAX_TRACKED_BUCKETS {
-                map.clear();
+        let cb = if let Some(existing) = shard.clients.get_mut(base_key) {
+            existing.last_seen = now;
+            existing
+        } else {
+            if !shard.ensure_capacity(now) {
+                let (limit, window) = kind.policy();
+                return Err(RateLimitQuota {
+                    limit,
+                    remaining: 0,
+                    reset_after: window,
+                });
             }
-        }
+            shard
+                .clients
+                .entry(base_key.to_string())
+                .or_insert_with(|| ClientBuckets::new(now))
+        };
 
-        let key = (kind, client_key.to_string());
-        match map.get_mut(&key) {
-            Some(bucket) if now < bucket.reset_at => {
-                let reset_after = bucket.reset_at.saturating_duration_since(now);
-                if bucket.count >= limit {
-                    return Err(RateLimitQuota {
+        if kind == BucketKind::Global {
+            let (limit, window) = BucketKind::Global.policy();
+            match &mut cb.global {
+                Some(b) => b.hit(limit, window, now),
+                None => {
+                    let (b, q) = Bucket::new_hit(limit, window, now);
+                    cb.global = Some(b);
+                    Ok(q)
+                }
+            }
+        } else {
+            cb.hit_route(kind, scope, now)
+        }
+    }
+
+    pub fn check_global_and_route(
+        &self,
+        client_key: &str,
+        kind: BucketKind,
+        scope: Option<&str>,
+        now: Instant,
+    ) -> Result<RateLimitQuota, (bool, RateLimitQuota)> {
+        let mut shard = self
+            .shard_for(client_key)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let cb = if let Some(existing) = shard.clients.get_mut(client_key) {
+            existing.last_seen = now;
+            existing
+        } else {
+            if !shard.ensure_capacity(now) {
+                let (limit, window) = BucketKind::Global.policy();
+                return Err((
+                    true,
+                    RateLimitQuota {
                         limit,
                         remaining: 0,
-                        reset_after,
-                    });
-                }
-                bucket.count += 1;
-                Ok(RateLimitQuota {
-                    limit,
-                    remaining: limit.saturating_sub(bucket.count),
-                    reset_after,
-                })
-            }
-            Some(bucket) => {
-                bucket.count = 1;
-                bucket.reset_at = now + window;
-                Ok(RateLimitQuota {
-                    limit,
-                    remaining: limit.saturating_sub(1),
-                    reset_after: window,
-                })
-            }
-            None => {
-                map.insert(
-                    key,
-                    Bucket {
-                        count: 1,
-                        reset_at: now + window,
+                        reset_after: window,
                     },
-                );
-                Ok(RateLimitQuota {
-                    limit,
-                    remaining: limit.saturating_sub(1),
-                    reset_after: window,
-                })
+                ));
             }
+            shard
+                .clients
+                .entry(client_key.to_string())
+                .or_insert_with(|| ClientBuckets::new(now))
+        };
+
+        let (g_limit, g_window) = BucketKind::Global.policy();
+        let global_res = match &mut cb.global {
+            Some(b) => b.hit(g_limit, g_window, now),
+            None => {
+                let (b, q) = Bucket::new_hit(g_limit, g_window, now);
+                cb.global = Some(b);
+                Ok(q)
+            }
+        };
+        if let Err(global_quota) = global_res {
+            return Err((true, global_quota));
         }
+
+        cb.hit_route(kind, scope, now).map_err(|q| (false, q))
     }
 }
 
+#[derive(Clone)]
+pub struct RateLimitMiddlewareState {
+    pub limiter: RateLimiter,
+    pub config: Arc<AppConfig>,
+}
+
 fn classify_route<'a>(method: &Method, path: &'a str) -> Option<(BucketKind, Option<&'a str>)> {
+    if path == "/gateway" && *method == Method::GET {
+        return Some((BucketKind::GatewayConnect, None));
+    }
     if !path.starts_with("/api") {
         return None;
     }
@@ -251,10 +555,25 @@ fn classify_route<'a>(method: &Method, path: &'a str) -> Option<(BucketKind, Opt
         (_, ["auth", "username-availability" | "username-suggestions"]) => {
             return Some((BucketKind::AuthProbe, None));
         }
+        (&Method::PATCH, ["users", "@me"] | ["users", "@me", "settings"]) => {
+            return Some((BucketKind::UserSelfUpdate, None));
+        }
+        (&Method::GET, ["invites", _]) => {
+            return Some((BucketKind::InviteLookup, None));
+        }
+        (&Method::POST, ["invites", _]) => {
+            return Some((BucketKind::InviteJoin, None));
+        }
+        (&Method::POST, ["guilds"]) => {
+            return Some((BucketKind::GuildCreate, None));
+        }
+        (&Method::POST, ["guilds", guild_id, "delete"]) => {
+            return Some((BucketKind::GuildDelete, Some(guild_id)));
+        }
         (&Method::POST, ["read-states", "ack" | "ack-bulk"]) => {
             return Some((BucketKind::ReadStateAckBulk, None));
         }
-        (&Method::GET, ["discovery", "guilds"]) => {
+        (&Method::GET, ["discovery", "guilds"] | ["discoverable-guilds"]) => {
             return Some((BucketKind::DiscoverySearch, None));
         }
         (&Method::POST, ["discovery", "guilds", guild_id, "join"]) => {
@@ -262,6 +581,9 @@ fn classify_route<'a>(method: &Method, path: &'a str) -> Option<(BucketKind, Opt
         }
         (&Method::POST | &Method::PATCH | &Method::DELETE, ["guilds", guild_id, "discovery"]) => {
             return Some((BucketKind::DiscoveryApply, Some(guild_id)));
+        }
+        (&Method::POST, ["channels", channel_id, "messages"]) => {
+            return Some((BucketKind::ChannelMessageCreate, Some(channel_id)));
         }
         (&Method::POST, ["channels", channel_id, "typing"]) => {
             return Some((BucketKind::ChannelTyping, Some(channel_id)));
@@ -272,6 +594,9 @@ fn classify_route<'a>(method: &Method, path: &'a str) -> Option<(BucketKind, Opt
             | ["channels", channel_id, "messages", _, "threads"],
         ) => {
             return Some((BucketKind::ChannelThreadCreate, Some(channel_id)));
+        }
+        (&Method::GET, ["channels", channel_id, "threads", "search"]) => {
+            return Some((BucketKind::ChannelThreadSearch, Some(channel_id)));
         }
         (&Method::POST, ["channels", channel_id, "messages", "bulk-delete"]) => {
             return Some((BucketKind::MessageBulkDelete, Some(channel_id)));
@@ -336,19 +661,14 @@ fn normalize_ip_key(ip: IpAddr) -> String {
         IpAddr::V4(v4) => v4.to_string(),
         IpAddr::V6(v6) if v6.is_loopback() => v6.to_string(),
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.to_string();
+            }
             // Group public IPv6 callers by /64 prefix to prevent suffix rotation bypasses.
             let masked = Ipv6Addr::from(u128::from(v6) & (!0u128 << 64));
             let seg = masked.segments();
             format!("{:x}:{:x}:{:x}:{:x}::/64", seg[0], seg[1], seg[2], seg[3])
         }
-    }
-}
-
-fn normalize_forwarded_key(raw: &str) -> String {
-    if let Ok(ip) = raw.parse::<IpAddr>() {
-        normalize_ip_key(ip)
-    } else {
-        raw.chars().take(MAX_CLIENT_KEY_LEN).collect()
     }
 }
 
@@ -360,42 +680,49 @@ fn normalize_scope_id(raw: &str) -> &str {
     }
 }
 
-fn extract_client_key(req: &Request<Body>) -> String {
+pub(crate) fn extract_client_key_from_parts(
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    config: &AppConfig,
+) -> String {
+    let Some(peer) = peer_ip else {
+        return "local".to_string();
+    };
+
+    if !config.is_trusted_proxy(peer) {
+        return normalize_ip_key(peer);
+    }
+
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        for part in xff.rsplit(',') {
+            let trimmed = part.trim();
+            if let Ok(ip) = trimmed.parse::<IpAddr>()
+                && !config.is_trusted_proxy(ip)
+            {
+                return normalize_ip_key(ip);
+            }
+        }
+    }
+
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .and_then(|raw| raw.parse::<IpAddr>().ok())
+        && !config.is_trusted_proxy(real_ip)
+    {
+        return normalize_ip_key(real_ip);
+    }
+
+    normalize_ip_key(peer)
+}
+
+fn extract_client_key(req: &Request<Body>, config: &AppConfig) -> String {
     let peer_ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
-
-    if let Some(ip) = peer_ip
-        && !ip.is_loopback()
-    {
-        return normalize_ip_key(ip);
-    }
-
-    if let Some(real_ip) = req
-        .headers()
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return normalize_forwarded_key(real_ip);
-    }
-
-    if let Some(forwarded) = req
-        .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return normalize_forwarded_key(forwarded);
-    }
-
-    peer_ip
-        .map(normalize_ip_key)
-        .unwrap_or_else(|| "local".to_string())
+    extract_client_key_from_parts(req.headers(), peer_ip, config)
 }
 
 fn is_bot_authorization(req: &Request<Body>) -> bool {
@@ -479,7 +806,7 @@ fn rate_limited_response(kind: BucketKind, global: bool, quota: RateLimitQuota) 
 }
 
 pub async fn middleware(
-    State(limiter): State<RateLimiter>,
+    State(rl_state): State<RateLimitMiddlewareState>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
@@ -487,22 +814,24 @@ pub async fn middleware(
         return next.run(req).await;
     };
 
-    let client_key = extract_client_key(&req);
-    let bucket_key = match scope_opt {
-        Some(scope) => format!("{client_key}::{}", normalize_scope_id(scope)),
-        None => client_key.clone(),
-    };
+    let client_key = extract_client_key(&req, &rl_state.config);
+    let normalized_scope = scope_opt.map(normalize_scope_id);
     let is_bot = is_bot_authorization(&req);
     let now = Instant::now();
 
-    if let Err(global_quota) = limiter.check_with_quota(BucketKind::Global, &client_key, now) {
-        return rate_limited_response(BucketKind::Global, true, global_quota);
-    }
-
-    let route_quota = match limiter.check_with_quota(kind, &bucket_key, now) {
-        Ok(q) => q,
-        Err(q) => return rate_limited_response(kind, false, q),
-    };
+    let route_quota =
+        match rl_state
+            .limiter
+            .check_global_and_route(&client_key, kind, normalized_scope, now)
+        {
+            Ok(q) => q,
+            Err((true, global_quota)) => {
+                return rate_limited_response(BucketKind::Global, true, global_quota);
+            }
+            Err((false, route_quota)) => {
+                return rate_limited_response(kind, false, route_quota);
+            }
+        };
 
     let mut resp = next.run(req).await;
     if is_bot {
@@ -514,14 +843,32 @@ pub async fn middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::TrustedProxyNet;
+
+    fn cfg_with_proxies(proxies: Vec<TrustedProxyNet>) -> AppConfig {
+        AppConfig {
+            host: "127.0.0.1".to_string(),
+            port: 3000,
+            public_http_url: String::new(),
+            public_ws_url: String::new(),
+            cors_allowed_origins: vec![],
+            trusted_proxies: proxies,
+            database_url: String::new(),
+            db_max_connections: 1,
+            auth_secret: String::new(),
+        }
+    }
 
     #[test]
-    fn route_classification_skips_static_and_gateway_and_isolates_auth() {
+    fn route_classification_skips_static_and_isolates_gateway_auth_and_expensive_routes() {
         assert_eq!(
             classify_route(&Method::GET, "/static/emoji/1f600.svg"),
             None
         );
-        assert_eq!(classify_route(&Method::GET, "/gateway"), None);
+        assert_eq!(
+            classify_route(&Method::GET, "/gateway"),
+            Some((BucketKind::GatewayConnect, None))
+        );
         assert_eq!(
             classify_route(&Method::POST, "/api/auth/login"),
             Some((BucketKind::AuthStrict, None))
@@ -536,7 +883,31 @@ mod tests {
         );
         assert_eq!(
             classify_route(&Method::POST, "/api/channels/123/messages"),
-            Some((BucketKind::ApiWrite, None))
+            Some((BucketKind::ChannelMessageCreate, Some("123")))
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/guilds"),
+            Some((BucketKind::GuildCreate, None))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/discoverable-guilds"),
+            Some((BucketKind::DiscoverySearch, None))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/invites/abc12345"),
+            Some((BucketKind::InviteLookup, None))
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/invites/abc12345"),
+            Some((BucketKind::InviteJoin, None))
+        );
+        assert_eq!(
+            classify_route(&Method::PATCH, "/api/users/@me/settings"),
+            Some((BucketKind::UserSelfUpdate, None))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/channels/123/threads/search"),
+            Some((BucketKind::ChannelThreadSearch, Some("123")))
         );
         assert_eq!(
             classify_route(&Method::POST, "/api/channels/123/typing"),
@@ -665,6 +1036,29 @@ mod tests {
     }
 
     #[test]
+    fn trusted_proxy_extraction_uses_rightmost_untrusted_xff_and_ignores_spoofing() {
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("9.9.9.9, 198.51.100.7, 127.0.0.1"),
+        );
+        headers.insert("x-real-ip", HeaderValue::from_static("spoofed-value"));
+
+        let untrusted_cfg = cfg_with_proxies(vec![]);
+        assert_eq!(
+            extract_client_key_from_parts(&headers, Some(peer), &untrusted_cfg),
+            "127.0.0.1"
+        );
+
+        let trusted_cfg = cfg_with_proxies(vec![TrustedProxyNet::parse("127.0.0.1").unwrap()]);
+        assert_eq!(
+            extract_client_key_from_parts(&headers, Some(peer), &trusted_cfg),
+            "198.51.100.7"
+        );
+    }
+
+    #[test]
     fn scope_and_ipv6_keys_prevent_bucket_evasion() {
         assert_eq!(
             normalize_scope_id("123456789012345678"),
@@ -760,6 +1154,41 @@ mod tests {
                     start + Duration::from_secs(11)
                 )
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn scoped_bucket_flood_does_not_evict_active_auth_lockout() {
+        let limiter = RateLimiter::new();
+        let now = Instant::now();
+
+        for _ in 0..15 {
+            assert!(
+                limiter
+                    .check_global_and_route("9.9.9.9", BucketKind::AuthStrict, None, now)
+                    .is_ok()
+            );
+        }
+        assert!(
+            limiter
+                .check_global_and_route("9.9.9.9", BucketKind::AuthStrict, None, now)
+                .is_err()
+        );
+
+        for i in 0..200 {
+            let scope = format!("ch_{i}");
+            let _ = limiter.check_global_and_route(
+                "9.9.9.9",
+                BucketKind::ChannelTyping,
+                Some(&scope),
+                now,
+            );
+        }
+
+        assert!(
+            limiter
+                .check_global_and_route("9.9.9.9", BucketKind::AuthStrict, None, now)
+                .is_err()
         );
     }
 }

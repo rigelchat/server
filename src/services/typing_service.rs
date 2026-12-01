@@ -39,7 +39,7 @@ pub(crate) fn compute_remaining_cooldown_ms(
     (elapsed < window_ms).then(|| window_ms - elapsed)
 }
 
-async fn compute_message_send_cooldown_ms(
+pub(crate) async fn compute_message_send_cooldown_ms(
     state: &AppState,
     channel_id: &str,
     user_id: &str,
@@ -103,12 +103,21 @@ async fn is_large_guild_for_typing(
         return false;
     }
 
+    if let Some(cached) = state.caches.guild_sizes.get(guild_id) {
+        return cached > LARGE_GUILD_THRESHOLD;
+    }
+
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM guild_members WHERE guild_id = ?")
         .bind(guild_id)
         .fetch_one(&state.db)
         .await
         .unwrap_or(0);
-    count.max(0) as usize > LARGE_GUILD_THRESHOLD
+    let count_usize = count.max(0) as usize;
+    state
+        .caches
+        .guild_sizes
+        .insert(guild_id.to_string(), count_usize);
+    count_usize > LARGE_GUILD_THRESHOLD
 }
 
 async fn resolve_thread_typing_sessions(
@@ -305,6 +314,10 @@ pub async fn indicate_typing(
     } else {
         None
     };
+
+    if !state.caches.typing.should_broadcast(channel_id, user_id) {
+        return Ok(cooldown_response);
+    }
 
     let guild_sessions = state.hub.sessions_for_guild(&meta.guild_id);
     if !guild_sessions.is_empty() {

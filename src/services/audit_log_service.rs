@@ -174,7 +174,10 @@ pub fn compute_permissions_diff(old_bits: u64, new_bits: u64) -> Value {
 
 fn normalize_reason_opt(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > MAX_AUDIT_LOG_REASON_LENGTH {
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_AUDIT_LOG_REASON_LENGTH
+        || trimmed.chars().any(char::is_control)
+    {
         return None;
     }
     Some(trimmed.to_string())
@@ -444,7 +447,9 @@ async fn flush_message_delete_group(
     };
     let options_json =
         serde_json::to_string(&new_opts).map_err(|e| AppError::internal(e.to_string()))?;
-    let new_id = DISCORD_SNOWFLAKE.generate(None).to_string();
+    // Reuse the newest original snowflake ID in the DESC-ordered group so consolidation
+    // preserves chronological ordering instead of jumping historical entries to the top.
+    let consolidated_id = group[0].row.id.clone();
 
     let mut tx = state.db.begin().await?;
     let mut del_qb = QueryBuilder::<MySql>::new("DELETE FROM guild_audit_logs WHERE guild_id = ");
@@ -470,7 +475,7 @@ async fn flush_message_delete_group(
         VALUES (?, ?, ?, NULL, ?, NULL, ?, NULL, ?)
         "#,
     )
-    .bind(&new_id)
+    .bind(&consolidated_id)
     .bind(guild_id)
     .bind(&first_user)
     .bind(AuditLogActionType::MessageBulkDelete as u32)
@@ -483,7 +488,7 @@ async fn flush_message_delete_group(
 
     out.push(ParsedRow {
         row: GuildAuditLogRow {
-            id: new_id,
+            id: consolidated_id,
             guild_id: guild_id.to_string(),
             user_id: first_user,
             target_id: None,
@@ -634,9 +639,9 @@ fn collect_referenced_user_ids(entries: &[AuditLogEntry]) -> Vec<String> {
                     | AuditLogActionType::ChannelOverwriteDelete
             )
         ) && entry.options.as_ref().and_then(|o| o.kind) == Some(1)
-            && let Some(tid) = entry.target_id.as_deref()
+            && let Some(uid) = entry.options.as_ref().and_then(|o| o.id.as_deref())
         {
-            ids.insert(tid.to_string());
+            ids.insert(uid.to_string());
         }
     }
     let mut out: Vec<String> = ids.into_iter().collect();
@@ -712,13 +717,16 @@ pub async fn list_guild_audit_logs(
         (effective_limit as u64).min(AUDIT_LOG_SCAN_PAGE_SIZE)
     };
 
+    const MAX_SCAN_PAGES: usize = 10;
+    const MAX_PENDING_MSG_GROUP: usize = 500;
+
     let mut current_before = params.before;
     let mut visible_rows: Vec<ParsedRow> = Vec::with_capacity(effective_limit);
     let mut pending_msg_group: Vec<ParsedRow> = Vec::new();
     let mut checked_channels = HashSet::new();
     let mut gated_channels = HashSet::new();
 
-    loop {
+    for page_idx in 0..MAX_SCAN_PAGES {
         let mut qb = QueryBuilder::<MySql>::new(format!(
             "SELECT {} FROM guild_audit_logs WHERE guild_id = ",
             GuildAuditLogRow::SELECT_COLS
@@ -738,7 +746,8 @@ pub async fn list_guild_audit_logs(
         if let Some(b) = current_before {
             qb.push(" AND id_num < ");
             qb.push_bind(b);
-        } else if let Some(a) = params.after {
+        }
+        if let Some(a) = params.after {
             qb.push(" AND id_num > ");
             qb.push_bind(a);
         }
@@ -746,7 +755,7 @@ pub async fn list_guild_audit_logs(
         qb.push_bind(scan_page_size);
 
         let raw_rows: Vec<GuildAuditLogRow> = qb.build_query_as().fetch_all(&state.db).await?;
-        let exhausted = (raw_rows.len() as u64) < scan_page_size;
+        let exhausted = (raw_rows.len() as u64) < scan_page_size || page_idx + 1 >= MAX_SCAN_PAGES;
         if let Some(last) = raw_rows.last() {
             current_before = last.id.parse::<u64>().ok();
         }
@@ -780,7 +789,7 @@ pub async fn list_guild_audit_logs(
                         head.row.user_id == item.row.user_id
                             && head.opts.as_ref().and_then(|o| o.channel_id.as_deref()) == chan_id
                     });
-                    if !matches_group {
+                    if !matches_group || pending_msg_group.len() >= MAX_PENDING_MSG_GROUP {
                         let flushed = std::mem::take(&mut pending_msg_group);
                         flush_message_delete_group(state, guild_id, flushed, &mut processed_chunk)
                             .await?;

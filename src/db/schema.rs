@@ -154,6 +154,7 @@ pub(super) async fn apply(pool: &MySqlPool) -> Result<(), sqlx::Error> {
             user_limit INT UNSIGNED DEFAULT NULL,
             voice_connection_limit INT UNSIGNED DEFAULT NULL,
             INDEX idx_channels_guild_pos (guild_id, position),
+            INDEX idx_channels_guild_parent (guild_id, parent_id),
             FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE CASCADE,
             FOREIGN KEY (parent_id) REFERENCES channels(id) ON DELETE SET NULL
         )
@@ -200,6 +201,7 @@ pub(super) async fn apply(pool: &MySqlPool) -> Result<(), sqlx::Error> {
             member_count INT UNSIGNED NOT NULL DEFAULT 0,
             INDEX idx_channel_threads_guild_archived (guild_id, archived),
             INDEX idx_channel_threads_parent_archived (parent_id, archived, archive_timestamp),
+            INDEX idx_channel_threads_parent_owner_ts (parent_id, owner_id, create_timestamp),
             FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE,
             FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE CASCADE
         )
@@ -271,6 +273,7 @@ pub(super) async fn apply(pool: &MySqlPool) -> Result<(), sqlx::Error> {
             source_invite_code VARCHAR(16) DEFAULT NULL,
             inviter_id VARCHAR(20) DEFAULT NULL,
             PRIMARY KEY (guild_id, user_id),
+            INDEX idx_guild_members_guild_joined (guild_id, joined_at),
             FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE CASCADE,
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         )
@@ -355,9 +358,10 @@ pub(super) async fn apply(pool: &MySqlPool) -> Result<(), sqlx::Error> {
             reference_type TINYINT UNSIGNED DEFAULT NULL,
             content TEXT DEFAULT NULL,
             INDEX idx_messages_channel_ts (channel_id, timestamp),
+            INDEX idx_messages_channel_author_ts (channel_id, author_id, timestamp),
+            INDEX idx_messages_author_ts (author_id, timestamp),
             INDEX idx_messages_timestamp (timestamp),
             INDEX idx_messages_channel_idnum (channel_id, id_num),
-            INDEX idx_messages_ref_id (referenced_message_id),
             FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE,
             FOREIGN KEY (author_id) REFERENCES users(id) ON DELETE CASCADE
         )

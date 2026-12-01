@@ -24,15 +24,24 @@ use crate::models::serde_helpers::{TimestampInput, millis_to_iso};
 use crate::services::{audit_log_service, guild, permission_service, queries, role};
 use crate::utils::snowflake::validate_snowflake;
 
-pub async fn is_member(state: &AppState, guild_id: &str, user_id: &str) -> Result<bool, AppError> {
+pub async fn is_member_conn(
+    conn: &mut MySqlConnection,
+    guild_id: &str,
+    user_id: &str,
+) -> Result<bool, AppError> {
     let exists: Option<(i32,)> =
         sqlx::query_as("SELECT 1 FROM guild_members WHERE guild_id = ? AND user_id = ? LIMIT 1")
             .bind(guild_id)
             .bind(user_id)
-            .fetch_optional(&state.db)
+            .fetch_optional(&mut *conn)
             .await?;
 
     Ok(exists.is_some())
+}
+
+pub async fn is_member(state: &AppState, guild_id: &str, user_id: &str) -> Result<bool, AppError> {
+    let mut conn = state.db.acquire().await?;
+    is_member_conn(&mut conn, guild_id, user_id).await
 }
 
 pub async fn require_member(
@@ -82,6 +91,16 @@ pub async fn insert_member_tx_with_source(
 
     if guild_exists.is_none() {
         return Err(AppError::unknown_guild());
+    }
+
+    // Lock target user row to serialize against concurrent bans and enforce MAX_GUILDS_PER_USER.
+    let user_exists: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM users WHERE id = ? FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if user_exists.is_none() {
+        return Err(AppError::unknown_user());
     }
 
     let banned: Option<(String, Option<u64>)> = sqlx::query_as(
@@ -170,10 +189,7 @@ pub async fn on_member_joined(
     state.add_user_guild(user_id, guild_id).await;
     crate::gateway::handlers::lazy_request::refresh_guild_member_lists(state, guild_id).await;
 
-    let gateway_guild = guild::build_full_gateway_guild(state, guild_id, user_id).await?;
-    state
-        .dispatch_user(events::GUILD_CREATE, &gateway_guild, user_id)
-        .await;
+    guild::dispatch_guild_create_to_user(state, guild_id, user_id).await?;
 
     Ok(())
 }
@@ -208,6 +224,7 @@ pub async fn add_member_to_guild_with_source(
 pub struct RemovedThreadMember {
     pub thread_id: String,
     pub parent_id: String,
+    pub thread_kind: u32,
     pub member_count: u32,
 }
 
@@ -216,11 +233,12 @@ pub async fn remove_member_tx(
     guild_id: &str,
     user_id: &str,
 ) -> Result<(bool, Vec<RemovedThreadMember>), AppError> {
-    let affected_threads: Vec<(String, String)> = sqlx::query_as(
+    let mut affected_threads: Vec<(String, String, u32)> = sqlx::query_as(
         r#"
-        SELECT tm.thread_id, ct.parent_id
+        SELECT tm.thread_id, ct.parent_id, c.type
         FROM thread_members tm
         INNER JOIN channel_threads ct ON ct.channel_id = tm.thread_id
+        INNER JOIN channels c ON c.id = tm.thread_id
         WHERE ct.guild_id = ? AND tm.user_id = ?
         "#,
     )
@@ -228,6 +246,7 @@ pub async fn remove_member_tx(
     .bind(user_id)
     .fetch_all(&mut **tx)
     .await?;
+    affected_threads.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let removed_threads = if affected_threads.is_empty() {
         Vec::new()
@@ -251,7 +270,7 @@ pub async fn remove_member_tx(
                 "SELECT thread_id, COUNT(*) AS cnt FROM thread_members WHERE thread_id IN (",
             );
             let mut sep = cqb.separated(", ");
-            for (tid, _) in chunk {
+            for (tid, _, _) in chunk {
                 sep.push_bind(tid);
             }
             cqb.push(") GROUP BY thread_id");
@@ -263,7 +282,7 @@ pub async fn remove_member_tx(
             let mut uqb = QueryBuilder::<MySql>::new(
                 "UPDATE channel_threads SET member_count = CASE channel_id ",
             );
-            for (tid, _) in chunk {
+            for (tid, _, _) in chunk {
                 let cnt = counts_by_thread.get(tid).copied().unwrap_or(0);
                 uqb.push("WHEN ");
                 uqb.push_bind(tid);
@@ -273,7 +292,7 @@ pub async fn remove_member_tx(
             }
             uqb.push("ELSE member_count END WHERE channel_id IN (");
             let mut sep = uqb.separated(", ");
-            for (tid, _) in chunk {
+            for (tid, _, _) in chunk {
                 sep.push_bind(tid);
             }
             uqb.push(")");
@@ -282,11 +301,12 @@ pub async fn remove_member_tx(
 
         affected_threads
             .into_iter()
-            .map(|(thread_id, parent_id)| {
+            .map(|(thread_id, parent_id, thread_kind)| {
                 let member_count = counts_by_thread.get(&thread_id).copied().unwrap_or(0);
                 RemovedThreadMember {
                     thread_id,
                     parent_id,
+                    thread_kind,
                     member_count,
                 }
             })
@@ -298,6 +318,21 @@ pub async fn remove_member_tx(
         .bind(user_id)
         .execute(&mut **tx)
         .await?;
+
+    // Clean up stale member-specific channel permission overwrites so they don't reactivate
+    // on rejoin or block future channel overwrite edits.
+    sqlx::query(
+        r#"
+        DELETE ow FROM channel_permission_overwrites ow
+        INNER JOIN channels c ON c.id = ow.channel_id
+        WHERE c.guild_id = ? AND ow.type = ? AND ow.target_id = ?
+        "#,
+    )
+    .bind(guild_id)
+    .bind(crate::constants::channel::OverwriteType::Member as u32)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
 
     let member_res = sqlx::query("DELETE FROM guild_members WHERE guild_id = ? AND user_id = ?")
         .bind(guild_id)
@@ -345,10 +380,12 @@ pub async fn after_member_removed(
         .await;
 
     for tm in removed_threads {
-        permission_service::dispatch_channel_with_ctx(
+        permission_service::dispatch_thread_with_ctx(
             state,
             guild_id,
             &tm.parent_id,
+            &tm.thread_id,
+            tm.thread_kind,
             None,
             events::THREAD_MEMBERS_UPDATE,
             &ThreadMembersUpdateEvent {
@@ -499,7 +536,9 @@ pub async fn get_guild_members(
         .fetch_all(&state.db)
         .await?;
 
-    let mut roles_by_user = queries::fetch_guild_member_roles_map(&state.db, guild_id).await?;
+    let user_ids: Vec<String> = rows.iter().map(|m| m.user_id.clone()).collect();
+    let mut roles_by_user =
+        queries::fetch_member_roles_for_users(&state.db, guild_id, &user_ids).await?;
 
     Ok(rows
         .into_iter()
@@ -1072,15 +1111,16 @@ pub async fn update_member(
                 .execute(&mut *tx)
                 .await?;
 
-            for rid in &next_roles {
-                sqlx::query(
-                    "INSERT INTO guild_member_roles (guild_id, user_id, role_id) VALUES (?, ?, ?)",
-                )
-                .bind(guild_id)
-                .bind(target_user_id)
-                .bind(rid)
-                .execute(&mut *tx)
-                .await?;
+            for chunk in next_roles.chunks(500) {
+                let mut qb = QueryBuilder::<MySql>::new(
+                    "INSERT INTO guild_member_roles (guild_id, user_id, role_id) ",
+                );
+                qb.push_values(chunk, |mut b, rid| {
+                    b.push_bind(guild_id)
+                        .push_bind(target_user_id)
+                        .push_bind(rid);
+                });
+                qb.build().execute(&mut *tx).await?;
             }
             final_roles = next_roles;
             changed = true;

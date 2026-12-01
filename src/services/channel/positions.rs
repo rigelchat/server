@@ -11,7 +11,10 @@ use crate::models::rest::channels::ChannelPositionUpdate;
 use crate::services::{permission_service, queries};
 
 use super::forum::fetch_guild_forum_tags;
-use super::overwrites::{check_overwrite_delta_permissions, replace_channel_overwrites};
+use super::overwrites::{
+    check_overwrite_delta_permissions, dispatch_channel_update_with_visibility,
+    replace_channel_overwrites,
+};
 
 pub async fn modify_guild_channel_positions(
     state: &AppState,
@@ -19,8 +22,9 @@ pub async fn modify_guild_channel_positions(
     user_id: &str,
     payload: Vec<ChannelPositionUpdate>,
 ) -> Result<(), AppError> {
-    let perms = permission_service::compute_guild_permissions(state, guild_id, user_id).await?;
-    if !perms.contains(PermissionFlags::MANAGE_CHANNELS) {
+    let base_perms =
+        permission_service::compute_guild_permissions(state, guild_id, user_id).await?;
+    if !base_perms.contains(PermissionFlags::MANAGE_CHANNELS) {
         return Err(AppError::missing_permissions());
     }
 
@@ -35,7 +39,34 @@ pub async fn modify_guild_channel_positions(
         ));
     }
 
+    // Pre-capture viewers for channels whose overwrites may change via lock_permissions
+    // before opening tx to avoid nested DB pool checkouts.
+    let mut old_sessions_by_channel = HashMap::new();
+    for entry in &payload {
+        if entry.lock_permissions == Some(true) && !old_sessions_by_channel.contains_key(&entry.id)
+        {
+            let sessions = permission_service::filter_sessions_for_channel_with_ctx(
+                state, guild_id, &entry.id, None,
+            )
+            .await;
+            old_sessions_by_channel.insert(entry.id.clone(), sessions);
+        }
+    }
+
     let mut tx = state.db.begin().await?;
+
+    let owner_id: String = sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ?")
+        .bind(guild_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::unknown_guild)?;
+    let is_owner_or_admin =
+        user_id == owner_id || base_perms.contains(PermissionFlags::ADMINISTRATOR);
+    let member_roles = if is_owner_or_admin {
+        Vec::new()
+    } else {
+        queries::fetch_member_roles(&mut *tx, guild_id, user_id).await?
+    };
 
     let rows = sqlx::query_as::<_, ChannelRow>(&format!(
         "SELECT {} FROM channels WHERE guild_id = ? AND type NOT IN (10, 11, 12) ORDER BY position ASC, CAST(id AS UNSIGNED) ASC FOR UPDATE",
@@ -48,6 +79,25 @@ pub async fn modify_guild_channel_positions(
     let mut by_id: HashMap<String, ChannelRow> =
         rows.into_iter().map(|r| (r.id.clone(), r)).collect();
 
+    let all_channel_ids: Vec<String> = by_id.keys().cloned().collect();
+    let mut overwrites_by_ch =
+        queries::fetch_channel_overwrites_map(&mut tx, &all_channel_ids).await?;
+
+    let channel_perms_for =
+        |cid: &str, ows_map: &HashMap<String, Vec<crate::models::channel::PermissionOverwrite>>| {
+            if is_owner_or_admin {
+                return PermissionFlags::all();
+            }
+            let ows = ows_map.get(cid).map(Vec::as_slice).unwrap_or(&[]);
+            permission_service::compute_channel_permissions(
+                base_perms,
+                guild_id,
+                user_id,
+                &member_roles,
+                ows,
+            )
+        };
+
     for entry in &payload {
         let Some(ch) = by_id.get(&entry.id) else {
             return Err(AppError::validation(
@@ -56,6 +106,10 @@ pub async fn modify_guild_channel_positions(
                 "Channel does not exist in this community.",
             ));
         };
+        let ch_perms = channel_perms_for(&entry.id, &overwrites_by_ch);
+        if !ch_perms.contains(PermissionFlags::VIEW_CHANNEL | PermissionFlags::MANAGE_CHANNELS) {
+            return Err(AppError::missing_permissions());
+        }
         if let Some(Some(ref pid)) = entry.parent_id {
             if ch.kind == ChannelType::GuildCategory as u32 {
                 return Err(AppError::validation(
@@ -78,6 +132,12 @@ pub async fn modify_guild_channel_positions(
                     "Parent channel must be a category.",
                 ));
             }
+            let parent_perms = channel_perms_for(pid, &overwrites_by_ch);
+            if !parent_perms
+                .contains(PermissionFlags::VIEW_CHANNEL | PermissionFlags::MANAGE_CHANNELS)
+            {
+                return Err(AppError::missing_permissions());
+            }
         }
         if let Some(Some(ref sib_id)) = entry.preceding_sibling_id {
             if sib_id == &entry.id {
@@ -93,6 +153,10 @@ pub async fn modify_guild_channel_positions(
                     ValidationCode::ChannelNotFound,
                     "Preceding channel does not exist in this community.",
                 ));
+            }
+            let sib_perms = channel_perms_for(sib_id, &overwrites_by_ch);
+            if !sib_perms.contains(PermissionFlags::VIEW_CHANNEL) {
+                return Err(AppError::missing_permissions());
             }
         }
     }
@@ -198,27 +262,24 @@ pub async fn modify_guild_channel_positions(
         }
     }
 
+    let mut overwrites_changed_ids: HashSet<String> = HashSet::new();
     if !lock_copies.is_empty() {
-        let owner_id: String = sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ?")
-            .bind(guild_id)
-            .fetch_one(&mut *tx)
-            .await?;
         for (cid, pid) in lock_copies {
-            let ch_perms = permission_service::compute_user_channel_permissions_conn(
-                &mut tx, guild_id, &cid, user_id,
-            )
-            .await?;
-            if !ch_perms.contains(PermissionFlags::MANAGE_ROLES) {
+            let ch_perms = channel_perms_for(&cid, &overwrites_by_ch);
+            let parent_perms = channel_perms_for(&pid, &overwrites_by_ch);
+            if !ch_perms.contains(PermissionFlags::MANAGE_ROLES)
+                || !parent_perms.contains(PermissionFlags::VIEW_CHANNEL)
+            {
                 return Err(AppError::missing_permissions());
             }
-            let parent_ows = queries::fetch_channel_overwrites(&mut *tx, &pid).await?;
-            let old_ows = queries::fetch_channel_overwrites(&mut *tx, &cid).await?;
-            let is_owner_or_admin =
-                user_id == owner_id || ch_perms.contains(PermissionFlags::ADMINISTRATOR);
+            let parent_ows = overwrites_by_ch.get(&pid).cloned().unwrap_or_default();
+            let old_ows = overwrites_by_ch.get(&cid).cloned().unwrap_or_default();
             if !is_owner_or_admin {
                 check_overwrite_delta_permissions(ch_perms, &old_ows, &parent_ows)?;
             }
             replace_channel_overwrites(&mut tx, &cid, &parent_ows).await?;
+            overwrites_by_ch.insert(cid.clone(), parent_ows);
+            overwrites_changed_ids.insert(cid.clone());
             dirty_ids.insert(cid);
         }
     }
@@ -227,7 +288,7 @@ pub async fn modify_guild_channel_positions(
     let mut updated_channels = Vec::with_capacity(dirty_ids.len());
     for cid in dirty_ids {
         if let Some(row) = by_id.remove(&cid) {
-            let ows = queries::fetch_channel_overwrites(&mut *tx, &cid).await?;
+            let ows = overwrites_by_ch.remove(&cid).unwrap_or_default();
             let tags = tags_by_ch.remove(&cid).unwrap_or_default();
             updated_channels.push(ChannelResponse::from_row(row, ows, tags));
         }
@@ -235,16 +296,35 @@ pub async fn modify_guild_channel_positions(
 
     tx.commit().await?;
 
+    let any_overwrite_changed = !overwrites_changed_ids.is_empty();
     for ch in updated_channels {
-        permission_service::dispatch_channel_with_ctx(
-            state,
-            guild_id,
-            &ch.base.id,
-            None,
-            events::CHANNEL_UPDATE,
-            &ch,
-        )
-        .await;
+        if overwrites_changed_ids.contains(&ch.base.id) {
+            let old_sessions = old_sessions_by_channel
+                .remove(&ch.base.id)
+                .unwrap_or_default();
+            dispatch_channel_update_with_visibility(
+                state,
+                guild_id,
+                &ch.base.id,
+                old_sessions,
+                &ch,
+            )
+            .await;
+        } else {
+            permission_service::dispatch_channel_with_ctx(
+                state,
+                guild_id,
+                &ch.base.id,
+                None,
+                events::CHANNEL_UPDATE,
+                &ch,
+            )
+            .await;
+        }
+    }
+
+    if any_overwrite_changed {
+        crate::gateway::handlers::lazy_request::refresh_guild_member_lists(state, guild_id).await;
     }
 
     Ok(())

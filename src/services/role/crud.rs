@@ -565,11 +565,12 @@ pub async fn delete_role(
 
     let mut tx = state.db.begin().await?;
 
-    let owner_id: String = sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ?")
-        .bind(guild_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(AppError::unknown_guild)?;
+    let owner_id: String =
+        sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ? FOR UPDATE")
+            .bind(guild_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::unknown_guild)?;
 
     let target_row: Option<RoleRow> = sqlx::query_as(&format!(
         "SELECT {} FROM roles WHERE id = ? AND guild_id = ? FOR UPDATE",
@@ -622,18 +623,33 @@ pub async fn delete_role(
     .await?;
 
     let mut shifted_roles = Vec::new();
+    let mut pos_updates: Vec<(String, u32)> = Vec::new();
     for (idx, mut r) in remaining_rows.into_iter().enumerate() {
         let new_pos = (idx + 1) as u32;
         if r.position != new_pos {
-            sqlx::query("UPDATE roles SET position = ? WHERE id = ? AND guild_id = ?")
-                .bind(new_pos)
-                .bind(&r.id)
-                .bind(guild_id)
-                .execute(&mut *tx)
-                .await?;
+            pos_updates.push((r.id.clone(), new_pos));
             r.position = new_pos;
             shifted_roles.push(Role::from(r));
         }
+    }
+    if !pos_updates.is_empty() {
+        let mut qb = QueryBuilder::<MySql>::new("UPDATE roles SET position = CASE id ");
+        for (id, new_pos) in &pos_updates {
+            qb.push("WHEN ")
+                .push_bind(id)
+                .push(" THEN ")
+                .push_bind(*new_pos)
+                .push(" ");
+        }
+        qb.push("END WHERE guild_id = ")
+            .push_bind(guild_id)
+            .push(" AND id IN (");
+        let mut sep = qb.separated(", ");
+        for (id, _) in &pos_updates {
+            sep.push_bind(id);
+        }
+        qb.push(")");
+        qb.build().execute(&mut *tx).await?;
     }
     shifted_roles.reverse();
 

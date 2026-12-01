@@ -2,28 +2,32 @@ pub mod handlers;
 pub mod hub;
 pub mod session;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
     extract::{
-        Query, State,
+        ConnectInfo, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    response::IntoResponse,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
 use uuid::Uuid;
-use zstd::stream::raw::{Decoder as RawZstdDecoder, Operation};
+use zstd::stream::raw::{DParameter, Decoder as RawZstdDecoder, Operation};
 
 use crate::AppState;
 use crate::constants::gateway::{
     GATEWAY_SEND_QUEUE_CAPACITY, GATEWAY_WRITE_TIMEOUT_SECS, HEARTBEAT_INTERVAL, MAX_PAYLOAD_BYTES,
-    Opcode, ZSTD_COMPRESSION_LEVEL, ZSTD_DECODE_CHUNK_BYTES, close_codes, events,
+    Opcode, ZSTD_COMPRESSION_LEVEL, ZSTD_DECODE_CHUNK_BYTES, ZSTD_DECODER_WINDOW_LOG_MAX,
+    ZSTD_ENCODER_WINDOW_LOG, close_codes, events,
 };
+use crate::gateway::hub::{ConnectionRejection, GatewayConnectionGuard};
 use crate::gateway::session::GatewaySession;
 use crate::models::gateway::{
     GatewayPayload, GatewayQuery, HelloPayload, IdentifyPayload,
@@ -31,19 +35,68 @@ use crate::models::gateway::{
     member_chunks::RequestGuildMembersCommand, presence::PresenceUpdatePayload,
 };
 
+fn is_origin_allowed(config: &crate::config::AppConfig, headers: &HeaderMap) -> bool {
+    if config.cors_allowed_origins.is_empty()
+        || config.cors_allowed_origins.iter().any(|o| o == "*")
+    {
+        return true;
+    }
+    let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        // Non-browser native/CLI/bot clients do not send an Origin header.
+        return true;
+    };
+    config
+        .cors_allowed_origins
+        .iter()
+        .any(|allowed| allowed == origin)
+}
+
 pub async fn handler(
     ws: WebSocketUpgrade,
     Query(query): Query<GatewayQuery>,
     State(state): State<AppState>,
-) -> impl IntoResponse {
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Response {
+    if !is_origin_allowed(&state.config, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let peer_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let ip_key = crate::rate_limit::extract_client_key_from_parts(&headers, peer_ip, &state.config);
+    let conn_guard = match state.hub.try_acquire_connection(ip_key) {
+        Ok(guard) => guard,
+        Err(ConnectionRejection::PerIpLimitReached) => {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+        Err(ConnectionRejection::GlobalLimitReached) => {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+
     let zstd_stream = query
         .compress
         .as_deref()
         .is_some_and(|c| c.eq_ignore_ascii_case("zstd-stream"));
-    ws.on_upgrade(move |socket| handle_socket(socket, state, zstd_stream))
+
+    ws.max_message_size(MAX_PAYLOAD_BYTES)
+        .max_frame_size(MAX_PAYLOAD_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state, zstd_stream, conn_guard))
 }
 
-async fn handle_socket(ws: WebSocket, state: AppState, zstd_stream: bool) {
+async fn handle_socket(
+    ws: WebSocket,
+    state: AppState,
+    zstd_stream: bool,
+    _conn_guard: GatewayConnectionGuard,
+) {
     debug!("New WebSocket connection established");
 
     let (mut socket_sender, mut socket_receiver) = ws.split();
@@ -63,6 +116,10 @@ async fn handle_socket(ws: WebSocket, state: AppState, zstd_stream: bool) {
     let mut send_task = tokio::spawn(async move {
         let mut zstd_encoder = if zstd_stream {
             zstd::stream::write::Encoder::new(Vec::new(), ZSTD_COMPRESSION_LEVEL)
+                .and_then(|mut enc| {
+                    enc.window_log(ZSTD_ENCODER_WINDOW_LOG)?;
+                    Ok(enc)
+                })
                 .map_err(|err| error!(error = %err, "Failed to initialize zstd encoder"))
                 .ok()
         } else {
@@ -98,12 +155,13 @@ async fn handle_socket(ws: WebSocket, state: AppState, zstd_stream: bool) {
         }
     });
 
-    let recv_session_id = session_id.clone();
-    let recv_state = state.clone();
-
-    let mut recv_task = tokio::spawn(async move {
+    let recv_loop = async {
         let mut zstd_decoder = if zstd_stream {
             RawZstdDecoder::new()
+                .and_then(|mut dec| {
+                    dec.set_parameter(DParameter::WindowLogMax(ZSTD_DECODER_WINDOW_LOG_MAX))?;
+                    Ok(dec)
+                })
                 .map_err(|err| error!(error = %err, "Failed to initialize RawZstdDecoder"))
                 .ok()
         } else {
@@ -123,33 +181,25 @@ async fn handle_socket(ws: WebSocket, state: AppState, zstd_stream: bool) {
                 Message::Text(text) => {
                     if text.len() > MAX_PAYLOAD_BYTES {
                         error!("Text gateway frame exceeds max payload limit");
-                        recv_state
+                        state
                             .hub
-                            .close_session(&recv_session_id, close_codes::DECODE_ERROR);
+                            .close_session(&session_id, close_codes::DECODE_ERROR);
                         break;
                     }
-                    process_gateway_message(&text, &recv_session_id, &recv_state).await;
-                    if recv_state
-                        .hub
-                        .get(&recv_session_id)
-                        .is_none_or(|s| s.is_closed())
-                    {
+                    process_gateway_message(&text, &session_id, &state).await;
+                    if session.is_closed() {
                         break;
                     }
                 }
                 Message::Binary(bin) => match decode_binary_frame(&bin, zstd_decoder.as_mut()) {
                     Ok(text) => {
-                        process_gateway_message(&text, &recv_session_id, &recv_state).await;
-                        if recv_state
-                            .hub
-                            .get(&recv_session_id)
-                            .is_none_or(|s| s.is_closed())
-                        {
+                        process_gateway_message(&text, &session_id, &state).await;
+                        if session.is_closed() {
                             break;
                         }
                     }
                     Err(code) => {
-                        recv_state.hub.close_session(&recv_session_id, code);
+                        state.hub.close_session(&session_id, code);
                         break;
                     }
                 },
@@ -157,14 +207,19 @@ async fn handle_socket(ws: WebSocket, state: AppState, zstd_stream: bool) {
                     debug!(?frame, "Client sent close frame");
                     break;
                 }
-                _ => {}
+                Message::Ping(_) | Message::Pong(_) => {
+                    if !session.check_rate_limit(session.is_authenticated(), false) {
+                        session.close(close_codes::RATE_LIMITED);
+                        break;
+                    }
+                }
             }
         }
-    });
+    };
 
     tokio::select! {
-        _ = &mut send_task => recv_task.abort(),
-        _ = &mut recv_task => {
+        _ = &mut send_task => {},
+        _ = recv_loop => {
             if session.is_closed() {
                 if tokio::time::timeout(
                     Duration::from_secs(GATEWAY_WRITE_TIMEOUT_SECS),
@@ -181,7 +236,6 @@ async fn handle_socket(ws: WebSocket, state: AppState, zstd_stream: bool) {
         }
         _ = session.wait_for_close() => {
             send_task.abort();
-            recv_task.abort();
         }
     }
 
@@ -289,7 +343,13 @@ async fn process_gateway_message(text: &str, session_id: &str, state: &AppState)
     };
 
     let authenticated = session.is_authenticated();
-    let is_expensive = matches!(payload.op, Opcode::LazyRequest | Opcode::PresenceUpdate);
+    let is_expensive = matches!(
+        payload.op,
+        Opcode::LazyRequest
+            | Opcode::PresenceUpdate
+            | Opcode::RequestGuildMembers
+            | Opcode::RequestForumUnreads
+    );
     if !session.check_rate_limit(authenticated, is_expensive) {
         warn!(session_id = %session_id, op = ?payload.op, "Closing rate-limited gateway session");
         session.close(close_codes::RATE_LIMITED);

@@ -98,6 +98,7 @@ pub struct GatewaySession {
     last_heartbeat_ms: AtomicU64,
     close_tx: watch::Sender<bool>,
     closed: AtomicBool,
+    authenticated: AtomicBool,
     state: RwLock<SessionState>,
     rate_limiter: Mutex<GatewayRateLimiter>,
 }
@@ -114,6 +115,7 @@ impl GatewaySession {
             last_heartbeat_ms: AtomicU64::new(now),
             close_tx,
             closed: AtomicBool::new(false),
+            authenticated: AtomicBool::new(false),
             state: RwLock::new(SessionState {
                 user_id: None,
                 auth_session_id: None,
@@ -172,11 +174,15 @@ impl GatewaySession {
     }
 
     pub fn is_authenticated(&self) -> bool {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .user_id
-            .is_some()
+        self.authenticated.load(Ordering::Acquire)
+    }
+
+    pub fn auth_identity(&self) -> Option<(String, String)> {
+        if !self.is_authenticated() {
+            return None;
+        }
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        Some((st.user_id.clone()?, st.auth_session_id.clone()?))
     }
 
     pub fn user_id(&self) -> Option<String> {
@@ -218,6 +224,7 @@ impl GatewaySession {
         st.guild_typing_overrides.remove(guild_id);
         st.thread_subscriptions.remove(guild_id);
         st.thread_member_lists.remove(guild_id);
+        st.member_list_subscriptions.remove(guild_id);
     }
 
     pub fn is_bot(&self) -> bool {
@@ -364,10 +371,27 @@ impl GatewaySession {
     }
 
     pub fn is_subscribed_to_thread_members(&self, guild_id: &str, thread_id: &str) -> bool {
+        if !self.is_authenticated() {
+            return false;
+        }
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-        st.thread_member_lists
-            .get(guild_id)
-            .is_some_and(|ids| ids.iter().any(|id| id == thread_id))
+        let has_threads = st.is_bot
+            || SessionFlags::from_bits_truncate(st.flags).contains(SessionFlags::CHANNEL_THREADS);
+        has_threads
+            && st
+                .thread_member_lists
+                .get(guild_id)
+                .is_some_and(|ids| ids.iter().any(|id| id == thread_id))
+    }
+
+    pub fn has_member_list_subscription(&self, guild_id: &str) -> bool {
+        self.is_authenticated()
+            && self
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .member_list_subscriptions
+                .contains_key(guild_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -393,6 +417,7 @@ impl GatewaySession {
         st.mobile = mobile;
         st.guilds = guilds;
         st.ignored_events = ignored_events;
+        self.authenticated.store(true, Ordering::Release);
     }
 
     pub fn update_presence(
@@ -400,17 +425,16 @@ impl GatewaySession {
         status: PresenceStatus,
         afk: Option<bool>,
         mobile: Option<bool>,
-    ) -> Option<(String, HashSet<String>)> {
+    ) -> Option<(String, HashSet<String>, bool)> {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let uid = st.user_id.clone()?;
+        let next_afk = afk.unwrap_or(st.afk);
+        let next_mobile = mobile.unwrap_or(st.mobile);
+        let changed = st.status != status || st.afk != next_afk || st.mobile != next_mobile;
         st.status = status;
-        if let Some(a) = afk {
-            st.afk = a;
-        }
-        if let Some(m) = mobile {
-            st.mobile = m;
-        }
-        Some((uid, st.guilds.clone()))
+        st.afk = next_afk;
+        st.mobile = next_mobile;
+        Some((uid, st.guilds.clone(), changed))
     }
 
     pub fn set_status(&self, status: PresenceStatus) {
@@ -477,29 +501,40 @@ impl GatewaySession {
     }
 
     pub fn dispatch<T: Serialize>(&self, event_name: &str, data: T) {
-        if self.ignores_event(event_name) {
+        if self.is_closed() || self.ignores_event(event_name) {
             return;
         }
-        let value = match serde_json::to_value(data) {
-            Ok(v) => v,
+
+        #[derive(Serialize)]
+        struct BorrowedDispatch<'a, D: Serialize> {
+            op: Opcode,
+            d: &'a D,
+            s: u64,
+            t: &'a str,
+        }
+
+        let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let payload = BorrowedDispatch {
+            op: Opcode::Dispatch,
+            d: &data,
+            s: seq,
+            t: event_name,
+        };
+
+        let text = match serde_json::to_string(&payload) {
+            Ok(t) => t,
             Err(err) => {
-                tracing::error!(error = %err, event = %event_name, "Failed to serialize dispatch data");
+                tracing::error!(error = %err, event = %event_name, "Failed to serialize dispatch payload");
                 return;
             }
         };
-
-        let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-        let payload = GatewayPayload {
-            op: Opcode::Dispatch,
-            d: Some(value),
-            s: Some(seq),
-            t: Some(event_name.to_string()),
-        };
-
-        self.send_raw(&payload);
+        self.send_text(text);
     }
 
     pub fn dispatch_pre_serialized(&self, event_json: &str, data_json: &str) {
+        if self.is_closed() {
+            return;
+        }
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let text = format!(r#"{{"op":0,"d":{data_json},"s":{seq},"t":{event_json}}}"#);
         self.send_text(text);
@@ -524,6 +559,9 @@ impl GatewaySession {
     }
 
     fn send_raw(&self, payload: &GatewayPayload) {
+        if self.is_closed() {
+            return;
+        }
         let text = match serde_json::to_string(payload) {
             Ok(t) => t,
             Err(err) => {
@@ -535,6 +573,9 @@ impl GatewaySession {
     }
 
     fn send_text(&self, text: String) {
+        if self.is_closed() {
+            return;
+        }
         match self.sender.try_send(Message::Text(text.into())) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {

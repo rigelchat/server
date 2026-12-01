@@ -37,7 +37,10 @@ fn percent_decode_utf8(raw: &str) -> Option<String> {
 pub fn parse_audit_log_reason(raw: &str) -> Option<String> {
     let decoded = percent_decode_utf8(raw).unwrap_or_else(|| raw.to_string());
     let trimmed = decoded.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > MAX_AUDIT_LOG_REASON_LENGTH {
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_AUDIT_LOG_REASON_LENGTH
+        || trimmed.chars().any(char::is_control)
+    {
         return None;
     }
     Some(trimmed.to_string())
@@ -76,6 +79,21 @@ pub fn validate_color_opt(field: &str, color: Option<u32>) -> Result<(), AppErro
 
 pub fn reject_control_chars(field: &str, value: &str) -> Result<(), AppError> {
     if value.chars().any(char::is_control) {
+        return Err(AppError::validation(
+            field,
+            ValidationCode::InvalidFormat,
+            format!("{field} cannot contain control characters."),
+        ));
+    }
+    Ok(())
+}
+
+/// Like [`reject_control_chars`], but permits `\n`, `\r`, and `\t` for multiline fields.
+pub fn reject_multiline_control_chars(field: &str, value: &str) -> Result<(), AppError> {
+    if value
+        .chars()
+        .any(|c| c == '\0' || (c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+    {
         return Err(AppError::validation(
             field,
             ValidationCode::InvalidFormat,
@@ -369,5 +387,15 @@ mod tests {
         );
         let too_long = "é".repeat(MAX_AUDIT_LOG_REASON_LENGTH + 1);
         assert_eq!(parse_audit_log_reason(&too_long), None);
+        assert_eq!(parse_audit_log_reason("bad%1B%5B31mred"), None);
+        assert_eq!(parse_audit_log_reason("null%00byte"), None);
+        assert_eq!(parse_audit_log_reason("line1%0Aline2"), None);
+    }
+
+    #[test]
+    fn multiline_control_char_validator_allows_newlines_and_rejects_nul_or_esc() {
+        assert!(reject_multiline_control_chars("topic", "hello\nworld\t!").is_ok());
+        assert!(reject_multiline_control_chars("topic", "bad\x00nul").is_err());
+        assert!(reject_multiline_control_chars("topic", "bad\x1b[31m").is_err());
     }
 }

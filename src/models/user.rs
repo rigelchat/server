@@ -280,7 +280,7 @@ impl From<UserProfileRow> for UserProfileData {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomStatus {
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -68,6 +68,7 @@ pub enum ApiErrorCode {
     DiscoveryApplicationAlreadyReviewed,
     ContentBlocked,
     ResourceLocked,
+    ServiceUnavailable,
     InternalServerError,
 }
 
@@ -132,6 +133,7 @@ impl ApiErrorCode {
             Self::DiscoveryApplicationAlreadyReviewed => "DISCOVERY_APPLICATION_ALREADY_REVIEWED",
             Self::ContentBlocked => "CONTENT_BLOCKED",
             Self::ResourceLocked => "RESOURCE_LOCKED",
+            Self::ServiceUnavailable => "SERVICE_UNAVAILABLE",
             Self::InternalServerError => "INTERNAL_SERVER_ERROR",
         }
     }
@@ -742,6 +744,14 @@ impl AppError {
             StatusCode::TOO_MANY_REQUESTS,
             ApiErrorCode::ResourceLocked,
             "Another tag change is currently running.",
+        )
+    }
+
+    pub fn service_unavailable(message: impl Into<String>) -> Self {
+        Self::coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiErrorCode::ServiceUnavailable,
+            message,
         )
     }
 

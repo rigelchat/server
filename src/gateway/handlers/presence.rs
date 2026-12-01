@@ -87,23 +87,25 @@ async fn fetch_partial_users_batched(
         return HashMap::new();
     }
 
-    let mut qb = QueryBuilder::<MySql>::new(format!(
-        "SELECT {} FROM users WHERE id IN (",
-        UserRow::SELECT_COLS
-    ));
-    let mut sep = qb.separated(", ");
-    for uid in user_ids {
-        sep.push_bind(uid);
-    }
-    qb.push(")");
+    let mut out = HashMap::with_capacity(user_ids.len());
+    for chunk in user_ids.chunks(500) {
+        let mut qb = QueryBuilder::<MySql>::new(format!(
+            "SELECT {} FROM users WHERE id IN (",
+            UserRow::SELECT_COLS
+        ));
+        let mut sep = qb.separated(", ");
+        for uid in chunk {
+            sep.push_bind(uid);
+        }
+        qb.push(")");
 
-    qb.build_query_as::<UserRow>()
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default()
-        .iter()
-        .map(|row| (row.id.clone(), PartialUser::from(row)))
-        .collect()
+        if let Ok(rows) = qb.build_query_as::<UserRow>().fetch_all(&state.db).await {
+            for row in &rows {
+                out.insert(row.id.clone(), PartialUser::from(row));
+            }
+        }
+    }
+    out
 }
 
 fn build_gateway_presence(
@@ -185,15 +187,29 @@ pub async fn handle(session_id: &str, state: &AppState, payload: PresenceUpdateP
         return;
     };
 
+    let parsed_custom_update: Option<Option<CustomStatus>> = match payload.custom_status {
+        Some(cs_opt) => match cs_opt
+            .map(CustomStatusInput::try_into_custom_status)
+            .transpose()
+        {
+            Ok(cs) => Some(cs),
+            Err(_) => return,
+        },
+        None => None,
+    };
+
     let Some(session) = state.hub.get(session_id) else {
         return;
     };
 
-    let prev_public_status = session
+    let prev_live_state = session
         .user_id()
-        .map(|uid| state.hub.collect_user_live_state(&uid).0);
+        .map(|uid| state.hub.collect_user_live_state(&uid));
+    let prev_custom_status = session
+        .user_id()
+        .and_then(|uid| state.hub.get_custom_status(&uid));
 
-    let Some((user_id, guild_ids)) =
+    let Some((user_id, guild_ids, session_changed)) =
         session.update_presence(session_status, payload.afk, payload.mobile)
     else {
         return;
@@ -209,14 +225,7 @@ pub async fn handle(session_id: &str, state: &AppState, payload: PresenceUpdateP
     // OP 3 only updates ephemeral session presence; persisted user_settings are
     // owned exclusively by PATCH /users/@me/settings so background handoff sessions
     // (which send status="invisible") never clobber the user's saved status.
-    let custom_status = if let Some(cs_opt) = payload.custom_status {
-        let parsed_custom = match cs_opt
-            .map(CustomStatusInput::try_into_custom_status)
-            .transpose()
-        {
-            Ok(cs) => cs,
-            Err(_) => return,
-        };
+    let custom_status = if let Some(parsed_custom) = parsed_custom_update {
         if !matches!(
             session_status,
             PresenceStatus::Invisible | PresenceStatus::Offline
@@ -224,16 +233,27 @@ pub async fn handle(session_id: &str, state: &AppState, payload: PresenceUpdateP
             state.hub.set_custom_status(&user_id, parsed_custom.clone());
             parsed_custom
         } else {
-            state.hub.get_custom_status(&user_id)
+            prev_custom_status.clone()
         }
     } else {
-        state.hub.get_custom_status(&user_id)
+        prev_custom_status.clone()
     };
 
-    dispatch_sessions_replace(state, &user_id).await;
+    let custom_changed = custom_status != prev_custom_status;
+    if !session_changed && !custom_changed {
+        return;
+    }
 
-    let pub_status = user_public_status(state, &user_id).await;
-    if prev_public_status == Some("offline") && pub_status == "offline" {
+    if session_changed {
+        dispatch_sessions_replace(state, &user_id).await;
+    }
+
+    let next_live_state = collect_user_live_state(state, &user_id).await;
+    if prev_live_state == Some(next_live_state) && !custom_changed {
+        return;
+    }
+    let pub_status = next_live_state.0;
+    if prev_live_state.map(|s| s.0) == Some("offline") && pub_status == "offline" {
         return;
     }
 
@@ -247,7 +267,9 @@ pub async fn handle(session_id: &str, state: &AppState, payload: PresenceUpdateP
     .await;
 
     for gid in &guild_ids {
-        super::lazy_request::refresh_guild_member_lists(state, gid).await;
+        if state.hub.has_member_list_subscribers(gid) {
+            super::lazy_request::refresh_guild_member_lists(state, gid).await;
+        }
     }
 }
 

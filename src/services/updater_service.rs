@@ -189,12 +189,69 @@ pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
     })
 }
 
+fn is_allowed_github_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "api.github.com"
+            | "github.com"
+            | "codeload.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    ) || lower.ends_with(".githubusercontent.com")
+}
+
+fn is_allowed_github_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "https" && url.host_str().is_some_and(is_allowed_github_host)
+}
+
+fn is_allowed_github_url_str(raw: &str) -> bool {
+    reqwest::Url::parse(raw)
+        .ok()
+        .is_some_and(|u| is_allowed_github_url(&u))
+}
+
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects");
+        }
+        if !is_allowed_github_url(attempt.url()) {
+            return attempt.error("Blocked redirect to untrusted host or non-HTTPS URL");
+        }
+        attempt.follow()
+    });
+
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
+        .redirect(redirect_policy)
         .user_agent(format!("{BIN_NAME}/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))
+}
+
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len as usize > max_bytes
+    {
+        return Err(format!("{label} exceeds maximum allowed size."));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed to read {label} body: {e}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("{label} exceeds maximum allowed size."));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 pub async fn check_for_updates(include_prerelease: bool) -> Result<UpdateCheckResult, String> {
@@ -374,10 +431,12 @@ pub async fn apply_update(release: &ReleaseInfo) -> Result<PathBuf, String> {
         "Release is missing its .sha256 checksum asset; refusing unverified update.".to_string()
     })?;
 
-    if !archive.download_url.starts_with("https://")
-        || !checksum.download_url.starts_with("https://")
+    if !is_allowed_github_url_str(&archive.download_url)
+        || !is_allowed_github_url_str(&checksum.download_url)
     {
-        return Err("Refusing to download update over non-HTTPS URL.".to_string());
+        return Err(
+            "Refusing to download update from untrusted host or non-HTTPS URL.".to_string(),
+        );
     }
     if archive.size > MAX_UPDATE_ARCHIVE_BYTES {
         return Err("Update archive exceeds maximum allowed size.".to_string());
@@ -392,46 +451,41 @@ pub async fn apply_update(release: &ReleaseInfo) -> Result<PathBuf, String> {
 
     let client = build_http_client(120)?;
 
-    let sha_bytes = client
+    let sha_resp = client
         .get(&checksum.download_url)
         .send()
         .await
         .map_err(|e| format!("Failed to download checksum: {e}"))?
         .error_for_status()
-        .map_err(|e| format!("Checksum download error: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to read checksum body: {e}"))?;
-    if sha_bytes.len() > MAX_CHECKSUM_BYTES {
-        return Err("Checksum file is unexpectedly large.".to_string());
-    }
+        .map_err(|e| format!("Checksum download error: {e}"))?;
+    let sha_bytes = read_bounded_body(sha_resp, MAX_CHECKSUM_BYTES, "Checksum file").await?;
     let sha_text = std::str::from_utf8(&sha_bytes)
         .map_err(|_| "Checksum file is not valid UTF-8.".to_string())?;
     let expected_sha = parse_sha256_file(sha_text)?;
 
-    let archive_bytes = client
+    let archive_resp = client
         .get(&archive.download_url)
         .send()
         .await
         .map_err(|e| format!("Failed to download release archive: {e}"))?
         .error_for_status()
-        .map_err(|e| format!("Archive download error: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to read archive body: {e}"))?;
-    if archive_bytes.len() as u64 > MAX_UPDATE_ARCHIVE_BYTES {
-        return Err("Downloaded archive exceeds maximum allowed size.".to_string());
-    }
-
-    let actual_sha = sha256_hex(&archive_bytes);
-    if actual_sha != expected_sha {
-        return Err(format!(
-            "SHA-256 verification failed (expected {expected_sha}, got {actual_sha})."
-        ));
-    }
+        .map_err(|e| format!("Archive download error: {e}"))?;
+    let archive_bytes = read_bounded_body(
+        archive_resp,
+        MAX_UPDATE_ARCHIVE_BYTES as usize,
+        "Release archive",
+    )
+    .await?;
 
     let target_exe = current_exe.clone();
     tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let actual_sha = sha256_hex(&archive_bytes);
+        if actual_sha != expected_sha {
+            return Err(format!(
+                "SHA-256 verification failed (expected {expected_sha}, got {actual_sha})."
+            ));
+        }
+
         let bin_bytes = extract_binary_from_tar_gz(&archive_bytes)?;
         let tmp_path = exe_dir.join(format!(".{BIN_NAME}.update.{}", Uuid::new_v4().simple()));
 
@@ -515,5 +569,24 @@ mod tests {
         let archive = gz.finish().unwrap();
         let extracted = extract_binary_from_tar_gz(&archive).unwrap();
         assert_eq!(extracted, b"#!/bin/sh\necho ok\n");
+    }
+
+    #[test]
+    fn github_url_allowlist_enforces_https_and_trusted_hosts() {
+        assert!(is_allowed_github_url_str(
+            "https://github.com/rigelchat/server/releases/download/v1.0.0/rigel-server.tar.gz"
+        ));
+        assert!(is_allowed_github_url_str(
+            "https://objects.githubusercontent.com/github-production-release-asset/foo"
+        ));
+        assert!(!is_allowed_github_url_str(
+            "http://github.com/rigelchat/server/releases/download/v1.0.0/rigel-server.tar.gz"
+        ));
+        assert!(!is_allowed_github_url_str(
+            "https://github.com.evil.com/rigel-server.tar.gz"
+        ));
+        assert!(!is_allowed_github_url_str(
+            "https://evil.example/rigel-server.tar.gz"
+        ));
     }
 }

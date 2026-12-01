@@ -8,9 +8,10 @@ use crate::constants::guild::{
 };
 use crate::constants::limits::{
     MAX_AFK_TIMEOUT, MAX_CHANNEL_NAME_LENGTH, MAX_CHANNEL_OVERWRITES,
-    MAX_CHANNEL_RATE_LIMIT_PER_USER, MAX_CHANNEL_TOPIC_LENGTH, MAX_CHANNELS_PER_GUILD,
-    MAX_COLOR_VALUE, MAX_DEFAULT_MESSAGE_NOTIFICATIONS, MAX_EXPLICIT_CONTENT_FILTER,
-    MAX_GUILD_ROLES, MAX_ROLE_NAME_LENGTH, MAX_ROLE_UNICODE_EMOJI_LENGTH, MAX_VERIFICATION_LEVEL,
+    MAX_CHANNEL_RATE_LIMIT_PER_USER, MAX_CHANNEL_TOPIC_LENGTH, MAX_CHANNELS_PER_CATEGORY,
+    MAX_CHANNELS_PER_GUILD, MAX_COLOR_VALUE, MAX_DEFAULT_MESSAGE_NOTIFICATIONS,
+    MAX_EXPLICIT_CONTENT_FILTER, MAX_GUILD_ROLES, MAX_ROLE_NAME_LENGTH,
+    MAX_ROLE_UNICODE_EMOJI_LENGTH, MAX_TEMPLATE_TOTAL_OVERWRITES, MAX_VERIFICATION_LEVEL,
     MAX_VOICE_BITRATE_STANDARD, MAX_VOICE_CONNECTION_LIMIT, MAX_VOICE_USER_LIMIT, MIN_AFK_TIMEOUT,
     MIN_VOICE_BITRATE, MIN_VOICE_CONNECTION_LIMIT,
 };
@@ -107,6 +108,12 @@ pub(super) fn prepare_template(
         .position(|r| r.name.as_deref().map(str::trim) == Some("@everyone"))
         .or_else(|| raw_roles.iter().position(|r| r.id.trim() == "0"));
 
+    if raw_roles.len() + usize::from(everyone_idx.is_none()) > MAX_GUILD_ROLES as usize {
+        return Err(AppError::guild_template_invalid(
+            "Guild template exceeds maximum number of roles.",
+        ));
+    }
+
     let mut everyone_permissions = PermissionFlags::DEFAULT_EVERYONE.bits();
     let mut everyone_color = 0u32;
     let mut role_id_map: HashMap<String, String> = HashMap::with_capacity(raw_roles.len() + 1);
@@ -130,14 +137,20 @@ pub(super) fn prepare_template(
         let new_id = DISCORD_SNOWFLAKE.generate(None).to_string();
         role_id_map.insert(r.id.trim().to_string(), new_id.clone());
 
-        let name: String = r
+        let sanitized_name: String = r
             .name
             .as_deref()
             .map(str::trim)
             .unwrap_or("")
             .chars()
+            .filter(|c| !c.is_control())
             .take(MAX_ROLE_NAME_LENGTH)
             .collect();
+        let name = if sanitized_name.trim().is_empty() {
+            "new role".to_string()
+        } else {
+            sanitized_name
+        };
         let permissions = r
             .permissions_new
             .or(r.permissions)
@@ -177,7 +190,10 @@ pub(super) fn prepare_template(
     let mut categories = Vec::new();
     let mut children = Vec::new();
     let mut template_ch_id_map: HashMap<String, (String, u32)> = HashMap::new();
+    let mut category_child_counts: HashMap<String, u64> = HashMap::new();
+    let mut total_overwrites: usize = 0;
     let mut first_text_channel: Option<(u32, usize, String)> = None;
+    let overwrite_perm_mask = !PermissionFlags::ADMINISTRATOR.bits();
 
     for (order_idx, (new_id, mapped_kind, ch)) in kept_channels.into_iter().enumerate() {
         let raw_overwrites = ch.permission_overwrites.unwrap_or_default();
@@ -197,14 +213,28 @@ pub(super) fn prepare_template(
                 .map(str::trim)
                 .and_then(|pid| category_id_map.get(pid).cloned())
         };
+        if let Some(ref pid) = parent_id {
+            let cnt = category_child_counts.entry(pid.clone()).or_insert(0);
+            *cnt += 1;
+            if *cnt > MAX_CHANNELS_PER_CATEGORY {
+                return Err(AppError::guild_template_invalid(
+                    "Guild template exceeds maximum channels per category.",
+                ));
+            }
+        }
 
         let name = normalize_template_channel_name(ch.name.as_deref(), mapped_kind);
         let topic = ch
             .topic
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().take(MAX_CHANNEL_TOPIC_LENGTH).collect());
+            .map(|s| {
+                s.chars()
+                    .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                    .take(MAX_CHANNEL_TOPIC_LENGTH)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
         let is_voice = mapped_kind == ChannelType::GuildVoice as u32;
         let bitrate = is_voice.then(|| {
             ch.bitrate
@@ -233,8 +263,10 @@ pub(super) fn prepare_template(
             };
             let prepared_ow = PreparedTemplateOverwrite {
                 target_id: target_id.clone(),
-                allow: PermissionFlags::from_bits_truncate(ow.allow.unwrap_or(0)).bits(),
-                deny: PermissionFlags::from_bits_truncate(ow.deny.unwrap_or(0)).bits(),
+                allow: PermissionFlags::from_bits_truncate(ow.allow.unwrap_or(0)).bits()
+                    & overwrite_perm_mask,
+                deny: PermissionFlags::from_bits_truncate(ow.deny.unwrap_or(0)).bits()
+                    & overwrite_perm_mask,
             };
             if let Some(&existing_idx) = ow_index.get(&target_id) {
                 overwrites[existing_idx] = prepared_ow;
@@ -242,6 +274,12 @@ pub(super) fn prepare_template(
                 ow_index.insert(target_id, overwrites.len());
                 overwrites.push(prepared_ow);
             }
+        }
+        total_overwrites = total_overwrites.saturating_add(overwrites.len());
+        if total_overwrites > MAX_TEMPLATE_TOTAL_OVERWRITES {
+            return Err(AppError::guild_template_invalid(
+                "Guild template exceeds maximum total permission overwrites.",
+            ));
         }
 
         if mapped_kind == ChannelType::GuildText as u32

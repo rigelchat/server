@@ -2,6 +2,9 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
+use crate::constants::gateway::{
+    REQUEST_GUILD_MEMBERS_MAX_GUILDS, REQUEST_GUILD_MEMBERS_MAX_QUERY_LEN,
+};
 use crate::constants::limits::MAX_SNOWFLAKE_LENGTH;
 
 const MAX_REQUEST_USER_IDS: usize = 100;
@@ -26,6 +29,9 @@ impl RequestGuildMembersCommand {
 
         let guild_ids = match obj.get("guild_ids").and_then(Value::as_array) {
             Some(items) if !items.is_empty() => {
+                if items.len() > REQUEST_GUILD_MEMBERS_MAX_GUILDS {
+                    return None;
+                }
                 let mut seen = HashSet::with_capacity(items.len());
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
@@ -62,11 +68,13 @@ impl RequestGuildMembersCommand {
             None => (false, Vec::new()),
         };
 
-        let query = obj
+        let query: String = obj
             .get("query")
             .and_then(Value::as_str)
             .unwrap_or("")
-            .to_string();
+            .chars()
+            .take(REQUEST_GUILD_MEMBERS_MAX_QUERY_LEN)
+            .collect();
 
         let limit = match obj.get("limit").and_then(Value::as_i64) {
             Some(n) if n >= 0 => (n as u64).min(MAX_QUERY_LIMIT as u64) as u32,

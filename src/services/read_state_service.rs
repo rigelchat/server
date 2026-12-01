@@ -220,27 +220,55 @@ pub async fn fetch_ready_read_states(
         }
     }
 
-    let joined_private: HashSet<String> = if private_thread_ids.is_empty() {
-        HashSet::new()
-    } else {
+    let mut joined_private: HashSet<String> = HashSet::new();
+    for chunk in private_thread_ids.chunks(500) {
         let mut qb =
             QueryBuilder::<MySql>::new("SELECT thread_id FROM thread_members WHERE user_id = ");
         qb.push_bind(user_id);
         qb.push(" AND thread_id IN (");
         let mut sep = qb.separated(", ");
-        for tid in &private_thread_ids {
+        for tid in chunk {
             sep.push_bind(*tid);
         }
         qb.push(")");
-        qb.build_query_scalar::<String>()
-            .fetch_all(&state.db)
-            .await?
-            .into_iter()
-            .collect()
-    };
+        let tids: Vec<String> = qb.build_query_scalar().fetch_all(&state.db).await?;
+        joined_private.extend(tids);
+    }
 
-    let mut mod_cache: HashMap<String, bool> = HashMap::new();
-    let mut mod_conn: Option<sqlx::pool::PoolConnection<MySql>> = None;
+    let mut unjoined_parents_by_guild: HashMap<String, HashSet<String>> = HashMap::new();
+    if can_use_threads {
+        for r in &rows {
+            if r.channel_type == ChannelType::PrivateThread as u32
+                && !joined_private.contains(&r.channel_id)
+                && let Some(ref pid) = r.parent_id
+                && visible_channels.contains_key(pid.as_str())
+            {
+                unjoined_parents_by_guild
+                    .entry(r.guild_id.clone())
+                    .or_default()
+                    .insert(pid.clone());
+            }
+        }
+    }
+    let mut mod_parents: HashSet<String> = HashSet::new();
+    if !unjoined_parents_by_guild.is_empty() {
+        let mut conn = state.db.acquire().await?;
+        for (gid, pids) in unjoined_parents_by_guild {
+            let pid_vec: Vec<String> = pids.into_iter().collect();
+            if let Ok(perms_map) = permission_service::compute_user_parent_permissions_batch_conn(
+                &mut conn, &gid, user_id, &pid_vec,
+            )
+            .await
+            {
+                for (pid, perms) in perms_map {
+                    if perms.contains(PermissionFlags::MANAGE_THREADS) {
+                        mod_parents.insert(pid);
+                    }
+                }
+            }
+        }
+    }
+
     let mut out = Vec::with_capacity(rows.len());
 
     for row in rows {
@@ -256,29 +284,9 @@ pub async fn fetch_ready_read_states(
             }
             if row.channel_type == ChannelType::PrivateThread as u32
                 && !joined_private.contains(&row.channel_id)
+                && !mod_parents.contains(parent_id)
             {
-                let is_mod = match mod_cache.get(parent_id).copied() {
-                    Some(v) => v,
-                    None => {
-                        let conn = match mod_conn.as_mut() {
-                            Some(c) => c,
-                            None => mod_conn.insert(state.db.acquire().await?),
-                        };
-                        let v = permission_service::compute_user_thread_permissions_conn(
-                            conn,
-                            &row.guild_id,
-                            parent_id,
-                            user_id,
-                        )
-                        .await
-                        .is_ok_and(|(p, _)| p.contains(PermissionFlags::MANAGE_THREADS));
-                        mod_cache.insert(parent_id.clone(), v);
-                        v
-                    }
-                };
-                if !is_mod {
-                    continue;
-                }
+                continue;
             }
             out.push(ReadState::from_parts(
                 row.channel_id,
@@ -651,16 +659,15 @@ async fn apply_ack_batch(
     let mut sorted_accessible: Vec<&str> = accessible.keys().map(String::as_str).collect();
     sorted_accessible.sort_unstable();
 
-    let mut tx = state.db.begin().await?;
-
-    let user_exists: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM users WHERE id = ? FOR UPDATE")
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let user_exists: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM users WHERE id = ? LIMIT 1")
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await?;
     if user_exists.is_none() {
         return Err(AppError::unauthorized());
     }
+
+    let mut tx = state.db.begin().await?;
 
     let mut rqb = QueryBuilder::<MySql>::new(
         "SELECT channel_id, last_message_id, last_pin_timestamp, mention_count FROM read_states WHERE user_id = ",
@@ -671,17 +678,15 @@ async fn apply_ack_batch(
     for cid in &sorted_accessible {
         sep.push_bind(*cid);
     }
-    rqb.push(")");
+    rqb.push(") ORDER BY channel_id ASC FOR UPDATE");
 
     let existing_rows = rqb
         .build_query_as::<StoredReadStateRow>()
         .fetch_all(&mut *tx)
         .await?;
 
-    let mut existing_keys: HashSet<String> = HashSet::with_capacity(existing_rows.len());
     let mut states: HashMap<String, StoredReadState> = HashMap::with_capacity(existing_rows.len());
     for row in existing_rows {
-        existing_keys.insert(row.channel_id.clone());
         states.insert(
             row.channel_id,
             StoredReadState {
@@ -693,12 +698,10 @@ async fn apply_ack_batch(
     }
 
     let mut dirty_channels: HashSet<String> = HashSet::new();
-    let mut ack_events: Vec<(u32, MessageAckEvent)> = Vec::new();
-    let mut response_states: Vec<ReadState> = if collect_response {
-        Vec::with_capacity(entries.len())
-    } else {
-        Vec::new()
-    };
+    let mut ack_events_by_channel: HashMap<String, (u32, MessageAckEvent)> = HashMap::new();
+    let mut ack_event_order: Vec<String> = Vec::new();
+    let mut response_order: Vec<(String, u32)> = Vec::new();
+    let mut response_seen: HashSet<String> = HashSet::new();
 
     for entry in entries {
         let Some(&channel_type) = accessible.get(&entry.channel_id) else {
@@ -730,67 +733,75 @@ async fn apply_ack_batch(
                 },
             );
             dirty_channels.insert(entry.channel_id.clone());
-            ack_events.push((
-                channel_type,
-                MessageAckEvent {
-                    channel_id: entry.channel_id.clone(),
-                    message_id: next_last_message_id,
-                    version: "0",
-                    mention_count: Some(next_mention_count),
-                    manual: entry.manual.then_some(true),
-                    flags: read_state_flags_for_channel_type(channel_type),
-                },
-            ));
+            if !ack_events_by_channel.contains_key(&entry.channel_id) {
+                ack_event_order.push(entry.channel_id.clone());
+            }
+            ack_events_by_channel.insert(
+                entry.channel_id.clone(),
+                (
+                    channel_type,
+                    MessageAckEvent {
+                        channel_id: entry.channel_id.clone(),
+                        message_id: next_last_message_id,
+                        version: "0",
+                        mention_count: Some(next_mention_count),
+                        manual: entry.manual.then_some(true),
+                        flags: read_state_flags_for_channel_type(channel_type),
+                    },
+                ),
+            );
         }
 
         if collect_response
             && (can_use_threads || !ChannelType::requires_channel_threads_capability(channel_type))
+            && response_seen.insert(entry.channel_id.clone())
         {
-            let current = states.get(&entry.channel_id);
-            response_states.push(ReadState::from_parts(
-                entry.channel_id,
-                current.map_or(0, |s| s.mention_count),
-                current.and_then(|s| s.last_message_id.clone()),
-                current.and_then(|s| s.last_pin_timestamp),
-                channel_type,
-            ));
+            response_order.push((entry.channel_id, channel_type));
         }
     }
+
+    let response_states: Vec<ReadState> = if collect_response {
+        response_order
+            .into_iter()
+            .map(|(cid, channel_type)| {
+                let current = states.get(&cid);
+                ReadState::from_parts(
+                    cid,
+                    current.map_or(0, |s| s.mention_count),
+                    current.and_then(|s| s.last_message_id.clone()),
+                    current.and_then(|s| s.last_pin_timestamp),
+                    channel_type,
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let ack_events: Vec<(u32, MessageAckEvent)> = ack_event_order
+        .into_iter()
+        .filter_map(|cid| ack_events_by_channel.remove(&cid))
+        .collect();
 
     if !dirty_channels.is_empty() {
         let mut dirty_sorted: Vec<String> = dirty_channels.into_iter().collect();
         dirty_sorted.sort_unstable();
 
-        let mut to_insert: Vec<(&str, &StoredReadState)> = Vec::new();
-        for cid in &dirty_sorted {
-            if let Some(st) = states.get(cid) {
-                if existing_keys.contains(cid) {
-                    sqlx::query(
-                        "UPDATE read_states SET last_message_id = ?, mention_count = ? WHERE user_id = ? AND channel_id = ?",
-                    )
-                    .bind(&st.last_message_id)
-                    .bind(st.mention_count)
-                    .bind(user_id)
-                    .bind(cid)
-                    .execute(&mut *tx)
-                    .await?;
-                } else {
-                    to_insert.push((cid.as_str(), st));
-                }
-            }
-        }
-
-        if !to_insert.is_empty() {
-            let mut iqb = QueryBuilder::<MySql>::new(
+        for chunk in dirty_sorted.chunks(500) {
+            let mut uqb = QueryBuilder::<MySql>::new(
                 "INSERT INTO read_states (user_id, channel_id, last_message_id, mention_count) ",
             );
-            iqb.push_values(to_insert, |mut b, (cid, st)| {
+            uqb.push_values(chunk, |mut b, cid| {
+                let st = states.get(cid);
                 b.push_bind(user_id)
                     .push_bind(cid)
-                    .push_bind(st.last_message_id.as_deref())
-                    .push_bind(st.mention_count);
+                    .push_bind(st.and_then(|s| s.last_message_id.as_deref()))
+                    .push_bind(st.map_or(0, |s| s.mention_count));
             });
-            iqb.build().execute(&mut *tx).await?;
+            uqb.push(
+                " ON DUPLICATE KEY UPDATE last_message_id = VALUES(last_message_id), mention_count = VALUES(mention_count)",
+            );
+            uqb.build().execute(&mut *tx).await?;
         }
     }
 
@@ -870,6 +881,9 @@ pub async fn ack_message(
         return Err(AppError::access_denied());
     }
 
+    if validate_snowflake("channel_id", channel_id).is_err() {
+        return Err(AppError::unknown_channel());
+    }
     validate_snowflake("message_id", message_id)?;
     let message_id_num = message_id.parse::<u64>().map_err(|_| {
         AppError::validation(
@@ -894,9 +908,6 @@ pub async fn ack_message(
     if !can_use_threads && ChannelType::requires_channel_threads_capability(channel_type) {
         return Err(AppError::unknown_channel());
     }
-    if !ChannelType::supports_read_states(channel_type) {
-        return Err(AppError::invalid_channel_type());
-    }
 
     if ChannelType::is_thread(channel_type) {
         thread::require_thread_message_access(state, channel_id, user_id).await?;
@@ -911,19 +922,22 @@ pub async fn ack_message(
         .await?;
     }
 
-    let mut tx = state.db.begin().await?;
+    if !ChannelType::supports_read_states(channel_type) {
+        return Err(AppError::invalid_channel_type());
+    }
 
-    let user_exists: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM users WHERE id = ? FOR UPDATE")
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let user_exists: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM users WHERE id = ? LIMIT 1")
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await?;
     if user_exists.is_none() {
         return Err(AppError::unauthorized());
     }
 
+    let mut tx = state.db.begin().await?;
+
     let existing = sqlx::query_as::<_, StoredReadStateRow>(
-        "SELECT channel_id, last_message_id, last_pin_timestamp, mention_count FROM read_states WHERE user_id = ? AND channel_id = ?",
+        "SELECT channel_id, last_message_id, last_pin_timestamp, mention_count FROM read_states WHERE user_id = ? AND channel_id = ? FOR UPDATE",
     )
     .bind(user_id)
     .bind(channel_id)
@@ -950,27 +964,21 @@ pub async fn ack_message(
             next_last_message_id,
             next_mention_count,
         } => {
-            if existing.is_some() {
-                sqlx::query(
-                    "UPDATE read_states SET last_message_id = ?, mention_count = ? WHERE user_id = ? AND channel_id = ?",
-                )
-                .bind(&next_last_message_id)
-                .bind(next_mention_count)
-                .bind(user_id)
-                .bind(channel_id)
-                .execute(&mut *tx)
-                .await?;
-            } else {
-                sqlx::query(
-                    "INSERT INTO read_states (user_id, channel_id, last_message_id, mention_count) VALUES (?, ?, ?, ?)",
-                )
-                .bind(user_id)
-                .bind(channel_id)
-                .bind(&next_last_message_id)
-                .bind(next_mention_count)
-                .execute(&mut *tx)
-                .await?;
-            }
+            sqlx::query(
+                r#"
+                INSERT INTO read_states (user_id, channel_id, last_message_id, mention_count)
+                VALUES (?, ?, ?, ?)
+                ON DUPLICATE KEY UPDATE
+                    last_message_id = VALUES(last_message_id),
+                    mention_count = VALUES(mention_count)
+                "#,
+            )
+            .bind(user_id)
+            .bind(channel_id)
+            .bind(&next_last_message_id)
+            .bind(next_mention_count)
+            .execute(&mut *tx)
+            .await?;
 
             Some((
                 channel_type,

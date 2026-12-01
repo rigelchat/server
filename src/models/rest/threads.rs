@@ -84,12 +84,20 @@ pub struct ListThreadMembersQuery {
     pub limit: Option<u32>,
 }
 
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+pub struct ThreadMuteConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_time_window: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ModifyThreadMemberSettingsRequest {
     pub flags: Option<u32>,
     pub muted: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub mute_config: Option<Option<serde_json::Value>>,
+    pub mute_config: Option<Option<ThreadMuteConfig>>,
 }
 
 fn percent_decode(input: &str) -> String {

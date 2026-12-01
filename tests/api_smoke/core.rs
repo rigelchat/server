@@ -15,6 +15,27 @@ async fn discovery_and_well_known_endpoints_respond_with_expected_schema() {
 
     let ping_res = client.get(format!("{base}/api/ping")).send().await.unwrap();
     assert_eq!(ping_res.status(), StatusCode::OK);
+    assert_eq!(
+        ping_res
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        ping_res
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        ping_res
+            .headers()
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
     let ping_json: Value = serde_json::from_slice(&ping_res.bytes().await.unwrap()).unwrap();
     assert_eq!(ping_json["ping"], "pong!");
     assert_eq!(ping_json["instance"]["name"], "Rigel Test");
@@ -85,7 +106,21 @@ async fn static_avatar_routes_share_single_directory() {
         .await
         .unwrap();
     assert_eq!(aliased.status(), StatusCode::OK);
+    assert_eq!(
+        aliased
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("sandbox; default-src 'none'")
+    );
     assert_eq!(aliased.bytes().await.unwrap(), direct_bytes);
+
+    let dotfile = client
+        .get(format!("{base}/static/emoji/.ready"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dotfile.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

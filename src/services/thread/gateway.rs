@@ -1,12 +1,15 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use sqlx::{MySql, QueryBuilder};
 
 use crate::AppState;
 use crate::constants::channel::ChannelType;
 use crate::constants::flags::PermissionFlags;
+use crate::constants::gateway::events;
 use crate::error::AppError;
 use crate::gateway::handlers::presence;
+use crate::gateway::session::GatewaySession;
 use crate::models::gateway::events::{
     ForumUnreadEntry, ForumUnreadsEvent, RequestForumUnreadsPayload, ThreadListSyncEvent,
     ThreadMemberListItem, ThreadMemberListUpdateEvent,
@@ -47,42 +50,70 @@ pub async fn fetch_guild_ready_threads(
             .await?
     };
 
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let parent_ids: Vec<String> = rows
+        .iter()
+        .map(|r| r.parent_id.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let perm_map = permission_service::compute_user_parent_permissions_batch_conn(
+        &mut conn,
+        guild_id,
+        user_id,
+        &parent_ids,
+    )
+    .await
+    .unwrap_or_default();
+
+    let bot_unmanaged_private_ids: Vec<&str> = if is_bot {
+        rows.iter()
+            .filter(|r| {
+                r.kind == ChannelType::PrivateThread as u32
+                    && perm_map.get(&r.parent_id).is_some_and(|p| {
+                        p.contains(PermissionFlags::VIEW_CHANNEL)
+                            && !p.contains(PermissionFlags::MANAGE_THREADS)
+                    })
+            })
+            .map(|r| r.id.as_str())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut bot_joined_private: HashSet<String> = HashSet::new();
+    for chunk in bot_unmanaged_private_ids.chunks(500) {
+        let mut qb =
+            QueryBuilder::<MySql>::new("SELECT thread_id FROM thread_members WHERE user_id = ");
+        qb.push_bind(user_id);
+        qb.push(" AND thread_id IN (");
+        let mut sep = qb.separated(", ");
+        for tid in chunk {
+            sep.push_bind(*tid);
+        }
+        qb.push(")");
+        let joined: Vec<String> = qb.build_query_scalar().fetch_all(&mut *conn).await?;
+        bot_joined_private.extend(joined);
+    }
+
     let mut visible_rows = Vec::with_capacity(rows.len());
-    let mut perm_cache: HashMap<String, PermissionFlags> = HashMap::new();
     for r in rows {
-        let perms = match perm_cache.get(&r.parent_id).copied() {
-            Some(p) => p,
-            None => {
-                let (p, _) = permission_service::compute_user_thread_permissions_conn(
-                    &mut conn,
-                    guild_id,
-                    &r.parent_id,
-                    user_id,
-                )
-                .await
-                .unwrap_or((PermissionFlags::empty(), PermissionFlags::empty()));
-                perm_cache.insert(r.parent_id.clone(), p);
-                p
-            }
-        };
+        let perms = perm_map
+            .get(&r.parent_id)
+            .copied()
+            .unwrap_or_else(PermissionFlags::empty);
         if !perms.contains(PermissionFlags::VIEW_CHANNEL) {
             continue;
         }
         if is_bot
             && r.kind == ChannelType::PrivateThread as u32
             && !perms.contains(PermissionFlags::MANAGE_THREADS)
+            && !bot_joined_private.contains(&r.id)
         {
-            // Keep if bot is explicitly a member
-            let joined: Option<(i32,)> = sqlx::query_as(
-                "SELECT 1 FROM thread_members WHERE thread_id = ? AND user_id = ? LIMIT 1",
-            )
-            .bind(&r.id)
-            .bind(user_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-            if joined.is_none() {
-                continue;
-            }
+            continue;
         }
         visible_rows.push(r);
     }
@@ -105,8 +136,15 @@ pub async fn build_thread_list_sync(
         .fetch_all(&mut *conn)
         .await?;
 
-    let mut visible_rows = Vec::with_capacity(rows.len());
-    let mut perm_cache: HashMap<String, PermissionFlags> = HashMap::new();
+    if rows.is_empty() {
+        return Ok(ThreadListSyncEvent {
+            guild_id: guild_id.to_string(),
+            channel_ids: None,
+            threads: Vec::new(),
+            members: Vec::new(),
+        });
+    }
+
     let joined_rows: Vec<ThreadMemberRow> = sqlx::query_as(
         r#"
         SELECT tm.thread_id, tm.user_id, tm.join_timestamp, tm.flags, tm.muted, tm.mute_config
@@ -121,22 +159,27 @@ pub async fn build_thread_list_sync(
     .await?;
     let joined_set: HashSet<String> = joined_rows.iter().map(|r| r.thread_id.clone()).collect();
 
+    let parent_ids: Vec<String> = rows
+        .iter()
+        .map(|r| r.parent_id.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let perm_map = permission_service::compute_user_parent_permissions_batch_conn(
+        &mut conn,
+        guild_id,
+        user_id,
+        &parent_ids,
+    )
+    .await
+    .unwrap_or_default();
+
+    let mut visible_rows = Vec::with_capacity(rows.len());
     for r in rows {
-        let perms = match perm_cache.get(&r.parent_id).copied() {
-            Some(p) => p,
-            None => {
-                let (p, _) = permission_service::compute_user_thread_permissions_conn(
-                    &mut conn,
-                    guild_id,
-                    &r.parent_id,
-                    user_id,
-                )
-                .await
-                .unwrap_or((PermissionFlags::empty(), PermissionFlags::empty()));
-                perm_cache.insert(r.parent_id.clone(), p);
-                p
-            }
-        };
+        let perms = perm_map
+            .get(&r.parent_id)
+            .copied()
+            .unwrap_or_else(PermissionFlags::empty);
         if !perms.contains(PermissionFlags::VIEW_CHANNEL) {
             continue;
         }
@@ -165,71 +208,48 @@ pub async fn build_thread_list_sync(
     })
 }
 
-pub async fn build_thread_member_list_update(
+async fn hydrate_thread_member_list_event(
     state: &AppState,
     guild_id: &str,
     thread_id: &str,
-    viewer_id: &str,
-) -> Result<Option<ThreadMemberListUpdateEvent>, AppError> {
-    if validate_snowflake("thread_id", thread_id).is_err() {
-        return Ok(None);
-    }
-    let mut conn = state.db.acquire().await?;
-    let Some(row) = fetch_thread_row(&mut *conn, thread_id).await? else {
-        return Ok(None);
-    };
-    if row.guild_id != guild_id {
-        return Ok(None);
-    }
-    if check_thread_view_access(&mut conn, &row, viewer_id)
-        .await
-        .is_err()
-    {
-        return Ok(None);
-    }
-
-    let member_rows: Vec<ThreadMemberRow> = sqlx::query_as(
-        "SELECT thread_id, user_id, join_timestamp, flags, muted, mute_config FROM thread_members WHERE thread_id = ? ORDER BY join_timestamp ASC LIMIT 1000",
-    )
-    .bind(thread_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    drop(conn);
-
+    member_rows: Vec<ThreadMemberRow>,
+) -> Result<ThreadMemberListUpdateEvent, AppError> {
     if member_rows.is_empty() {
-        return Ok(Some(ThreadMemberListUpdateEvent {
+        return Ok(ThreadMemberListUpdateEvent {
             guild_id: guild_id.to_string(),
             thread_id: thread_id.to_string(),
             members: Vec::new(),
-        }));
+        });
     }
 
     let user_ids: Vec<String> = member_rows.iter().map(|m| m.user_id.clone()).collect();
-    let mut mqb = QueryBuilder::<MySql>::new(format!(
-        "{} WHERE gm.guild_id = ",
-        GuildMemberUserRow::SELECT_FROM
-    ));
-    mqb.push_bind(guild_id);
-    mqb.push(" AND gm.user_id IN (");
-    let mut sep = mqb.separated(", ");
-    for uid in &user_ids {
-        sep.push_bind(uid);
-    }
-    mqb.push(")");
+    let mut gm_by_user: HashMap<String, GuildMemberResponse> =
+        HashMap::with_capacity(user_ids.len());
+    let mut roles_by_user =
+        queries::fetch_member_roles_for_users(&state.db, guild_id, &user_ids).await?;
+    for chunk in user_ids.chunks(500) {
+        let mut mqb = QueryBuilder::<MySql>::new(format!(
+            "{} WHERE gm.guild_id = ",
+            GuildMemberUserRow::SELECT_FROM
+        ));
+        mqb.push_bind(guild_id);
+        mqb.push(" AND gm.user_id IN (");
+        let mut sep = mqb.separated(", ");
+        for uid in chunk {
+            sep.push_bind(uid);
+        }
+        mqb.push(")");
 
-    let gm_rows = mqb
-        .build_query_as::<GuildMemberUserRow>()
-        .fetch_all(&state.db)
-        .await?;
-    let mut roles_by_user = queries::fetch_guild_member_roles_map(&state.db, guild_id).await?;
-    let mut gm_by_user: HashMap<String, GuildMemberResponse> = gm_rows
-        .into_iter()
-        .map(|mr| {
+        let gm_rows = mqb
+            .build_query_as::<GuildMemberUserRow>()
+            .fetch_all(&state.db)
+            .await?;
+        for mr in gm_rows {
             let roles = roles_by_user.remove(&mr.user_id).unwrap_or_default();
             let uid = mr.user_id.clone();
-            (uid, mr.into_member_response(roles))
-        })
-        .collect();
+            gm_by_user.insert(uid, mr.into_member_response(roles));
+        }
+    }
 
     let presences_list = presence::build_presence_payloads(state, &user_ids, Some(guild_id)).await;
     let mut presence_by_user: HashMap<String, GatewayPresence> = presences_list
@@ -272,11 +292,118 @@ pub async fn build_thread_member_list_update(
         })
         .collect();
 
-    Ok(Some(ThreadMemberListUpdateEvent {
+    Ok(ThreadMemberListUpdateEvent {
         guild_id: guild_id.to_string(),
         thread_id: thread_id.to_string(),
         members: items,
-    }))
+    })
+}
+
+pub async fn build_thread_member_list_update(
+    state: &AppState,
+    guild_id: &str,
+    thread_id: &str,
+    viewer_id: &str,
+) -> Result<Option<ThreadMemberListUpdateEvent>, AppError> {
+    if validate_snowflake("thread_id", thread_id).is_err() {
+        return Ok(None);
+    }
+    let mut conn = state.db.acquire().await?;
+    let Some(row) = fetch_thread_row(&mut *conn, thread_id).await? else {
+        return Ok(None);
+    };
+    if row.guild_id != guild_id {
+        return Ok(None);
+    }
+    let Ok((parent_perms, _, _)) = check_thread_view_access(&mut conn, &row, viewer_id).await
+    else {
+        return Ok(None);
+    };
+    if !parent_perms.contains(PermissionFlags::VIEW_CHANNEL_MEMBERS) {
+        return Ok(None);
+    }
+
+    let member_rows: Vec<ThreadMemberRow> = sqlx::query_as(
+        "SELECT thread_id, user_id, join_timestamp, flags, muted, mute_config FROM thread_members WHERE thread_id = ? ORDER BY join_timestamp ASC LIMIT 1000",
+    )
+    .bind(thread_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    drop(conn);
+
+    Ok(Some(
+        hydrate_thread_member_list_event(state, guild_id, thread_id, member_rows).await?,
+    ))
+}
+
+pub async fn dispatch_thread_member_list_update(
+    state: &AppState,
+    guild_id: &str,
+    thread_id: &str,
+    subs: Vec<Arc<GatewaySession>>,
+) {
+    if subs.is_empty() || validate_snowflake("thread_id", thread_id).is_err() {
+        return;
+    }
+
+    let Ok(mut conn) = state.db.acquire().await else {
+        return;
+    };
+    let Ok(Some(row)) = fetch_thread_row(&mut *conn, thread_id).await else {
+        return;
+    };
+    if row.guild_id != guild_id {
+        return;
+    }
+    let Ok(member_rows) = sqlx::query_as::<_, ThreadMemberRow>(
+        "SELECT thread_id, user_id, join_timestamp, flags, muted, mute_config FROM thread_members WHERE thread_id = ? ORDER BY join_timestamp ASC LIMIT 1000",
+    )
+    .bind(thread_id)
+    .fetch_all(&mut *conn)
+    .await
+    else {
+        return;
+    };
+    drop(conn);
+
+    let perms_by_user = permission_service::compute_sessions_channel_permissions_with_ctx(
+        state,
+        guild_id,
+        &row.parent_id,
+        None,
+        &subs,
+    )
+    .await;
+
+    let is_private = row.kind == ChannelType::PrivateThread as u32;
+    let member_user_ids: HashSet<&str> = if is_private {
+        member_rows.iter().map(|m| m.user_id.as_str()).collect()
+    } else {
+        HashSet::new()
+    };
+
+    let required = PermissionFlags::VIEW_CHANNEL | PermissionFlags::VIEW_CHANNEL_MEMBERS;
+    let authorized: Vec<Arc<GatewaySession>> = subs
+        .into_iter()
+        .filter(|s| {
+            s.user_id().is_some_and(|uid| {
+                perms_by_user.get(&uid).is_some_and(|p| {
+                    p.contains(required)
+                        && (!is_private
+                            || p.contains(PermissionFlags::MANAGE_THREADS)
+                            || member_user_ids.contains(uid.as_str()))
+                })
+            })
+        })
+        .collect();
+    if authorized.is_empty() {
+        return;
+    }
+
+    if let Ok(evt) = hydrate_thread_member_list_event(state, guild_id, thread_id, member_rows).await
+    {
+        state.dispatch_to_sessions(&authorized, events::THREAD_MEMBER_LIST_UPDATE, &evt);
+    }
 }
 
 pub async fn handle_request_forum_unreads(
@@ -371,8 +498,9 @@ pub async fn handle_request_forum_unreads(
 
         match ack_num {
             Some(ack) => {
+                // Subquery ensures MySQL stops scanning at 26 rows instead of scanning all unread rows.
                 let count: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM messages WHERE channel_id = ? AND id_num > ? LIMIT 26",
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE channel_id = ? AND id_num > ? LIMIT 26) t",
                 )
                 .bind(&item.thread_id)
                 .bind(ack)

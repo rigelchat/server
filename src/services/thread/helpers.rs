@@ -348,59 +348,61 @@ pub(super) async fn hydrate_threads_batch(
     let mut previews_by_thread: HashMap<String, Vec<String>> = HashMap::new();
 
     if !forum_thread_ids.is_empty() {
-        let mut tqb = QueryBuilder::<MySql>::new(
-            "SELECT thread_id, tag_id FROM thread_applied_tags WHERE thread_id IN (",
-        );
-        let mut sep = tqb.separated(", ");
-        for tid in &forum_thread_ids {
-            sep.push_bind(*tid);
-        }
-        tqb.push(") ORDER BY position ASC");
-        let tag_rows: Vec<(String, String)> = tqb.build_query_as().fetch_all(&mut *conn).await?;
-        for (tid, tag_id) in tag_rows {
-            applied_tags_by_thread.entry(tid).or_default().push(tag_id);
-        }
+        for chunk in forum_thread_ids.chunks(500) {
+            let mut tqb = QueryBuilder::<MySql>::new(
+                "SELECT thread_id, tag_id FROM thread_applied_tags WHERE thread_id IN (",
+            );
+            let mut sep = tqb.separated(", ");
+            for tid in chunk {
+                sep.push_bind(*tid);
+            }
+            tqb.push(") ORDER BY position ASC");
+            let tag_rows: Vec<(String, String)> =
+                tqb.build_query_as().fetch_all(&mut *conn).await?;
+            for (tid, tag_id) in tag_rows {
+                applied_tags_by_thread.entry(tid).or_default().push(tag_id);
+            }
 
-        let mut pqb = QueryBuilder::<MySql>::new(
-            "SELECT thread_id, user_id FROM thread_members WHERE thread_id IN (",
-        );
-        let mut sep = pqb.separated(", ");
-        for tid in &forum_thread_ids {
-            sep.push_bind(*tid);
-        }
-        pqb.push(") ORDER BY join_timestamp DESC");
-        let preview_rows: Vec<(String, String)> =
-            pqb.build_query_as().fetch_all(&mut *conn).await?;
-        for (tid, uid) in preview_rows {
-            let entry = previews_by_thread.entry(tid).or_default();
-            if entry.len() < MAX_THREAD_MEMBER_IDS_PREVIEW {
-                entry.push(uid);
+            let mut pqb = QueryBuilder::<MySql>::new(
+                "SELECT thread_id, user_id FROM (SELECT thread_id, user_id, ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY join_timestamp DESC) AS rn FROM thread_members WHERE thread_id IN (",
+            );
+            let mut sep = pqb.separated(", ");
+            for tid in chunk {
+                sep.push_bind(*tid);
+            }
+            pqb.push(")) ranked WHERE rn <= ");
+            pqb.push_bind(MAX_THREAD_MEMBER_IDS_PREVIEW as u64);
+            pqb.push(" ORDER BY thread_id, rn ASC");
+            let preview_rows: Vec<(String, String)> =
+                pqb.build_query_as().fetch_all(&mut *conn).await?;
+            for (tid, uid) in preview_rows {
+                previews_by_thread.entry(tid).or_default().push(uid);
             }
         }
     }
 
-    let mut mqb = QueryBuilder::<MySql>::new(
-        "SELECT thread_id, user_id, join_timestamp, flags, muted, mute_config FROM thread_members WHERE user_id = ",
-    );
-    mqb.push_bind(viewer_id);
-    mqb.push(" AND thread_id IN (");
-    let mut sep = mqb.separated(", ");
-    for r in &rows {
-        sep.push_bind(&r.id);
-    }
-    mqb.push(")");
+    let mut self_by_thread: HashMap<String, ThreadMember> = HashMap::new();
+    for chunk in rows.chunks(500) {
+        let mut mqb = QueryBuilder::<MySql>::new(
+            "SELECT thread_id, user_id, join_timestamp, flags, muted, mute_config FROM thread_members WHERE user_id = ",
+        );
+        mqb.push_bind(viewer_id);
+        mqb.push(" AND thread_id IN (");
+        let mut sep = mqb.separated(", ");
+        for r in chunk {
+            sep.push_bind(&r.id);
+        }
+        mqb.push(")");
 
-    let self_rows = mqb
-        .build_query_as::<ThreadMemberRow>()
-        .fetch_all(&mut *conn)
-        .await?;
-    let mut self_by_thread: HashMap<String, ThreadMember> = self_rows
-        .into_iter()
-        .map(|m| {
+        let self_rows = mqb
+            .build_query_as::<ThreadMemberRow>()
+            .fetch_all(&mut *conn)
+            .await?;
+        for m in self_rows {
             let tid = m.thread_id.clone();
-            (tid, ThreadMember::from_db_self(m, include_member_ids))
-        })
-        .collect();
+            self_by_thread.insert(tid, ThreadMember::from_db_self(m, include_member_ids));
+        }
+    }
 
     Ok(rows
         .into_iter()

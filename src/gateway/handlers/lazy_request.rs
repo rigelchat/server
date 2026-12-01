@@ -1,13 +1,20 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
 
-use sqlx::FromRow;
+use sqlx::{FromRow, MySql, QueryBuilder};
 use tracing::error;
 
 use crate::AppState;
 use crate::constants::flags::PermissionFlags;
-use crate::constants::gateway::{MEMBER_LIST_RANGE_MAX_SPAN, events};
+use crate::constants::gateway::{
+    MAX_LAZY_REQUEST_ACTIONS_PER_FRAME, MAX_SUBSCRIBE_MEMBERS_DISPATCH_BATCH,
+    MEMBER_LIST_RANGE_MAX_SPAN, events,
+};
 use crate::constants::limits::MAX_LAZY_SUBSCRIBED_MEMBERS;
+use crate::gateway::session::GatewaySession;
+use crate::models::channel::PermissionOverwrite;
 use crate::models::gateway::lazy_request::{
     GuildMemberListUpdate, LazyListAction, LazyRequestPayload, MemberListGroup, MemberListItem,
     MemberListMember, MemberListPresence, MemberListSyncOp,
@@ -16,9 +23,11 @@ use crate::models::guild_member::{GuildMemberFields, GuildMemberUserRow};
 use crate::models::role::RolePerm;
 use crate::models::user::{CustomStatus, PartialUser};
 use crate::services::{permission_service, queries};
-use crate::utils::snowflake::Snowflake;
+use crate::utils::snowflake::{Snowflake, validate_snowflake};
 
 use super::presence;
+
+const MEMBER_LIST_DEBOUNCE_WINDOW: Duration = Duration::from_millis(300);
 
 #[derive(FromRow)]
 struct SnapshotRoleRow {
@@ -29,6 +38,7 @@ struct SnapshotRoleRow {
     permissions: u64,
 }
 
+#[derive(Clone)]
 struct SnapshotMember {
     user: PartialUser,
     nick: Option<String>,
@@ -39,6 +49,18 @@ struct SnapshotMember {
     mobile: bool,
     afk: bool,
     custom_status: Option<CustomStatus>,
+}
+
+struct PrecomputedGuildMember {
+    base_perms: PermissionFlags,
+    is_visibly_online: bool,
+    hoisted_idx: Option<usize>,
+    member: SnapshotMember,
+}
+
+struct GuildMemberListBase {
+    hoisted_role_ids: Vec<String>,
+    members: Vec<PrecomputedGuildMember>,
 }
 
 struct MemberListBucket {
@@ -102,7 +124,7 @@ impl GuildMemberListSnapshot {
 
         let total_items: usize = self.buckets.iter().map(|b| 1 + b.members.len()).sum();
         let start = (range[0].max(0) as usize).min(total_items);
-        let end = ((range[1] + 1).max(0) as usize).min(total_items);
+        let end = (range[1].saturating_add(1).max(0) as usize).min(total_items);
         let mut sliced_items = Vec::with_capacity(end.saturating_sub(start));
 
         let mut cursor = 0usize;
@@ -150,24 +172,14 @@ impl GuildMemberListSnapshot {
     }
 }
 
-async fn fetch_snapshot(
+async fn load_guild_member_list_base(
+    conn: &mut sqlx::MySqlConnection,
     state: &AppState,
     guild_id: &str,
-    channel_id: &str,
-) -> Option<GuildMemberListSnapshot> {
-    let channel_in_guild: Option<(i32,)> =
-        sqlx::query_as("SELECT 1 FROM channels WHERE id = ? AND guild_id = ? LIMIT 1")
-            .bind(channel_id)
-            .bind(guild_id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
-    channel_in_guild?;
-
+) -> Option<GuildMemberListBase> {
     let owner_id: String = sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ?")
         .bind(guild_id)
-        .fetch_optional(&state.db)
+        .fetch_optional(&mut *conn)
         .await
         .ok()
         .flatten()?;
@@ -176,7 +188,7 @@ async fn fetch_snapshot(
         "SELECT id, position, hoist, hoist_position, permissions FROM roles WHERE guild_id = ?",
     )
     .bind(guild_id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *conn)
     .await
     {
         Ok(rows) => rows,
@@ -205,20 +217,7 @@ async fn fetch_snapshot(
         .enumerate()
         .map(|(idx, r)| (r.id.clone(), idx))
         .collect();
-    let mut hoisted_buckets: Vec<Vec<SnapshotMember>> =
-        (0..hoisted_roles.len()).map(|_| Vec::new()).collect();
-
-    let overwrites = match queries::fetch_channel_overwrites(&state.db, channel_id).await {
-        Ok(ows) => ows,
-        Err(err) => {
-            error!(
-                error = %err,
-                channel_id = %channel_id,
-                "Failed to fetch overwrites for lazy request"
-            );
-            return None;
-        }
-    };
+    let hoisted_role_ids: Vec<String> = hoisted_roles.into_iter().map(|r| r.id).collect();
 
     let mut live_presences = state.hub.guild_live_presences(guild_id);
 
@@ -227,7 +226,7 @@ async fn fetch_snapshot(
         GuildMemberUserRow::SELECT_FROM
     ))
     .bind(guild_id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *conn)
     .await
     {
         Ok(rows) => rows,
@@ -237,7 +236,8 @@ async fn fetch_snapshot(
         }
     };
 
-    let mut roles_by_user = match queries::fetch_guild_member_roles_map(&state.db, guild_id).await {
+    let mut roles_by_user = match queries::fetch_guild_member_roles_map(&mut *conn, guild_id).await
+    {
         Ok(map) => map,
         Err(err) => {
             error!(
@@ -249,39 +249,19 @@ async fn fetch_snapshot(
         }
     };
 
-    let mut online_unhoisted = Vec::new();
-    let mut offline_members = Vec::new();
-    let mut viewer_allowed = HashSet::new();
-    let mut online_count = 0usize;
-
+    let mut members = Vec::with_capacity(member_rows.len());
     for row in member_rows {
         let roles = roles_by_user.remove(&row.user_id).unwrap_or_default();
-        let base = permission_service::compute_base_permissions(
+        let base_perms = permission_service::compute_base_permissions(
             &owner_id,
             guild_id,
             &row.user_id,
             &guild_roles,
             &roles,
         );
-        let ch_perms = permission_service::compute_channel_permissions(
-            base,
-            guild_id,
-            &row.user_id,
-            &roles,
-            &overwrites,
-        );
-        if ch_perms.contains(PermissionFlags::VIEW_CHANNEL | PermissionFlags::VIEW_CHANNEL_MEMBERS)
-        {
-            viewer_allowed.insert(row.user_id.clone());
-        }
-        if !ch_perms.contains(PermissionFlags::VIEW_CHANNEL) {
-            continue;
-        }
-
         let (status, afk, mobile, custom_status) = live_presences
             .remove(&row.user_id)
             .unwrap_or(("offline", false, false, None));
-
         let is_visibly_online = status != "offline";
         let hoisted_idx = if is_visibly_online {
             roles
@@ -291,40 +271,80 @@ async fn fetch_snapshot(
         } else {
             None
         };
-
         let nick = row.nick.clone();
         let joined_at = row.joined_at;
         let communication_disabled_until = row.communication_disabled_until;
-        let member = SnapshotMember {
-            user: row.into_partial_user(),
-            nick,
-            roles,
-            joined_at,
-            communication_disabled_until,
-            status,
-            mobile,
-            afk,
-            custom_status,
-        };
+        members.push(PrecomputedGuildMember {
+            base_perms,
+            is_visibly_online,
+            hoisted_idx,
+            member: SnapshotMember {
+                user: row.into_partial_user(),
+                nick,
+                roles,
+                joined_at,
+                communication_disabled_until,
+                status,
+                mobile,
+                afk,
+                custom_status,
+            },
+        });
+    }
 
-        if is_visibly_online {
+    Some(GuildMemberListBase {
+        hoisted_role_ids,
+        members,
+    })
+}
+
+fn build_channel_snapshot(
+    guild_id: &str,
+    base: &GuildMemberListBase,
+    overwrites: &[PermissionOverwrite],
+) -> GuildMemberListSnapshot {
+    let mut hoisted_buckets: Vec<Vec<SnapshotMember>> = (0..base.hoisted_role_ids.len())
+        .map(|_| Vec::new())
+        .collect();
+    let mut online_unhoisted = Vec::new();
+    let mut offline_members = Vec::new();
+    let mut viewer_allowed = HashSet::with_capacity(base.members.len());
+    let mut online_count = 0usize;
+
+    for m in &base.members {
+        let ch_perms = permission_service::compute_channel_permissions(
+            m.base_perms,
+            guild_id,
+            &m.member.user.id,
+            &m.member.roles,
+            overwrites,
+        );
+        if ch_perms.contains(PermissionFlags::VIEW_CHANNEL | PermissionFlags::VIEW_CHANNEL_MEMBERS)
+        {
+            viewer_allowed.insert(m.member.user.id.clone());
+        }
+        if !ch_perms.contains(PermissionFlags::VIEW_CHANNEL) {
+            continue;
+        }
+
+        if m.is_visibly_online {
             online_count += 1;
-            if let Some(idx) = hoisted_idx {
-                hoisted_buckets[idx].push(member);
+            if let Some(idx) = m.hoisted_idx {
+                hoisted_buckets[idx].push(m.member.clone());
             } else {
-                online_unhoisted.push(member);
+                online_unhoisted.push(m.member.clone());
             }
         } else {
-            offline_members.push(member);
+            offline_members.push(m.member.clone());
         }
     }
 
     let member_count = online_count + offline_members.len();
-    let mut buckets = Vec::with_capacity(hoisted_roles.len() + 2);
-    for (role, members) in hoisted_roles.into_iter().zip(hoisted_buckets) {
+    let mut buckets = Vec::with_capacity(base.hoisted_role_ids.len() + 2);
+    for (role_id, members) in base.hoisted_role_ids.iter().zip(hoisted_buckets) {
         if !members.is_empty() {
             buckets.push(MemberListBucket {
-                id: role.id,
+                id: role_id.clone(),
                 members,
             });
         }
@@ -342,12 +362,47 @@ async fn fetch_snapshot(
         });
     }
 
-    Some(GuildMemberListSnapshot {
+    GuildMemberListSnapshot {
         buckets,
         online_count,
         member_count,
         viewer_allowed,
-    })
+    }
+}
+
+async fn fetch_snapshot(
+    state: &AppState,
+    guild_id: &str,
+    channel_id: &str,
+) -> Option<GuildMemberListSnapshot> {
+    let mut conn = state.db.acquire().await.ok()?;
+    // Exclude thread channel types because threads inherit overwrites from parent_id.
+    let channel_in_guild: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM channels WHERE id = ? AND guild_id = ? AND type NOT IN (10, 11, 12) LIMIT 1",
+    )
+    .bind(channel_id)
+    .bind(guild_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .ok()
+    .flatten();
+    channel_in_guild?;
+
+    let overwrites = match queries::fetch_channel_overwrites(&mut *conn, channel_id).await {
+        Ok(ows) => ows,
+        Err(err) => {
+            error!(
+                error = %err,
+                channel_id = %channel_id,
+                "Failed to fetch overwrites for lazy request"
+            );
+            return None;
+        }
+    };
+    let base = load_guild_member_list_base(&mut conn, state, guild_id).await?;
+    drop(conn);
+
+    Some(build_channel_snapshot(guild_id, &base, &overwrites))
 }
 
 pub async fn handle(session_id: &str, state: &AppState, payload: LazyRequestPayload) {
@@ -364,23 +419,26 @@ pub async fn handle(session_id: &str, state: &AppState, payload: LazyRequestPayl
     };
 
     let can_use_threads = session.has_channel_threads();
-    let mut to_send: Vec<(String, String, [i64; 2])> = Vec::new();
+    let mut to_send: HashMap<String, (String, [i64; 2])> = HashMap::new();
     let mut member_presences: Vec<(String, Vec<String>)> = Vec::new();
     let mut thread_sync_guilds: Vec<String> = Vec::new();
+    let mut thread_sync_seen: HashSet<String> = HashSet::new();
     let mut thread_member_list_reqs: Vec<(String, Vec<String>)> = Vec::new();
 
-    for action in actions {
+    for action in actions.into_iter().take(MAX_LAZY_REQUEST_ACTIONS_PER_FRAME) {
         match action {
             LazyListAction::Subscribe {
                 guild_id,
                 channel_id,
                 range,
             } => {
-                if !session.has_guild(&guild_id) {
+                if !session.has_guild(&guild_id)
+                    || validate_snowflake("channel_id", &channel_id).is_err()
+                {
                     continue;
                 }
                 let channel_in_guild = sqlx::query_scalar::<_, i32>(
-                    "SELECT 1 FROM channels WHERE id = ? AND guild_id = ? LIMIT 1",
+                    "SELECT 1 FROM channels WHERE id = ? AND guild_id = ? AND type NOT IN (10, 11, 12) LIMIT 1",
                 )
                 .bind(&channel_id)
                 .bind(&guild_id)
@@ -391,6 +449,7 @@ pub async fn handle(session_id: &str, state: &AppState, payload: LazyRequestPayl
                 .is_some();
                 if !channel_in_guild {
                     session.remove_member_list_subscription(&guild_id);
+                    to_send.remove(&guild_id);
                     continue;
                 }
                 let start = range[0].max(0);
@@ -412,13 +471,15 @@ pub async fn handle(session_id: &str, state: &AppState, payload: LazyRequestPayl
                 });
                 if !allowed {
                     session.remove_member_list_subscription(&guild_id);
+                    to_send.remove(&guild_id);
                     continue;
                 }
                 session.set_member_list_subscription(guild_id.clone(), channel_id.clone(), range);
-                to_send.push((guild_id, channel_id, range));
+                to_send.insert(guild_id, (channel_id, range));
             }
             LazyListAction::Unsubscribe { guild_id } => {
                 session.remove_member_list_subscription(&guild_id);
+                to_send.remove(&guild_id);
             }
             LazyListAction::SubscribeMembers { guild_id, user_ids } => {
                 if session.has_guild(&guild_id) {
@@ -438,7 +499,7 @@ pub async fn handle(session_id: &str, state: &AppState, payload: LazyRequestPayl
             LazyListAction::SubscribeThreads { guild_id, enabled } => {
                 if can_use_threads && session.has_guild(&guild_id) {
                     session.set_thread_subscription(&guild_id, enabled);
-                    if enabled {
+                    if enabled && thread_sync_seen.insert(guild_id.clone()) {
                         thread_sync_guilds.push(guild_id);
                     }
                 }
@@ -451,7 +512,9 @@ pub async fn handle(session_id: &str, state: &AppState, payload: LazyRequestPayl
                     let mut seen = HashSet::new();
                     let capped: Vec<String> = thread_ids
                         .into_iter()
-                        .filter(|id| seen.insert(id.clone()))
+                        .filter(|id| {
+                            validate_snowflake("thread_id", id).is_ok() && seen.insert(id.clone())
+                        })
                         .take(10)
                         .collect();
                     let newly_added = session.set_thread_member_lists(&guild_id, capped);
@@ -483,12 +546,16 @@ pub async fn handle(session_id: &str, state: &AppState, payload: LazyRequestPayl
         }
     }
 
+    let mut remaining_presence_budget = MAX_SUBSCRIBE_MEMBERS_DISPATCH_BATCH;
     for (guild_id, user_ids) in member_presences {
+        if remaining_presence_budget == 0 {
+            break;
+        }
         let mut seen = HashSet::new();
         let requested: Vec<String> = user_ids
             .into_iter()
-            .filter(|id| seen.insert(id.clone()))
-            .take(MAX_LAZY_SUBSCRIBED_MEMBERS)
+            .filter(|id| validate_snowflake("user_id", id).is_ok() && seen.insert(id.clone()))
+            .take(MAX_LAZY_SUBSCRIBED_MEMBERS.min(remaining_presence_budget))
             .collect();
         if requested.is_empty() {
             continue;
@@ -515,12 +582,13 @@ pub async fn handle(session_id: &str, state: &AppState, payload: LazyRequestPayl
             .collect();
 
         let payloads = presence::build_presence_payloads(state, &valid_ids, Some(&guild_id)).await;
-        for payload in payloads {
+        for payload in payloads.into_iter().take(remaining_presence_budget) {
             session.dispatch(events::PRESENCE_UPDATE, payload);
+            remaining_presence_budget = remaining_presence_budget.saturating_sub(1);
         }
     }
 
-    for (guild_id, channel_id, range) in to_send {
+    for (guild_id, (channel_id, range)) in to_send {
         let Some(snapshot) = fetch_snapshot(state, &guild_id, &channel_id).await else {
             continue;
         };
@@ -533,26 +601,38 @@ pub async fn refresh_thread_member_lists(state: &AppState, guild_id: &str, threa
     let subs = state
         .hub
         .thread_member_list_subscribers(guild_id, thread_id);
-    for session in subs {
-        let Some(uid) = session.user_id() else {
-            continue;
-        };
-        if let Ok(Some(evt)) = crate::services::thread::build_thread_member_list_update(
-            state, guild_id, thread_id, &uid,
-        )
-        .await
-        {
-            session.dispatch(events::THREAD_MEMBER_LIST_UPDATE, evt);
-        }
+    if subs.is_empty() {
+        return;
     }
+    crate::services::thread::dispatch_thread_member_list_update(state, guild_id, thread_id, subs)
+        .await;
 }
 
-type ChannelSubscribers = Vec<(
-    std::sync::Arc<crate::gateway::session::GatewaySession>,
-    [i64; 2],
-)>;
+type ChannelSubscribers = Vec<(Arc<GatewaySession>, [i64; 2])>;
 
 pub async fn refresh_guild_member_lists(state: &AppState, guild_id: &str) {
+    if !state.hub.has_member_list_subscribers(guild_id) {
+        return;
+    }
+    if !state
+        .caches
+        .pending_member_list_refreshes
+        .mark_pending(guild_id)
+    {
+        return;
+    }
+
+    let state_cloned = state.clone();
+    let gid = guild_id.to_string();
+    tokio::spawn(async move {
+        tokio::time::sleep(MEMBER_LIST_DEBOUNCE_WINDOW).await;
+        // Clear pending flag BEFORE querying so updates arriving mid-refresh trigger one follow-up.
+        state_cloned.caches.pending_member_list_refreshes.take(&gid);
+        refresh_guild_member_lists_now(&state_cloned, &gid).await;
+    });
+}
+
+async fn refresh_guild_member_lists_now(state: &AppState, guild_id: &str) {
     let subscribers = state.hub.guild_member_list_subscribers(guild_id);
     if subscribers.is_empty() {
         return;
@@ -566,11 +646,76 @@ pub async fn refresh_guild_member_lists(state: &AppState, guild_id: &str) {
             .push((session, range));
     }
 
-    for (channel_id, subs) in by_channel {
-        let Some(snapshot) = fetch_snapshot(state, guild_id, &channel_id).await else {
-            continue;
-        };
+    let subscribed_channel_ids: Vec<String> = by_channel.keys().cloned().collect();
+    let Ok(mut conn) = state.db.acquire().await else {
+        return;
+    };
 
+    let mut valid_channels: HashSet<String> = HashSet::with_capacity(subscribed_channel_ids.len());
+    for chunk in subscribed_channel_ids.chunks(500) {
+        let mut cqb = QueryBuilder::<MySql>::new("SELECT id FROM channels WHERE guild_id = ");
+        cqb.push_bind(guild_id);
+        cqb.push(" AND type NOT IN (10, 11, 12) AND id IN (");
+        let mut sep = cqb.separated(", ");
+        for cid in chunk {
+            sep.push_bind(cid);
+        }
+        cqb.push(")");
+        match cqb
+            .build_query_scalar::<String>()
+            .fetch_all(&mut *conn)
+            .await
+        {
+            Ok(ids) => valid_channels.extend(ids),
+            Err(err) => {
+                error!(error = %err, guild_id = %guild_id, "Failed to validate channels for member list refresh");
+                return;
+            }
+        }
+    }
+
+    let valid_channel_list: Vec<String> = valid_channels.iter().cloned().collect();
+    if valid_channel_list.is_empty() {
+        for (_, subs) in by_channel {
+            for (session, _) in subs {
+                session.remove_member_list_subscription(guild_id);
+            }
+        }
+        return;
+    }
+
+    let overwrites_by_ch = match queries::fetch_channel_overwrites_map(
+        &mut conn,
+        &valid_channel_list,
+    )
+    .await
+    {
+        Ok(map) => map,
+        Err(err) => {
+            error!(error = %err, guild_id = %guild_id, "Failed to batch-load overwrites for member list refresh");
+            return;
+        }
+    };
+
+    let Some(base) = load_guild_member_list_base(&mut conn, state, guild_id).await else {
+        return;
+    };
+    drop(conn);
+
+    for (channel_id, subs) in by_channel {
+        if !valid_channels.contains(&channel_id) {
+            for (session, _) in subs {
+                session.remove_member_list_subscription(guild_id);
+            }
+            continue;
+        }
+        let overwrites = overwrites_by_ch
+            .get(&channel_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let snapshot = build_channel_snapshot(guild_id, &base, overwrites);
+
+        let mut by_range: HashMap<[i64; 2], Vec<Arc<GatewaySession>>> = HashMap::new();
         for (session, range) in subs {
             let Some(uid) = session.user_id() else {
                 continue;
@@ -579,8 +724,12 @@ pub async fn refresh_guild_member_lists(state: &AppState, guild_id: &str) {
                 session.remove_member_list_subscription(guild_id);
                 continue;
             }
+            by_range.entry(range).or_default().push(session);
+        }
+
+        for (range, group_sessions) in by_range {
             let update = snapshot.build_update(guild_id, &channel_id, range);
-            session.dispatch(events::GUILD_MEMBER_LIST_UPDATE, update);
+            state.dispatch_to_sessions(&group_sessions, events::GUILD_MEMBER_LIST_UPDATE, &update);
         }
     }
 }

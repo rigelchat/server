@@ -312,6 +312,16 @@ pub async fn create_channel_invite(
         return Err(AppError::unknown_channel());
     }
 
+    // Check channel visibility before channel type so outsiders cannot probe channel kinds.
+    let perms = permission_service::require_channel_permission(
+        state,
+        &guild_id,
+        channel_id,
+        user_id,
+        PermissionFlags::VIEW_CHANNEL,
+    )
+    .await?;
+
     if channel_type == ChannelType::GuildCategory as u32
         || channel_type == ChannelType::GuildLink as u32
         || ChannelType::is_thread(channel_type)
@@ -320,14 +330,10 @@ pub async fn create_channel_invite(
         return Err(AppError::invalid_channel_type());
     }
 
-    permission_service::require_channel_permission(
-        state,
-        &guild_id,
-        channel_id,
-        user_id,
-        PermissionFlags::VIEW_CHANNEL | PermissionFlags::CREATE_INSTANT_INVITE,
-    )
-    .await?;
+    if !perms.contains(PermissionFlags::CREATE_INSTANT_INVITE) {
+        return Err(AppError::missing_permissions());
+    }
+    member_service::ensure_not_timed_out(state, &guild_id, user_id, perms).await?;
 
     let mut tx = state.db.begin().await?;
 
@@ -358,23 +364,38 @@ pub async fn create_channel_invite(
         return Err(AppError::max_invites());
     }
 
-    let code = Uuid::new_v4().simple().to_string()[..INVITE_CODE_LENGTH].to_string();
     let max_uses = payload.max_uses.unwrap_or(0).min(MAX_INVITE_USES);
     let max_age = payload.max_age.unwrap_or(0).min(MAX_INVITE_AGE_SECONDS);
     let expires_at = (max_age > 0).then(|| created_at + (max_age as u64) * 1000);
 
-    sqlx::query(
-        "INSERT INTO invites (code, guild_id, channel_id, inviter_id, max_uses, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&code)
-    .bind(&guild_id)
-    .bind(channel_id)
-    .bind(user_id)
-    .bind(max_uses)
-    .bind(created_at)
-    .bind(expires_at)
-    .execute(&mut *tx)
-    .await?;
+    let mut code = String::new();
+    for attempt in 0..5 {
+        let candidate = generate_invite_code();
+        let res = sqlx::query(
+            "INSERT INTO invites (code, guild_id, channel_id, inviter_id, max_uses, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&candidate)
+        .bind(&guild_id)
+        .bind(channel_id)
+        .bind(user_id)
+        .bind(max_uses)
+        .bind(created_at)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await;
+        match res {
+            Ok(_) => {
+                code = candidate;
+                break;
+            }
+            Err(sqlx::Error::Database(db_err))
+                if db_err.is_unique_violation() && attempt + 1 < 5 =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
 
     tx.commit().await?;
 
@@ -506,12 +527,15 @@ pub async fn delete_invite(
     .await?
     .ok_or_else(AppError::unknown_invite)?;
 
-    if row.inviter_id != user_id && row.owner_id != user_id {
+    if row.owner_id != user_id {
         member_service::require_member(state, &row.guild_id, user_id).await?;
         let guild_perms =
             permission_service::compute_guild_permissions(state, &row.guild_id, user_id).await?;
-
-        if !guild_perms.intersects(PermissionFlags::MANAGE_GUILD | PermissionFlags::ADMINISTRATOR) {
+        let effective_perms = if guild_perms
+            .intersects(PermissionFlags::MANAGE_GUILD | PermissionFlags::ADMINISTRATOR)
+        {
+            guild_perms
+        } else {
             let ch_perms = permission_service::compute_user_channel_permissions(
                 state,
                 &row.guild_id,
@@ -519,16 +543,25 @@ pub async fn delete_invite(
                 user_id,
             )
             .await?;
-            if !ch_perms.contains(PermissionFlags::MANAGE_CHANNELS) {
+            let can_manage = ch_perms.contains(PermissionFlags::MANAGE_CHANNELS);
+            let is_active_inviter =
+                row.inviter_id == user_id && ch_perms.contains(PermissionFlags::VIEW_CHANNEL);
+            if !can_manage && !is_active_inviter {
                 return Err(AppError::missing_permissions());
             }
-        }
+            ch_perms
+        };
+        member_service::ensure_not_timed_out(state, &row.guild_id, user_id, effective_perms)
+            .await?;
     }
 
-    sqlx::query("DELETE FROM invites WHERE code = ?")
+    let del_res = sqlx::query("DELETE FROM invites WHERE code = ?")
         .bind(code)
         .execute(&state.db)
         .await?;
+    if del_res.rows_affected() == 0 {
+        return Err(AppError::unknown_invite());
+    }
 
     let snap = invite_audit_snapshot(
         code,
@@ -563,6 +596,18 @@ pub async fn delete_invite(
     .await;
 
     Ok(())
+}
+
+fn generate_invite_code() -> String {
+    const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut val = u128::from_le_bytes(*Uuid::new_v4().as_bytes());
+    let len = INVITE_CODE_LENGTH.max(10);
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+        out.push(ALPHABET[(val % 62) as usize] as char);
+        val /= 62;
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]

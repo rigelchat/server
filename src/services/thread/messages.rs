@@ -56,6 +56,10 @@ pub async fn apply_thread_message_created(
 ) -> Result<(bool, Option<(ThreadMember, u32)>), AppError> {
     let mut unarchived = false;
     if ctx.row.archived {
+        let _: Option<(String,)> = sqlx::query_as("SELECT id FROM guilds WHERE id = ? FOR UPDATE")
+            .bind(&ctx.row.guild_id)
+            .fetch_optional(&mut **tx)
+            .await?;
         ensure_active_thread_capacity(tx, &ctx.row.guild_id).await?;
         sqlx::query(
             "UPDATE channel_threads SET archived = FALSE, archive_timestamp = ? WHERE channel_id = ?",
@@ -93,6 +97,15 @@ pub async fn apply_thread_message_created(
         }
         None
     } else {
+        let current_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM thread_members WHERE thread_id = ? FOR UPDATE",
+        )
+        .bind(&ctx.row.id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if current_count >= crate::constants::limits::MAX_THREAD_MEMBERS {
+            return Err(AppError::max_thread_members());
+        }
         let member_flags = if is_bot {
             0
         } else {
@@ -131,10 +144,12 @@ pub async fn dispatch_thread_after_message(
     if unarchived || added_info.is_some() {
         let mut broadcast = hydrated_for_user.clone();
         broadcast.member = None;
-        permission_service::dispatch_channel_with_ctx(
+        permission_service::dispatch_thread_with_ctx(
             state,
             &ctx.row.guild_id,
             &ctx.row.parent_id,
+            &ctx.row.id,
+            ctx.row.kind,
             None,
             events::THREAD_UPDATE,
             &broadcast,
@@ -170,10 +185,12 @@ pub async fn dispatch_thread_after_message(
         added_member.member = Some(gm);
         added_member.presence = Some(pres);
 
-        permission_service::dispatch_channel_with_ctx(
+        permission_service::dispatch_thread_with_ctx(
             state,
             &ctx.row.guild_id,
             &ctx.row.parent_id,
+            &ctx.row.id,
+            ctx.row.kind,
             None,
             events::THREAD_MEMBERS_UPDATE,
             &ThreadMembersUpdateEvent {

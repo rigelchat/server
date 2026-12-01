@@ -26,7 +26,10 @@ use crate::models::rest::channels::{CreateChannelRequest, UpdateChannelRequest};
 use crate::models::thread::ChannelOrThreadResponse;
 use crate::services::{audit_log_service, member_service, permission_service, queries};
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
-use crate::utils::validation::{collapse_channel_whitespace, slugify_channel_name};
+use crate::utils::validation::{
+    collapse_channel_whitespace, reject_control_chars, reject_multiline_control_chars,
+    slugify_channel_name,
+};
 
 use super::forum::{
     ensure_unmoderated_tag_if_required, fetch_channel_forum_tags, fetch_guild_forum_tags,
@@ -565,6 +568,19 @@ pub async fn update_channel(
         current.kind
     };
 
+    let overwrites_changed = payload.permission_overwrites.is_some();
+    let old_sessions = if overwrites_changed {
+        permission_service::filter_sessions_for_channel_with_ctx(
+            state,
+            &current.guild_id,
+            channel_id,
+            perm_ctx.as_ref(),
+        )
+        .await
+    } else {
+        Vec::new()
+    };
+
     let mut tx = state.db.begin().await?;
 
     let current_locked = sqlx::query_as::<_, ChannelRow>(&format!(
@@ -577,7 +593,6 @@ pub async fn update_channel(
     .ok_or_else(AppError::unknown_channel)?;
 
     let old_overwrites = queries::fetch_channel_overwrites(&mut *tx, channel_id).await?;
-    let overwrites_changed = payload.permission_overwrites.is_some();
 
     let new_overwrites = if let Some(inputs) = payload.permission_overwrites {
         if !actor_perms.contains(PermissionFlags::MANAGE_ROLES) {
@@ -595,18 +610,6 @@ pub async fn update_channel(
         .await?
     } else {
         old_overwrites.clone()
-    };
-
-    let old_sessions = if overwrites_changed {
-        permission_service::filter_sessions_for_channel_with_ctx(
-            state,
-            &current_locked.guild_id,
-            channel_id,
-            perm_ctx.as_ref(),
-        )
-        .await
-    } else {
-        Vec::new()
     };
 
     let mut query = QueryBuilder::<MySql>::new("UPDATE channels SET ");
@@ -1313,6 +1316,7 @@ fn validate_topic_opt(raw: Option<&str>, kind: u32) -> Result<Option<String>, Ap
             format!("Channel topic must not exceed {max_len} characters."),
         ));
     }
+    reject_multiline_control_chars("topic", trimmed)?;
     Ok(Some(trimmed.to_string()))
 }
 
@@ -1327,6 +1331,7 @@ fn validate_content_warning_text(raw: Option<&str>) -> Result<Option<String>, Ap
             "Content warning text must not exceed 200 characters.",
         ));
     }
+    reject_control_chars("content_warning_text", trimmed)?;
     Ok(Some(trimmed.to_string()))
 }
 

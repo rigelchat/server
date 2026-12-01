@@ -324,6 +324,7 @@ mod tests {
             public_http_url: String::new(),
             public_ws_url: String::new(),
             cors_allowed_origins: vec![],
+            trusted_proxies: vec![],
             database_url: String::new(),
             db_max_connections: 1,
             auth_secret: "secret".into(),

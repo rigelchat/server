@@ -64,11 +64,14 @@ fn launchd_plist_path(scope: ServiceScope) -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "macos")]
+const LAUNCHCTL_BIN: &str = "/bin/launchctl";
+
+#[cfg(target_os = "macos")]
 fn launchd_domain(scope: ServiceScope) -> Result<String, String> {
     match scope {
         ServiceScope::System => Ok("system".to_string()),
         ServiceScope::User => {
-            let uid = run_command("id", &["-u"])?;
+            let uid = run_command("/usr/bin/id", &["-u"])?;
             Ok(format!("gui/{uid}"))
         }
     }
@@ -159,8 +162,8 @@ pub(super) fn install_launchd(
     let domain = launchd_domain(scope)?;
     if start {
         let target = format!("{domain}/{LAUNCHD_LABEL}");
-        let _ = run_command("launchctl", &["bootout", &target]);
-        run_command("launchctl", &["bootstrap", &domain, &plist_str])?;
+        let _ = run_command(LAUNCHCTL_BIN, &["bootout", &target]);
+        run_command(LAUNCHCTL_BIN, &["bootstrap", &domain, &plist_str])?;
     } else {
         notes.push(format!(
             "Start it anytime with: rigel-server service start (or: launchctl bootstrap {domain} {plist_str})"
@@ -180,7 +183,7 @@ pub(super) fn uninstall_launchd(choice: ScopeChoice) -> Result<StartupOutcome, S
 
     if let Ok(domain) = launchd_domain(scope) {
         let target = format!("{domain}/{LAUNCHD_LABEL}");
-        let _ = run_command("launchctl", &["bootout", &target]);
+        let _ = run_command(LAUNCHCTL_BIN, &["bootout", &target]);
     }
     fs::remove_file(&plist_path)
         .map_err(|err| format!("Failed to remove '{}': {err}", plist_path.display()))?;
@@ -202,16 +205,16 @@ pub(super) fn control_launchd(
     let plist_str = plist_path.to_string_lossy().into_owned();
     let domain = launchd_domain(scope)?;
     let target = format!("{domain}/{LAUNCHD_LABEL}");
-    let is_loaded = exec_command_output("launchctl", &["print", &target], &[])?
+    let is_loaded = exec_command_output(LAUNCHCTL_BIN, &["print", &target], &[])?
         .status
         .success();
 
     match action {
         ServiceAction::Start => {
             if is_loaded {
-                run_command("launchctl", &["kickstart", &target])?;
+                run_command(LAUNCHCTL_BIN, &["kickstart", &target])?;
             } else {
-                run_command("launchctl", &["bootstrap", &domain, &plist_str])?;
+                run_command(LAUNCHCTL_BIN, &["bootstrap", &domain, &plist_str])?;
             }
             Ok(StartupOutcome {
                 summary: format!("Started macOS launchd service '{LAUNCHD_LABEL}'."),
@@ -220,7 +223,7 @@ pub(super) fn control_launchd(
         }
         ServiceAction::Stop => {
             if is_loaded {
-                run_command("launchctl", &["bootout", &target])?;
+                run_command(LAUNCHCTL_BIN, &["bootout", &target])?;
                 Ok(StartupOutcome {
                     summary: format!("Stopped macOS launchd service '{LAUNCHD_LABEL}'."),
                     notes: Vec::new(),
@@ -234,9 +237,9 @@ pub(super) fn control_launchd(
         }
         ServiceAction::Restart => {
             if is_loaded {
-                run_command("launchctl", &["kickstart", "-k", &target])?;
+                run_command(LAUNCHCTL_BIN, &["kickstart", "-k", &target])?;
             } else {
-                run_command("launchctl", &["bootstrap", &domain, &plist_str])?;
+                run_command(LAUNCHCTL_BIN, &["bootstrap", &domain, &plist_str])?;
             }
             Ok(StartupOutcome {
                 summary: format!("Restarted macOS launchd service '{LAUNCHD_LABEL}'."),
@@ -244,7 +247,7 @@ pub(super) fn control_launchd(
             })
         }
         ServiceAction::Status => {
-            let output = exec_command_output("launchctl", &["print", &target], &[])?;
+            let output = exec_command_output(LAUNCHCTL_BIN, &["print", &target], &[])?;
             if !output.status.success() {
                 return Ok(StartupOutcome {
                     summary: format!(

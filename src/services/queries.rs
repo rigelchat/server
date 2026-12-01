@@ -98,3 +98,36 @@ where
 
     Ok(rows.into_iter().map(PermissionOverwrite::from).collect())
 }
+
+pub async fn fetch_channel_overwrites_map(
+    conn: &mut sqlx::MySqlConnection,
+    channel_ids: &[String],
+) -> Result<HashMap<String, Vec<PermissionOverwrite>>, AppError> {
+    let mut map: HashMap<String, Vec<PermissionOverwrite>> = HashMap::new();
+    if channel_ids.is_empty() {
+        return Ok(map);
+    }
+
+    for chunk in channel_ids.chunks(500) {
+        let mut qb = QueryBuilder::<MySql>::new(
+            "SELECT channel_id, type, target_id, allow, deny FROM channel_permission_overwrites WHERE channel_id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for cid in chunk {
+            sep.push_bind(cid);
+        }
+        qb.push(")");
+
+        let rows = qb
+            .build_query_as::<ChannelOverwriteRow>()
+            .fetch_all(&mut *conn)
+            .await?;
+        for r in rows {
+            map.entry(r.channel_id.clone())
+                .or_default()
+                .push(PermissionOverwrite::from(r));
+        }
+    }
+
+    Ok(map)
+}

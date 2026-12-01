@@ -1,13 +1,18 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use sqlx::{MySql, MySqlPool, QueryBuilder};
+
 use crate::constants::gateway::{
-    HEARTBEAT_TIMEOUT_MS, IDENTIFY_TIMEOUT_MS, REAPER_INTERVAL_SECS,
-    REQUEST_GUILD_MEMBERS_ACCOUNT_MAX, REQUEST_GUILD_MEMBERS_ACCOUNT_WINDOW_MS,
-    REQUEST_GUILD_MEMBERS_BOT_FULL_LIST_COOLDOWN_MS, REQUEST_GUILD_MEMBERS_GUILD_MAX,
-    REQUEST_GUILD_MEMBERS_GUILD_WINDOW_MS, close_codes,
+    HEARTBEAT_TIMEOUT_MS, IDENTIFY_TIMEOUT_MS, MAX_GATEWAY_BOT_SESSIONS_PER_USER,
+    MAX_GATEWAY_CONNECTIONS_GLOBAL, MAX_GATEWAY_CONNECTIONS_PER_IP, MAX_GATEWAY_SESSIONS_PER_USER,
+    READY_MAX_PRESENCES, REAPER_INTERVAL_SECS, REQUEST_GUILD_MEMBERS_ACCOUNT_MAX,
+    REQUEST_GUILD_MEMBERS_ACCOUNT_WINDOW_MS, REQUEST_GUILD_MEMBERS_BOT_FULL_LIST_COOLDOWN_MS,
+    REQUEST_GUILD_MEMBERS_GUILD_MAX, REQUEST_GUILD_MEMBERS_GUILD_WINDOW_MS,
+    SESSION_REVALIDATE_INTERVAL_SECS, close_codes,
 };
+use crate::constants::limits::SESSION_TTL_MS;
 use crate::constants::user::PresenceStatus;
 use crate::gateway::session::GatewaySession;
 use crate::models::user::{CustomStatus, PartialUser};
@@ -116,6 +121,42 @@ fn admit_rolling_window(
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthenticateRejection {
+    SessionMissing,
+    MaxSessionsReached,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionRejection {
+    GlobalLimitReached,
+    PerIpLimitReached,
+}
+
+#[derive(Default)]
+struct ConnectionTracker {
+    total: usize,
+    per_ip: HashMap<String, usize>,
+}
+
+pub struct GatewayConnectionGuard {
+    tracker: Arc<Mutex<ConnectionTracker>>,
+    ip_key: String,
+}
+
+impl Drop for GatewayConnectionGuard {
+    fn drop(&mut self) {
+        let mut guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        guard.total = guard.total.saturating_sub(1);
+        if let Some(cnt) = guard.per_ip.get_mut(&self.ip_key) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                guard.per_ip.remove(&self.ip_key);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct HubInner {
     sessions: HashMap<String, Arc<GatewaySession>>,
@@ -123,17 +164,38 @@ struct HubInner {
     guild_sessions: HashMap<String, HashSet<String>>,
     user_profiles: HashMap<String, PartialUser>,
     user_custom_statuses: HashMap<String, Option<CustomStatus>>,
-    request_members_rates: RequestMembersRateState,
 }
 
 #[derive(Clone, Default)]
 pub struct GatewayHub {
     inner: Arc<RwLock<HubInner>>,
+    request_members_rates: Arc<Mutex<RequestMembersRateState>>,
+    connections: Arc<Mutex<ConnectionTracker>>,
 }
 
 impl GatewayHub {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn try_acquire_connection(
+        &self,
+        ip_key: String,
+    ) -> Result<GatewayConnectionGuard, ConnectionRejection> {
+        let mut guard = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.total >= MAX_GATEWAY_CONNECTIONS_GLOBAL {
+            return Err(ConnectionRejection::GlobalLimitReached);
+        }
+        let ip_count = guard.per_ip.get(&ip_key).copied().unwrap_or(0);
+        if ip_count >= MAX_GATEWAY_CONNECTIONS_PER_IP {
+            return Err(ConnectionRejection::PerIpLimitReached);
+        }
+        guard.total += 1;
+        *guard.per_ip.entry(ip_key.clone()).or_insert(0) += 1;
+        Ok(GatewayConnectionGuard {
+            tracker: Arc::clone(&self.connections),
+            ip_key,
+        })
     }
 
     pub fn register(&self, session: Arc<GatewaySession>) {
@@ -180,9 +242,21 @@ impl GatewayHub {
         ignored_events: HashSet<String>,
         partial_user: PartialUser,
         custom_status: Option<CustomStatus>,
-    ) -> Option<Arc<GatewaySession>> {
+    ) -> Result<Arc<GatewaySession>, AuthenticateRejection> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let session = inner.sessions.get(session_id)?.clone();
+        let Some(session) = inner.sessions.get(session_id).cloned() else {
+            return Err(AuthenticateRejection::SessionMissing);
+        };
+
+        let max_sessions = if is_bot {
+            MAX_GATEWAY_BOT_SESSIONS_PER_USER
+        } else {
+            MAX_GATEWAY_SESSIONS_PER_USER
+        };
+        let existing_count = inner.user_sessions.get(&user_id).map_or(0, HashSet::len);
+        if existing_count >= max_sessions {
+            return Err(AuthenticateRejection::MaxSessionsReached);
+        }
 
         let guild_set: HashSet<String> = guild_ids.iter().cloned().collect();
         session.set_authenticated(
@@ -215,7 +289,7 @@ impl GatewayHub {
         inner.user_profiles.insert(user_id.clone(), partial_user);
         inner.user_custom_statuses.insert(user_id, custom_status);
 
-        Some(session)
+        Ok(session)
     }
 
     pub fn unregister(&self, session_id: &str) -> (Option<UnregisteredSession>, usize) {
@@ -363,7 +437,6 @@ impl GatewayHub {
         for sid in &sids {
             if let Some(session) = inner.sessions.get(sid) {
                 session.remove_guild(guild_id);
-                session.remove_member_list_subscription(guild_id);
             }
         }
         if let Some(guild_set) = inner.guild_sessions.get_mut(guild_id) {
@@ -384,7 +457,6 @@ impl GatewayHub {
         for sid in sids {
             if let Some(session) = inner.sessions.get(&sid) {
                 session.remove_guild(guild_id);
-                session.remove_member_list_subscription(guild_id);
             }
         }
     }
@@ -495,8 +567,11 @@ impl GatewayHub {
             }
         }
 
-        let mut out = Vec::with_capacity(peer_ids.len());
+        let mut out = Vec::with_capacity(peer_ids.len().min(READY_MAX_PRESENCES));
         for uid in peer_ids {
+            if out.len() >= READY_MAX_PRESENCES {
+                break;
+            }
             let (pub_st, afk, mobile) = Self::user_live_state_locked(&inner, &uid);
             if pub_st == "offline" {
                 continue;
@@ -549,13 +624,19 @@ impl GatewayHub {
         };
         sids.iter()
             .filter_map(|sid| inner.sessions.get(sid))
-            .filter(|s| {
-                s.is_authenticated()
-                    && s.has_channel_threads()
-                    && s.is_subscribed_to_thread_members(guild_id, thread_id)
-            })
+            .filter(|s| s.is_subscribed_to_thread_members(guild_id, thread_id))
             .cloned()
             .collect()
+    }
+
+    pub fn has_member_list_subscribers(&self, guild_id: &str) -> bool {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let Some(sids) = inner.guild_sessions.get(guild_id) else {
+            return false;
+        };
+        sids.iter()
+            .filter_map(|sid| inner.sessions.get(sid))
+            .any(|s| s.has_member_list_subscription(guild_id))
     }
 
     pub fn guild_member_list_subscribers(
@@ -613,9 +694,12 @@ impl GatewayHub {
     }
 
     pub fn admit_member_request_account(&self, user_id: &str, now_ms: u64) -> bool {
-        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut rates = self
+            .request_members_rates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         admit_rolling_window(
-            &mut inner.request_members_rates.account_windows,
+            &mut rates.account_windows,
             user_id,
             now_ms,
             REQUEST_GUILD_MEMBERS_ACCOUNT_WINDOW_MS,
@@ -631,8 +715,10 @@ impl GatewayHub {
         is_full_list: bool,
         now_ms: u64,
     ) -> GuildMemberRequestLimit {
-        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let rates = &mut inner.request_members_rates;
+        let mut rates = self
+            .request_members_rates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !admit_rolling_window(
             &mut rates.guild_windows,
             guild_id,
@@ -665,11 +751,12 @@ impl GatewayHub {
         GuildMemberRequestLimit::Allowed
     }
 
-    pub fn spawn_heartbeat_reaper(&self) {
+    pub fn spawn_heartbeat_reaper(&self, db: MySqlPool) {
         let hub = self.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(REAPER_INTERVAL_SECS));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_revalidate_ms = now_millis();
 
             loop {
                 ticker.tick().await;
@@ -693,8 +780,75 @@ impl GatewayHub {
                     tracing::debug!(session_id = %session.id, "Closing timed-out gateway session");
                     session.close(close_codes::SESSION_TIMED_OUT);
                 }
+
+                if now.saturating_sub(last_revalidate_ms) >= SESSION_REVALIDATE_INTERVAL_SECS * 1000
+                {
+                    last_revalidate_ms = now;
+                    hub.revalidate_auth_sessions(&db, now).await;
+                }
             }
         });
+    }
+
+    async fn revalidate_auth_sessions(&self, db: &MySqlPool, now_ms: u64) {
+        let active: Vec<(Arc<GatewaySession>, String, String)> = {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            inner
+                .sessions
+                .values()
+                .filter_map(|s| {
+                    let (uid, auth_sid) = s.auth_identity()?;
+                    Some((Arc::clone(s), uid, auth_sid))
+                })
+                .collect()
+        };
+        if active.is_empty() {
+            return;
+        }
+
+        let unique_auth_sids: Vec<String> = active
+            .iter()
+            .map(|(_, _, sid)| sid.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+
+        let mut valid_sessions: HashSet<(String, String)> =
+            HashSet::with_capacity(unique_auth_sids.len());
+        for chunk in unique_auth_sids.chunks(500) {
+            let mut qb = QueryBuilder::<MySql>::new(
+                "SELECT id, user_id, created_at, last_used_at FROM user_sessions WHERE id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for sid in chunk {
+                sep.push_bind(sid);
+            }
+            qb.push(")");
+            let rows: Vec<(String, String, u64, Option<u64>)> = match qb
+                .build_query_as()
+                .fetch_all(db)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to revalidate active WS auth sessions");
+                    return;
+                }
+            };
+            for (sid, uid, created_at, last_used_at) in rows {
+                let last_active = last_used_at.unwrap_or(created_at);
+                if now_ms.saturating_sub(last_active) <= SESSION_TTL_MS {
+                    valid_sessions.insert((sid, uid));
+                }
+            }
+        }
+
+        for (session, uid, auth_sid) in active {
+            if !valid_sessions.contains(&(auth_sid, uid)) {
+                tracing::debug!(session_id = %session.id, "Closing gateway session with revoked or expired auth token");
+                session.close(close_codes::AUTHENTICATION_FAILED);
+            }
+        }
     }
 }
 
@@ -776,7 +930,8 @@ mod tests {
             HashSet::new(),
             test_user("u1"),
             None,
-        );
+        )
+        .unwrap();
         hub.authenticate(
             "s2",
             "u2".into(),
@@ -790,7 +945,8 @@ mod tests {
             HashSet::new(),
             test_user("u2"),
             None,
-        );
+        )
+        .unwrap();
         hub.authenticate(
             "s3",
             "u3".into(),
@@ -804,7 +960,8 @@ mod tests {
             HashSet::new(),
             test_user("u3"),
             None,
-        );
+        )
+        .unwrap();
 
         let presences = hub.ready_presences_for_guilds("u1", &guilds);
         assert_eq!(presences.len(), 1);

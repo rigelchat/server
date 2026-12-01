@@ -153,9 +153,7 @@ pub async fn start_thread_from_message(
     .ok_or_else(AppError::unknown_message)?;
 
     if msg_row.kind != MessageType::Default as u32 && msg_row.kind != MessageType::Reply as u32 {
-        return Err(AppError::coded(
-            axum::http::StatusCode::BAD_REQUEST,
-            crate::error::ApiErrorCode::CannotModifySystemWebhook,
+        return Err(AppError::cannot_modify_system_message(
             "Cannot start a thread from a system message.",
         ));
     }
@@ -703,45 +701,17 @@ pub async fn start_thread(
         thread: thread.clone(),
         newly_created: Some(true),
     };
-    if thread_kind == ChannelType::PrivateThread as u32 {
-        let sessions = permission_service::filter_sessions_for_channel_with_ctx(
-            state,
-            &guild_id,
-            channel_id,
-            perm_ctx.as_ref(),
-        )
-        .await;
-        // Private thread creation goes to creator and moderators who can view it.
-        let mut allowed_sessions = Vec::new();
-        for s in sessions {
-            let Some(uid) = s.user_id() else { continue };
-            if uid == user_id {
-                allowed_sessions.push(s);
-            } else if let Ok((p_perms, _)) = async {
-                let mut c = state.db.acquire().await?;
-                permission_service::compute_user_thread_permissions_conn(
-                    &mut c, &guild_id, channel_id, &uid,
-                )
-                .await
-            }
-            .await
-                && p_perms.contains(PermissionFlags::MANAGE_THREADS)
-            {
-                allowed_sessions.push(s);
-            }
-        }
-        state.dispatch_to_sessions(&allowed_sessions, events::THREAD_CREATE, &create_evt);
-    } else {
-        permission_service::dispatch_channel_with_ctx(
-            state,
-            &guild_id,
-            channel_id,
-            perm_ctx.as_ref(),
-            events::THREAD_CREATE,
-            &create_evt,
-        )
-        .await;
-    }
+    permission_service::dispatch_thread_with_ctx(
+        state,
+        &guild_id,
+        channel_id,
+        &thread.id,
+        thread_kind,
+        perm_ctx.as_ref(),
+        events::THREAD_CREATE,
+        &create_evt,
+    )
+    .await;
 
     let snap = thread_response_audit_snapshot(&thread, is_forum_like);
     audit_log_service::record_best_effort(
@@ -942,7 +912,7 @@ pub async fn update_thread(
     let req_rate_limit = payload.rate_limit_per_user.map(|o| o.unwrap_or(0));
 
     let wants_mod_only =
-        req_rate_limit.is_some() || payload.flags.is_some() || req_locked == Some(false);
+        req_rate_limit.is_some() || payload.flags.is_some() || req_locked.is_some();
     if wants_mod_only && !is_moderator {
         return Err(AppError::missing_permissions());
     }
@@ -951,10 +921,13 @@ pub async fn update_thread(
         || payload.auto_archive_duration.is_some()
         || req_invitable.is_some()
         || payload.applied_tags.is_some()
-        || req_archived == Some(true)
-        || req_locked == Some(true);
+        || req_archived == Some(true);
     if wants_owner_or_mod && !is_owner && !is_moderator {
         return Err(AppError::missing_permissions());
+    }
+
+    if current.archived && req_archived != Some(false) {
+        return Err(AppError::thread_archived());
     }
 
     if req_archived == Some(false) && !is_member && !is_moderator {
@@ -1130,10 +1103,12 @@ pub async fn update_thread(
     if has_ch_updates || has_ct_updates || tags_changed {
         let mut broadcast = updated.clone();
         broadcast.member = None;
-        permission_service::dispatch_channel_with_ctx(
+        permission_service::dispatch_thread_with_ctx(
             state,
             &current.guild_id,
             &current.parent_id,
+            &current.id,
+            current.kind,
             None,
             events::THREAD_UPDATE,
             &broadcast,
@@ -1203,11 +1178,14 @@ pub async fn delete_thread(
     };
     drop(conn);
 
-    let sessions = permission_service::filter_sessions_for_channel_with_ctx(
+    let sessions = permission_service::filter_sessions_for_thread_with_ctx(
         state,
         &current.guild_id,
         &current.parent_id,
+        &current.id,
+        current.kind,
         None,
+        &[],
     )
     .await;
 

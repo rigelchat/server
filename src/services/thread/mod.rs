@@ -7,8 +7,8 @@ mod messages;
 
 pub use crud::{delete_thread, get_thread, start_thread, start_thread_from_message, update_thread};
 pub use gateway::{
-    build_thread_list_sync, build_thread_member_list_update, fetch_guild_ready_threads,
-    handle_request_forum_unreads,
+    build_thread_list_sync, build_thread_member_list_update, dispatch_thread_member_list_update,
+    fetch_guild_ready_threads, handle_request_forum_unreads,
 };
 pub use list::{
     list_active_guild_threads, list_joined_private_archived_threads, list_private_archived_threads,

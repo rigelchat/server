@@ -147,6 +147,13 @@ pub fn validate_allowed_mentions(am: &AllowedMentionsInput) -> Result<(), AppErr
     let mut parse_has_roles = false;
 
     if let Some(parse) = &am.parse {
+        if parse.len() > 8 {
+            return Err(AppError::validation(
+                "allowed_mentions.parse",
+                ValidationCode::InvalidFormat,
+                "allowed_mentions.parse contains too many entries.",
+            ));
+        }
         for item in parse {
             match item.as_str() {
                 "users" => parse_has_users = true,
@@ -332,7 +339,9 @@ pub async fn resolve_mentions(
         for uid in &candidate_users {
             sep.push_bind(uid);
         }
-        uqb.push(")");
+        uqb.push(") AND EXISTS (SELECT 1 FROM guild_members gm WHERE gm.guild_id = ");
+        uqb.push_bind(guild_id);
+        uqb.push(" AND gm.user_id = users.id)");
 
         let rows = uqb.build_query_as::<UserRow>().fetch_all(&state.db).await?;
         let by_id: HashMap<String, PartialUser> = rows
@@ -542,7 +551,7 @@ pub async fn increment_mention_counts_tx(
         HashSet::new()
     };
 
-    let notify_ids: Vec<String> = candidate_ids
+    let mut notify_ids: Vec<String> = candidate_ids
         .into_iter()
         .filter(|uid| {
             let member_roles = roles_by_user.get(uid).map(Vec::as_slice).unwrap_or(&[]);
@@ -572,6 +581,8 @@ pub async fn increment_mention_counts_tx(
             true
         })
         .collect();
+    // Deterministic user_id ordering prevents InnoDB gap/row-lock cycles on concurrent mentions.
+    notify_ids.sort_unstable();
 
     for chunk in notify_ids.chunks(MENTION_READ_STATE_BATCH_SIZE) {
         let mut qb = QueryBuilder::<MySql>::new(

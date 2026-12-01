@@ -541,9 +541,10 @@ pub async fn get_discoverable_guilds(
             COALESCE(da.description, g.description) AS description,
             (SELECT COUNT(*) FROM guild_members gm WHERE gm.guild_id = g.id) AS member_count
         FROM guilds g
-        LEFT JOIN discovery_applications da ON da.guild_id = g.id AND da.status = 'approved'
+        INNER JOIN discovery_applications da ON da.guild_id = g.id AND da.status = 'approved'
         WHERE g.discoverable = TRUE
         ORDER BY member_count DESC, g.name ASC
+        LIMIT 100
         "#,
     )
     .fetch_all(&state.db)
@@ -793,6 +794,14 @@ pub async fn apply_for_discovery(
             .await?
             .ok_or_else(AppError::unknown_guild)?;
 
+    if guild_row.nsfw {
+        return Err(AppError::validation(
+            "nsfw",
+            ValidationCode::InvalidFormat,
+            "NSFW communities cannot apply for discovery.",
+        ));
+    }
+
     let member_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM guild_members WHERE guild_id = ?")
             .bind(guild_id)
@@ -809,6 +818,7 @@ pub async fn apply_for_discovery(
     .fetch_optional(&mut *tx)
     .await?;
 
+    let mut effective_auto_approve = auto_approve;
     if let Some(status_raw) = existing_status.as_deref() {
         match DiscoveryApplicationStatus::parse(status_raw) {
             Some(DiscoveryApplicationStatus::Approved) => {
@@ -817,17 +827,23 @@ pub async fn apply_for_discovery(
             Some(DiscoveryApplicationStatus::Pending) if !auto_approve => {
                 return Err(AppError::discovery_already_applied());
             }
+            Some(DiscoveryApplicationStatus::Removed) => {
+                return Err(AppError::access_denied());
+            }
+            Some(DiscoveryApplicationStatus::Rejected) => {
+                effective_auto_approve = false;
+            }
             _ => {}
         }
     }
 
     let now = Utc::now().timestamp_millis().max(0) as u64;
-    let status = if auto_approve {
+    let status = if effective_auto_approve {
         DiscoveryApplicationStatus::Approved
     } else {
         DiscoveryApplicationStatus::Pending
     };
-    let reviewed_at = auto_approve.then_some(now);
+    let reviewed_at = effective_auto_approve.then_some(now);
 
     sqlx::query(
         r#"
@@ -859,7 +875,7 @@ pub async fn apply_for_discovery(
 
     replace_application_tags_tx(&mut tx, guild_id, &custom_tags).await?;
 
-    if auto_approve {
+    if effective_auto_approve {
         let next_verification_level = guild_row
             .verification_level
             .max(VerificationLevel::Low as u8);
@@ -874,7 +890,7 @@ pub async fn apply_for_discovery(
 
     tx.commit().await?;
 
-    if auto_approve {
+    if effective_auto_approve {
         let updated_guild = Guild::from(guild_row);
         state
             .dispatch_guild(events::GUILD_UPDATE, &updated_guild, guild_id)
@@ -1017,14 +1033,21 @@ pub async fn withdraw_discovery_application(
             .await?
             .ok_or_else(AppError::unknown_guild)?;
 
-    let exists: Option<(i32,)> =
-        sqlx::query_as("SELECT 1 FROM discovery_applications WHERE guild_id = ? FOR UPDATE")
-            .bind(guild_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let existing_status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM discovery_applications WHERE guild_id = ? FOR UPDATE",
+    )
+    .bind(guild_id)
+    .fetch_optional(&mut *tx)
+    .await?;
 
-    if exists.is_none() {
+    let Some(status_raw) = existing_status else {
         return Err(AppError::discovery_application_not_found());
+    };
+    if matches!(
+        DiscoveryApplicationStatus::parse(&status_raw),
+        Some(DiscoveryApplicationStatus::Removed | DiscoveryApplicationStatus::Rejected)
+    ) {
+        return Err(AppError::discovery_application_already_reviewed());
     }
 
     sqlx::query("DELETE FROM discovery_applications WHERE guild_id = ?")

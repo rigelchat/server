@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use chrono::DateTime;
 use sqlx::{MySql, QueryBuilder};
@@ -15,38 +15,22 @@ use crate::models::message::MessageRow;
 use crate::models::rest::threads::{
     ListArchivedThreadsQuery, SearchThreadsQuery, SearchThreadsResponse, ThreadListResponse,
 };
-use crate::models::thread::{ThreadMember, ThreadMemberRow, ThreadRow};
+use crate::models::thread::{ThreadMember, ThreadResponse, ThreadRow};
 use crate::services::{member_service, permission_service};
 use crate::utils::snowflake::{validate_snowflake, validate_snowflake_opt};
 
 use super::helpers::hydrate_threads_batch;
 
-async fn fetch_self_members_for_threads(
-    conn: &mut sqlx::MySqlConnection,
-    user_id: &str,
-    thread_ids: &[String],
-) -> Result<Vec<ThreadMember>, AppError> {
-    if thread_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut qb = QueryBuilder::<MySql>::new(
-        "SELECT thread_id, user_id, join_timestamp, flags, muted, mute_config FROM thread_members WHERE user_id = ",
-    );
-    qb.push_bind(user_id);
-    qb.push(" AND thread_id IN (");
-    let mut sep = qb.separated(", ");
-    for tid in thread_ids {
-        sep.push_bind(tid);
-    }
-    qb.push(")");
-    let rows = qb
-        .build_query_as::<ThreadMemberRow>()
-        .fetch_all(conn)
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| ThreadMember::from_db_self(r, true))
-        .collect())
+fn extract_self_members(threads: &[ThreadResponse], user_id: &str) -> Vec<ThreadMember> {
+    threads
+        .iter()
+        .filter_map(|t| {
+            let mut m = t.member.clone()?;
+            m.id = Some(t.id.clone());
+            m.user_id = Some(user_id.to_string());
+            Some(m)
+        })
+        .collect()
 }
 
 pub async fn list_active_guild_threads(
@@ -70,24 +54,27 @@ pub async fn list_active_guild_threads(
         .fetch_all(&mut *conn)
         .await?;
 
+    let parent_ids: Vec<String> = rows
+        .iter()
+        .map(|r| r.parent_id.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let perm_map = permission_service::compute_user_parent_permissions_batch_conn(
+        &mut conn,
+        guild_id,
+        user_id,
+        &parent_ids,
+    )
+    .await
+    .unwrap_or_default();
+
     let mut visible_rows = Vec::with_capacity(rows.len());
-    let mut perm_cache: HashMap<String, PermissionFlags> = HashMap::new();
     for r in rows {
-        let perms = match perm_cache.get(&r.parent_id).copied() {
-            Some(p) => p,
-            None => {
-                let (p, _) = permission_service::compute_user_thread_permissions_conn(
-                    &mut conn,
-                    guild_id,
-                    &r.parent_id,
-                    user_id,
-                )
-                .await
-                .unwrap_or((PermissionFlags::empty(), PermissionFlags::empty()));
-                perm_cache.insert(r.parent_id.clone(), p);
-                p
-            }
-        };
+        let perms = perm_map
+            .get(&r.parent_id)
+            .copied()
+            .unwrap_or_else(PermissionFlags::empty);
         if !perms.contains(PermissionFlags::VIEW_CHANNEL) {
             continue;
         }
@@ -99,9 +86,8 @@ pub async fn list_active_guild_threads(
         visible_rows.push(r);
     }
 
-    let ids: Vec<String> = visible_rows.iter().map(|r| r.id.clone()).collect();
     let threads = hydrate_threads_batch(&mut conn, visible_rows, user_id, false).await?;
-    let members = fetch_self_members_for_threads(&mut conn, user_id, &ids).await?;
+    let members = extract_self_members(&threads, user_id);
 
     Ok(ThreadListResponse {
         threads,
@@ -196,9 +182,8 @@ pub async fn list_public_archived_threads(
     let has_more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
 
-    let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let threads = hydrate_threads_batch(&mut conn, rows, user_id, false).await?;
-    let members = fetch_self_members_for_threads(&mut conn, user_id, &ids).await?;
+    let members = extract_self_members(&threads, user_id);
 
     Ok(ThreadListResponse {
         threads,
@@ -245,9 +230,8 @@ pub async fn list_private_archived_threads(
     let has_more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
 
-    let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let threads = hydrate_threads_batch(&mut conn, rows, user_id, false).await?;
-    let members = fetch_self_members_for_threads(&mut conn, user_id, &ids).await?;
+    let members = extract_self_members(&threads, user_id);
 
     Ok(ThreadListResponse {
         threads,
@@ -297,9 +281,8 @@ pub async fn list_joined_private_archived_threads(
     let has_more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
 
-    let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let threads = hydrate_threads_batch(&mut conn, rows, user_id, false).await?;
-    let members = fetch_self_members_for_threads(&mut conn, user_id, &ids).await?;
+    let members = extract_self_members(&threads, user_id);
 
     Ok(ThreadListResponse {
         threads,
@@ -528,7 +511,7 @@ pub async fn search_threads(
         .await?;
     let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let threads = hydrate_threads_batch(&mut conn, rows, user_id, false).await?;
-    let members = fetch_self_members_for_threads(&mut conn, user_id, &ids).await?;
+    let members = extract_self_members(&threads, user_id);
 
     let first_messages = if ChannelType::is_forum_like(kind) {
         if ids.is_empty() {
@@ -545,6 +528,8 @@ pub async fn search_threads(
                 .build_query_as::<MessageRow>()
                 .fetch_all(&mut *conn)
                 .await?;
+            // Release connection back to pool before `hydrate_messages` acquires its own.
+            drop(conn);
             Some(
                 crate::services::message_service::hydrate_messages(
                     state,

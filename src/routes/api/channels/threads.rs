@@ -268,6 +268,7 @@ async fn list_thread_members(
 async fn modify_thread_member_settings(
     State(state): State<AppState>,
     auth: AuthUser,
+    features: FluxerFeatures,
     Path(channel_id): Path<String>,
     AppJson(payload): AppJson<ModifyThreadMemberSettingsRequest>,
 ) -> Result<Response, AppError> {
@@ -276,6 +277,7 @@ async fn modify_thread_member_settings(
         &channel_id,
         &auth.user_id,
         auth.is_bot,
+        features.has_channel_threads(auth.is_bot),
         payload,
     )
     .await?;

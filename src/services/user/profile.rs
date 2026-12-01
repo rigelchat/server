@@ -1,6 +1,7 @@
 use sqlx::{FromRow, MySql, QueryBuilder};
 
 use crate::AppState;
+use crate::constants::flags::UserFlags;
 use crate::constants::gateway::events;
 use crate::constants::limits::{
     MAX_BIO_LENGTH, MAX_GLOBAL_NAME_LENGTH, MAX_PRONOUNS_LENGTH, MAX_THEME_COLORS,
@@ -11,8 +12,10 @@ use crate::models::rest::users::{
 };
 use crate::models::user::{CurrentUser, PartialUser, UserProfileData, UserProfileRow, UserRow};
 use crate::services::auth_service;
+use crate::utils::snowflake::validate_snowflake;
 use crate::utils::validation::{
-    normalize_optional_text, reject_control_chars, validate_asset_opt, validate_color_opt,
+    normalize_optional_text, reject_control_chars, reject_multiline_control_chars,
+    validate_asset_opt, validate_color_opt,
 };
 
 #[derive(FromRow)]
@@ -42,6 +45,9 @@ pub async fn get_current_user(state: &AppState, user_id: &str) -> Result<Current
 }
 
 pub async fn get_partial_user(state: &AppState, user_id: &str) -> Result<PartialUser, AppError> {
+    if validate_snowflake("user_id", user_id).is_err() {
+        return Err(AppError::unknown_user());
+    }
     let user = sqlx::query_as::<_, UserRow>(&format!(
         "SELECT {} FROM users WHERE id = ?",
         UserRow::SELECT_COLS
@@ -210,31 +216,10 @@ pub async fn get_profile(
     query: GetProfileQuery,
 ) -> Result<UserProfileResponse, AppError> {
     let user = get_partial_user(state, target_id).await?;
+    let is_self = viewer_id == target_id;
 
-    let profile = sqlx::query_as::<_, UserProfileRow>(
-        "SELECT bio, pronouns, accent_color, theme_color_primary, theme_color_secondary FROM user_profiles WHERE id = ?",
-    )
-    .bind(target_id)
-    .fetch_optional(&state.db)
-    .await?
-    .map(UserProfileData::from)
-    .unwrap_or(UserProfileData {
-        bio: None,
-        pronouns: None,
-        banner: None,
-        banner_color: None,
-        accent_color: None,
-        theme_colors: None,
-    });
-
-    let mutual_friends = if query.with_mutual_friends.unwrap_or(false) && viewer_id != target_id {
-        Some(vec![])
-    } else {
-        None
-    };
-
-    let mutual_guilds = if query.with_mutual_guilds.unwrap_or(false) && viewer_id != target_id {
-        let rows = sqlx::query_as::<_, MutualGuildRow>(
+    let mutual_guild_rows = if !is_self {
+        sqlx::query_as::<_, MutualGuildRow>(
             r#"
             SELECT gm_target.guild_id AS id, gm_target.nick
             FROM guild_members gm_target
@@ -246,10 +231,45 @@ pub async fn get_profile(
         .bind(viewer_id)
         .bind(target_id)
         .fetch_all(&state.db)
-        .await?;
+        .await?
+    } else {
+        Vec::new()
+    };
 
+    let profile_hidden =
+        UserFlags::from_bits_truncate(user.flags).contains(UserFlags::PROFILE_HIDDEN);
+    let can_view_profile_details = is_self || (!profile_hidden && !mutual_guild_rows.is_empty());
+
+    let profile = if can_view_profile_details {
+        sqlx::query_as::<_, UserProfileRow>(
+            "SELECT bio, pronouns, accent_color, theme_color_primary, theme_color_secondary FROM user_profiles WHERE id = ?",
+        )
+        .bind(target_id)
+        .fetch_optional(&state.db)
+        .await?
+        .map(UserProfileData::from)
+    } else {
+        None
+    }
+    .unwrap_or(UserProfileData {
+        bio: None,
+        pronouns: None,
+        banner: None,
+        banner_color: None,
+        accent_color: None,
+        theme_colors: None,
+    });
+
+    let mutual_friends = if query.with_mutual_friends.unwrap_or(false) && !is_self {
+        Some(vec![])
+    } else {
+        None
+    };
+
+    let mutual_guilds = if query.with_mutual_guilds.unwrap_or(false) && !is_self {
         Some(
-            rows.into_iter()
+            mutual_guild_rows
+                .into_iter()
                 .map(|r| MutualGuild {
                     id: r.id,
                     nick: r.nick,
@@ -282,6 +302,9 @@ pub async fn update_profile(
 
     if let Some(bio) = &payload.bio {
         let value = normalize_optional_text("bio", bio.as_deref(), MAX_BIO_LENGTH)?;
+        if let Some(ref text) = value {
+            reject_multiline_control_chars("bio", text)?;
+        }
         separated.push("bio = ");
         separated.push_bind_unseparated(value);
         has_updates = true;
@@ -289,6 +312,9 @@ pub async fn update_profile(
 
     if let Some(pronouns) = &payload.pronouns {
         let value = normalize_optional_text("pronouns", pronouns.as_deref(), MAX_PRONOUNS_LENGTH)?;
+        if let Some(ref text) = value {
+            reject_control_chars("pronouns", text)?;
+        }
         separated.push("pronouns = ");
         separated.push_bind_unseparated(value);
         has_updates = true;

@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -5,7 +6,7 @@ use std::time::Instant;
 use axum::{
     Json,
     body::Body,
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{HeaderMap, Request, StatusCode},
     middleware::Next,
     response::Response,
@@ -50,17 +51,21 @@ struct CpuSample {
     at: Instant,
 }
 
+struct ServerMetricsInner {
+    started_at: Instant,
+    http_requests_total: AtomicU64,
+    http_errors_total: AtomicU64,
+    http_rate_limited_total: AtomicU64,
+    ws_events_dispatched_total: AtomicU64,
+    #[cfg(target_os = "linux")]
+    cpu_prev: Mutex<Option<CpuSample>>,
+    #[cfg(not(target_os = "linux"))]
+    _cpu_prev: Mutex<()>,
+}
+
 #[derive(Clone)]
 pub struct ServerMetrics {
-    started_at: Instant,
-    http_requests_total: Arc<AtomicU64>,
-    http_errors_total: Arc<AtomicU64>,
-    http_rate_limited_total: Arc<AtomicU64>,
-    ws_events_dispatched_total: Arc<AtomicU64>,
-    #[cfg(target_os = "linux")]
-    cpu_prev: Arc<Mutex<Option<CpuSample>>>,
-    #[cfg(not(target_os = "linux"))]
-    _cpu_prev: Arc<Mutex<()>>,
+    inner: Arc<ServerMetricsInner>,
 }
 
 impl Default for ServerMetrics {
@@ -72,34 +77,41 @@ impl Default for ServerMetrics {
 impl ServerMetrics {
     pub fn new() -> Self {
         Self {
-            started_at: Instant::now(),
-            http_requests_total: Arc::new(AtomicU64::new(0)),
-            http_errors_total: Arc::new(AtomicU64::new(0)),
-            http_rate_limited_total: Arc::new(AtomicU64::new(0)),
-            ws_events_dispatched_total: Arc::new(AtomicU64::new(0)),
-            #[cfg(target_os = "linux")]
-            cpu_prev: Arc::new(Mutex::new(read_linux_cpu_ticks().map(|ticks| CpuSample {
-                ticks,
-                at: Instant::now(),
-            }))),
-            #[cfg(not(target_os = "linux"))]
-            _cpu_prev: Arc::new(Mutex::new(())),
+            inner: Arc::new(ServerMetricsInner {
+                started_at: Instant::now(),
+                http_requests_total: AtomicU64::new(0),
+                http_errors_total: AtomicU64::new(0),
+                http_rate_limited_total: AtomicU64::new(0),
+                ws_events_dispatched_total: AtomicU64::new(0),
+                #[cfg(target_os = "linux")]
+                cpu_prev: Mutex::new(read_linux_cpu_ticks().map(|ticks| CpuSample {
+                    ticks,
+                    at: Instant::now(),
+                })),
+                #[cfg(not(target_os = "linux"))]
+                _cpu_prev: Mutex::new(()),
+            }),
         }
     }
 
     pub fn record_http(&self, status: StatusCode) {
-        self.http_requests_total.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .http_requests_total
+            .fetch_add(1, Ordering::Relaxed);
         if status == StatusCode::TOO_MANY_REQUESTS {
-            self.http_rate_limited_total.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .http_rate_limited_total
+                .fetch_add(1, Ordering::Relaxed);
         }
         if status.is_client_error() || status.is_server_error() {
-            self.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            self.inner.http_errors_total.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     pub fn record_ws_dispatches(&self, count: u64) {
         if count > 0 {
-            self.ws_events_dispatched_total
+            self.inner
+                .ws_events_dispatched_total
                 .fetch_add(count, Ordering::Relaxed);
         }
     }
@@ -113,13 +125,16 @@ impl ServerMetrics {
         let (ws_sessions, ws_online_users) = hub.session_stats();
 
         LiveMetricsSnapshot {
-            uptime_secs: self.started_at.elapsed().as_secs(),
-            http_requests_total: self.http_requests_total.load(Ordering::Relaxed),
-            http_errors_total: self.http_errors_total.load(Ordering::Relaxed),
-            http_rate_limited_total: self.http_rate_limited_total.load(Ordering::Relaxed),
+            uptime_secs: self.inner.started_at.elapsed().as_secs(),
+            http_requests_total: self.inner.http_requests_total.load(Ordering::Relaxed),
+            http_errors_total: self.inner.http_errors_total.load(Ordering::Relaxed),
+            http_rate_limited_total: self.inner.http_rate_limited_total.load(Ordering::Relaxed),
             ws_sessions,
             ws_online_users,
-            ws_events_dispatched_total: self.ws_events_dispatched_total.load(Ordering::Relaxed),
+            ws_events_dispatched_total: self
+                .inner
+                .ws_events_dispatched_total
+                .load(Ordering::Relaxed),
             db_pool_size: db.size(),
             db_pool_idle: db.num_idle(),
             db_pool_max: max_db_conns.max(1),
@@ -133,7 +148,11 @@ impl ServerMetrics {
         {
             let now_ticks = read_linux_cpu_ticks()?;
             let now = Instant::now();
-            let mut guard = self.cpu_prev.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .inner
+                .cpu_prev
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let pct = if let Some(prev) = *guard {
                 let elapsed = now.saturating_duration_since(prev.at).as_secs_f64();
                 if elapsed >= 0.05 {
@@ -203,8 +222,13 @@ pub async fn http_middleware(
 
 pub async fn handler(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Json<LiveMetricsSnapshot>, AppError> {
+    if !addr.ip().is_loopback() {
+        return Err(AppError::access_denied());
+    }
+
     let token = headers
         .get(INTERNAL_METRICS_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -277,6 +301,7 @@ mod tests {
             public_http_url: String::new(),
             public_ws_url: String::new(),
             cors_allowed_origins: vec![],
+            trusted_proxies: vec![],
             database_url: String::new(),
             db_max_connections: 1,
             auth_secret: String::new(),

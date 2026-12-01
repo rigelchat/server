@@ -68,7 +68,20 @@ pub async fn set_permission_overwrite(
 
     validate_snowflake("overwrite_id", overwrite_id)?;
 
+    // Resolve pre-mutation viewers before opening the transaction to avoid nested pool checkouts.
+    let old_sessions = permission_service::filter_sessions_for_channel_with_ctx(
+        state,
+        &current.guild_id,
+        channel_id,
+        perm_ctx.as_ref(),
+    )
+    .await;
+
     let mut tx = state.db.begin().await?;
+    let _: Option<(String,)> = sqlx::query_as("SELECT id FROM channels WHERE id = ? FOR UPDATE")
+        .bind(channel_id)
+        .fetch_optional(&mut *tx)
+        .await?;
     let old_overwrites = queries::fetch_channel_overwrites(&mut *tx, channel_id).await?;
 
     let mut next_inputs: Vec<PermissionOverwriteInput> = old_overwrites
@@ -99,14 +112,6 @@ pub async fn set_permission_overwrite(
     )
     .await?;
 
-    let old_sessions = permission_service::filter_sessions_for_channel_with_ctx(
-        state,
-        &current.guild_id,
-        channel_id,
-        perm_ctx.as_ref(),
-    )
-    .await;
-
     replace_channel_overwrites(&mut tx, channel_id, &new_overwrites).await?;
 
     let synced_children = if current.kind == ChannelType::GuildCategory as u32 {
@@ -132,16 +137,21 @@ pub async fn set_permission_overwrite(
 
     let guild_id = current.guild_id.clone();
     let updated = ChannelResponse::from_row(current, new_overwrites, tags);
-    dispatch_channel_update_with_visibility(state, &guild_id, channel_id, old_sessions, &updated)
-        .await;
+    dispatch_channel_update_with_visibility(
+        state,
+        &guild_id,
+        channel_id,
+        old_sessions.clone(),
+        &updated,
+    )
+    .await;
 
     for child in synced_children {
-        permission_service::dispatch_channel_with_ctx(
+        dispatch_channel_update_with_visibility(
             state,
             &guild_id,
             &child.base.id,
-            None,
-            events::CHANNEL_UPDATE,
+            old_sessions.clone(),
             &child,
         )
         .await;
@@ -209,7 +219,19 @@ pub async fn delete_permission_overwrite(
     let is_owner_or_admin =
         user_id == owner_id || actor_perms.contains(PermissionFlags::ADMINISTRATOR);
 
+    let old_sessions = permission_service::filter_sessions_for_channel_with_ctx(
+        state,
+        &current.guild_id,
+        channel_id,
+        perm_ctx.as_ref(),
+    )
+    .await;
+
     let mut tx = state.db.begin().await?;
+    let _: Option<(String,)> = sqlx::query_as("SELECT id FROM channels WHERE id = ? FOR UPDATE")
+        .bind(channel_id)
+        .fetch_optional(&mut *tx)
+        .await?;
     let old_overwrites = queries::fetch_channel_overwrites(&mut *tx, channel_id).await?;
 
     let Some(target_ow) = old_overwrites.iter().find(|o| o.id == overwrite_id) else {
@@ -218,13 +240,16 @@ pub async fn delete_permission_overwrite(
     };
 
     let thread_mask = PermissionFlags::THREAD_GATED_BITS.bits();
-    let cleared_deny = if can_write_thread_perms {
-        target_ow.deny
+    let (cleared_allow, cleared_deny) = if can_write_thread_perms {
+        (target_ow.allow, target_ow.deny)
     } else {
-        target_ow.deny & !thread_mask
+        (
+            target_ow.allow & !thread_mask,
+            target_ow.deny & !thread_mask,
+        )
     };
 
-    if !is_owner_or_admin && (cleared_deny & !actor_perms.bits()) != 0 {
+    if !is_owner_or_admin && ((cleared_allow | cleared_deny) & !actor_perms.bits()) != 0 {
         return Err(AppError::missing_permissions());
     }
 
@@ -251,14 +276,6 @@ pub async fn delete_permission_overwrite(
             }
         })
         .collect();
-
-    let old_sessions = permission_service::filter_sessions_for_channel_with_ctx(
-        state,
-        &current.guild_id,
-        channel_id,
-        perm_ctx.as_ref(),
-    )
-    .await;
 
     if let Some(ref kept) = retained_ow {
         sqlx::query(
@@ -303,16 +320,21 @@ pub async fn delete_permission_overwrite(
 
     let guild_id = current.guild_id.clone();
     let updated = ChannelResponse::from_row(current, new_overwrites, tags);
-    dispatch_channel_update_with_visibility(state, &guild_id, channel_id, old_sessions, &updated)
-        .await;
+    dispatch_channel_update_with_visibility(
+        state,
+        &guild_id,
+        channel_id,
+        old_sessions.clone(),
+        &updated,
+    )
+    .await;
 
     for child in synced_children {
-        permission_service::dispatch_channel_with_ctx(
+        dispatch_channel_update_with_visibility(
             state,
             &guild_id,
             &child.base.id,
-            None,
-            events::CHANNEL_UPDATE,
+            old_sessions.clone(),
             &child,
         )
         .await;
@@ -473,17 +495,18 @@ pub(super) async fn replace_channel_overwrites(
         .execute(&mut **tx)
         .await?;
 
-    for ow in overwrites {
-        sqlx::query(
-            "INSERT INTO channel_permission_overwrites (type, channel_id, target_id, allow, deny) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(ow.kind)
-        .bind(channel_id)
-        .bind(&ow.id)
-        .bind(ow.allow)
-        .bind(ow.deny)
-        .execute(&mut **tx)
-        .await?;
+    for chunk in overwrites.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::<MySql>::new(
+            "INSERT INTO channel_permission_overwrites (type, channel_id, target_id, allow, deny) ",
+        );
+        qb.push_values(chunk, |mut b, ow| {
+            b.push_bind(ow.kind)
+                .push_bind(channel_id)
+                .push_bind(&ow.id)
+                .push_bind(ow.allow)
+                .push_bind(ow.deny);
+        });
+        qb.build().execute(&mut **tx).await?;
     }
 
     Ok(())
@@ -510,10 +533,10 @@ pub(super) async fn validate_and_normalize_overwrites(
         .map(|ows| ows.iter().map(|o| (o.id.as_str(), o)).collect())
         .unwrap_or_default();
     let thread_mask = PermissionFlags::THREAD_GATED_BITS.bits();
+    let non_admin_mask = !PermissionFlags::ADMINISTRATOR.bits();
 
-    let mut deduped: Vec<PermissionOverwrite> = Vec::with_capacity(inputs.len());
-    let mut index_by_id: HashMap<String, usize> = HashMap::with_capacity(inputs.len());
-
+    let mut role_ids: Vec<&str> = Vec::new();
+    let mut member_ids: Vec<&str> = Vec::new();
     for input in inputs {
         if input.kind != OverwriteType::Role as u32 && input.kind != OverwriteType::Member as u32 {
             return Err(AppError::validation(
@@ -523,22 +546,61 @@ pub(super) async fn validate_and_normalize_overwrites(
             ));
         }
         validate_snowflake("permission_overwrites", &input.id)?;
-
-        let exists: Option<(i32,)> = if input.kind == OverwriteType::Role as u32 {
-            sqlx::query_as("SELECT 1 FROM roles WHERE id = ? AND guild_id = ? LIMIT 1")
-                .bind(&input.id)
-                .bind(guild_id)
-                .fetch_optional(&mut **tx)
-                .await?
+        if input.kind == OverwriteType::Role as u32 {
+            role_ids.push(input.id.as_str());
         } else {
-            sqlx::query_as("SELECT 1 FROM guild_members WHERE user_id = ? AND guild_id = ? LIMIT 1")
-                .bind(&input.id)
-                .bind(guild_id)
-                .fetch_optional(&mut **tx)
-                .await?
-        };
+            member_ids.push(input.id.as_str());
+        }
+    }
 
-        if exists.is_none() {
+    let mut valid_roles: HashSet<String> = HashSet::new();
+    if !role_ids.is_empty() {
+        role_ids.sort_unstable();
+        role_ids.dedup();
+        for chunk in role_ids.chunks(500) {
+            let mut qb = sqlx::QueryBuilder::<MySql>::new("SELECT id FROM roles WHERE guild_id = ");
+            qb.push_bind(guild_id);
+            qb.push(" AND id IN (");
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(*id);
+            }
+            qb.push(")");
+            let found: Vec<String> = qb.build_query_scalar().fetch_all(&mut **tx).await?;
+            valid_roles.extend(found);
+        }
+    }
+
+    let mut valid_members: HashSet<String> = HashSet::new();
+    if !member_ids.is_empty() {
+        member_ids.sort_unstable();
+        member_ids.dedup();
+        for chunk in member_ids.chunks(500) {
+            let mut qb = sqlx::QueryBuilder::<MySql>::new(
+                "SELECT user_id FROM guild_members WHERE guild_id = ",
+            );
+            qb.push_bind(guild_id);
+            qb.push(" AND user_id IN (");
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(*id);
+            }
+            qb.push(")");
+            let found: Vec<String> = qb.build_query_scalar().fetch_all(&mut **tx).await?;
+            valid_members.extend(found);
+        }
+    }
+
+    let mut deduped: Vec<PermissionOverwrite> = Vec::with_capacity(inputs.len());
+    let mut index_by_id: HashMap<String, usize> = HashMap::with_capacity(inputs.len());
+
+    for input in inputs {
+        let target_valid = if input.kind == OverwriteType::Role as u32 {
+            valid_roles.contains(input.id.as_str())
+        } else {
+            valid_members.contains(input.id.as_str())
+        };
+        if !target_valid {
             return Err(AppError::validation(
                 "permission_overwrites",
                 ValidationCode::InvalidFormat,
@@ -546,8 +608,10 @@ pub(super) async fn validate_and_normalize_overwrites(
             ));
         }
 
-        let req_allow = PermissionFlags::from_bits_truncate(input.allow.unwrap_or(0)).bits();
-        let req_deny = PermissionFlags::from_bits_truncate(input.deny.unwrap_or(0)).bits();
+        let req_allow =
+            PermissionFlags::from_bits_truncate(input.allow.unwrap_or(0)).bits() & non_admin_mask;
+        let req_deny =
+            PermissionFlags::from_bits_truncate(input.deny.unwrap_or(0)).bits() & non_admin_mask;
         let (allow, deny) = if can_write_thread_perms {
             (req_allow, req_deny)
         } else {
@@ -591,23 +655,21 @@ pub(super) fn check_overwrite_delta_permissions(
         old_overwrites.iter().map(|o| (o.id.as_str(), o)).collect();
     let new_by_id: HashMap<&str, &PermissionOverwrite> =
         new_overwrites.iter().map(|o| (o.id.as_str(), o)).collect();
+    let forbidden = !actor_perms.bits();
 
     for ow in new_overwrites {
-        let prev_allow = old_by_id.get(ow.id.as_str()).map_or(0, |prev| prev.allow);
-        let added_allows = ow.allow & !prev_allow;
-        if (added_allows & !actor_perms.bits()) != 0 {
+        let (prev_allow, prev_deny) = old_by_id
+            .get(ow.id.as_str())
+            .map_or((0, 0), |prev| (prev.allow, prev.deny));
+        let changed_bits = (ow.allow ^ prev_allow) | (ow.deny ^ prev_deny);
+        if (changed_bits & forbidden) != 0 {
             return Err(AppError::missing_permissions());
-        }
-        if let Some(prev) = old_by_id.get(ow.id.as_str()) {
-            let cleared_denies = prev.deny & !ow.deny;
-            if (cleared_denies & !actor_perms.bits()) != 0 {
-                return Err(AppError::missing_permissions());
-            }
         }
     }
 
     for prev in old_overwrites {
-        if !new_by_id.contains_key(prev.id.as_str()) && (prev.deny & !actor_perms.bits()) != 0 {
+        if !new_by_id.contains_key(prev.id.as_str()) && ((prev.allow | prev.deny) & forbidden) != 0
+        {
             return Err(AppError::missing_permissions());
         }
     }
@@ -641,7 +703,16 @@ pub(super) async fn propagate_category_overwrites(
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut tags_by_ch = fetch_guild_forum_tags(&mut **tx, guild_id).await?;
+    if children.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let has_forum_child = children.iter().any(|c| ChannelType::is_forum_like(c.kind));
+    let mut tags_by_ch = if has_forum_child {
+        fetch_guild_forum_tags(&mut **tx, guild_id).await?
+    } else {
+        HashMap::new()
+    };
     let mut synced = Vec::new();
     for child in children {
         let child_ows = queries::fetch_channel_overwrites(&mut **tx, &child.id).await?;
@@ -658,16 +729,29 @@ pub(super) async fn propagate_category_overwrites(
     Ok(synced)
 }
 
+#[derive(serde::Serialize)]
+struct MinimalChannelDeletePayload<'a> {
+    id: &'a str,
+    guild_id: &'a str,
+    #[serde(rename = "type")]
+    kind: u32,
+}
+
 pub(super) async fn dispatch_channel_update_with_visibility(
     state: &AppState,
     guild_id: &str,
     channel_id: &str,
-    old_sessions: Vec<Arc<GatewaySession>>,
+    mut old_sessions: Vec<Arc<GatewaySession>>,
     updated: &ChannelResponse,
 ) {
-    let new_sessions =
+    let mut new_sessions =
         permission_service::filter_sessions_for_channel_with_ctx(state, guild_id, channel_id, None)
             .await;
+
+    if ChannelType::requires_channel_threads_capability(updated.base.kind) {
+        old_sessions.retain(|s| s.has_channel_threads());
+        new_sessions.retain(|s| s.has_channel_threads());
+    }
 
     let old_ids: HashSet<String> = old_sessions.iter().map(|s| s.id.clone()).collect();
     let new_ids: HashSet<String> = new_sessions.iter().map(|s| s.id.clone()).collect();
@@ -688,7 +772,15 @@ pub(super) async fn dispatch_channel_update_with_visibility(
 
     state.dispatch_to_sessions(&update_targets, events::CHANNEL_UPDATE, updated);
     state.dispatch_to_sessions(&create_targets, events::CHANNEL_CREATE, updated);
-    state.dispatch_to_sessions(&delete_targets, events::CHANNEL_DELETE, updated);
+    state.dispatch_to_sessions(
+        &delete_targets,
+        events::CHANNEL_DELETE,
+        &MinimalChannelDeletePayload {
+            id: &updated.base.id,
+            guild_id,
+            kind: updated.base.kind,
+        },
+    );
 }
 
 #[cfg(test)]
@@ -740,6 +832,36 @@ mod tests {
             allow: existing.allow,
             deny: 0,
         };
-        assert!(check_overwrite_delta_permissions(actor, &[existing], &[cleared_deny]).is_err());
+        assert!(
+            check_overwrite_delta_permissions(
+                actor,
+                std::slice::from_ref(&existing),
+                &[cleared_deny]
+            )
+            .is_err()
+        );
+
+        let added_deny = PermissionOverwrite {
+            id: "r_mod".to_string(),
+            kind: OverwriteType::Role as u32,
+            allow: 0,
+            deny: PermissionFlags::MANAGE_MESSAGES.bits(),
+        };
+        assert!(
+            check_overwrite_delta_permissions(
+                actor,
+                std::slice::from_ref(&existing),
+                &[existing.clone(), added_deny]
+            )
+            .is_err()
+        );
+
+        let cleared_allow = PermissionOverwrite {
+            id: "r_admin".to_string(),
+            kind: OverwriteType::Role as u32,
+            allow: PermissionFlags::VIEW_CHANNEL.bits(),
+            deny: existing.deny,
+        };
+        assert!(check_overwrite_delta_permissions(actor, &[existing], &[cleared_allow]).is_err());
     }
 }

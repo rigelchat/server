@@ -24,6 +24,7 @@ pub(crate) fn test_config(cors_allowed_origins: Vec<String>) -> AppConfig {
         public_http_url: "http://127.0.0.1:3000".to_string(),
         public_ws_url: "ws://127.0.0.1:3000".to_string(),
         cors_allowed_origins,
+        trusted_proxies: vec![],
         database_url: "mysql://rigel:rigel@127.0.0.1:3306/rigel".to_string(),
         db_max_connections: 1,
         auth_secret: "test_secret_with_at_least_32_characters_for_hmac".to_string(),
@@ -54,6 +55,7 @@ pub(crate) async fn spawn_test_server_with_settings(
         metrics: ServerMetrics::new(),
         db,
         hub: GatewayHub::new(),
+        caches: rigel_server::cache::RuntimeCaches::default(),
     };
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -63,7 +65,11 @@ pub(crate) async fn spawn_test_server_with_settings(
     let app = build_app(state);
 
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
     });
 
     (format!("http://{addr}"), store)

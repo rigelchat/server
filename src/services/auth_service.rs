@@ -1,8 +1,9 @@
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use chrono::Utc;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -27,12 +28,29 @@ static DUMMY_PASSWORD_HASH: LazyLock<String> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
-static ARGON2_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| {
+const ARGON2_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+static ARGON2_SEMAPHORE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
     let permits = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 16))
         .unwrap_or(4);
-    Semaphore::new(permits)
+    Arc::new(Semaphore::new(permits))
 });
+
+async fn acquire_argon2_permit() -> Result<OwnedSemaphorePermit, AppError> {
+    match tokio::time::timeout(
+        ARGON2_ACQUIRE_TIMEOUT,
+        Arc::clone(&ARGON2_SEMAPHORE).acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(e)) => Err(AppError::internal(format!("Argon2 semaphore closed: {e}"))),
+        Err(_) => Err(AppError::service_unavailable(
+            "Authentication service is temporarily busy. Please try again.",
+        )),
+    }
+}
 
 fn normalize_login_identifier(raw: &str, login_mode: LoginMode) -> String {
     let trimmed = raw.trim();
@@ -53,7 +71,10 @@ fn normalize_login_identifier(raw: &str, login_mode: LoginMode) -> String {
 
 pub fn validate_password(password: &str) -> Result<(), AppError> {
     let len = password.chars().count();
-    if !(MIN_PASSWORD_LENGTH..=MAX_PASSWORD_LENGTH).contains(&len) {
+    if !(MIN_PASSWORD_LENGTH..=MAX_PASSWORD_LENGTH).contains(&len)
+        || password.len() > MAX_PASSWORD_LENGTH * 4
+        || password.trim().is_empty()
+    {
         return Err(AppError::validation(
             "password",
             ValidationCode::PasswordLengthInvalid,
@@ -134,7 +155,51 @@ pub fn suggest_username_from_display(global_name: &str) -> String {
     }
 }
 
+fn spawn_session_touch(db: sqlx::MySqlPool, session_id: String, user_id: String, now_ms: u64) {
+    tokio::spawn(async move {
+        let _ =
+            sqlx::query("UPDATE user_sessions SET last_used_at = ? WHERE id = ? AND user_id = ?")
+                .bind(now_ms)
+                .bind(&session_id)
+                .bind(&user_id)
+                .execute(&db)
+                .await;
+    });
+}
+
 pub async fn is_session_active(
+    state: &AppState,
+    session_id: &str,
+    user_id: &str,
+) -> Result<Option<bool>, AppError> {
+    if let Some((is_bot, last_active_ms)) = state.caches.sessions.get(session_id, user_id) {
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let elapsed = now_ms.saturating_sub(last_active_ms);
+        if elapsed > SESSION_TTL_MS {
+            state.caches.sessions.invalidate_session(session_id);
+            let _ = sqlx::query("DELETE FROM user_sessions WHERE id = ? AND user_id = ?")
+                .bind(session_id)
+                .bind(user_id)
+                .execute(&state.db)
+                .await;
+            return Ok(None);
+        }
+        if elapsed > SESSION_TOUCH_INTERVAL_MS {
+            state.caches.sessions.mark_touched(session_id, now_ms);
+            spawn_session_touch(
+                state.db.clone(),
+                session_id.to_string(),
+                user_id.to_string(),
+                now_ms,
+            );
+        }
+        return Ok(Some(is_bot));
+    }
+
+    is_session_active_fresh(state, session_id, user_id).await
+}
+
+pub async fn is_session_active_fresh(
     state: &AppState,
     session_id: &str,
     user_id: &str,
@@ -154,6 +219,7 @@ pub async fn is_session_active(
     .await?;
 
     let Some((created_at, last_used_at, is_bot)) = row else {
+        state.caches.sessions.invalidate_session(session_id);
         return Ok(None);
     };
 
@@ -162,6 +228,7 @@ pub async fn is_session_active(
     let elapsed = now_ms.saturating_sub(last_active_ms);
 
     if elapsed > SESSION_TTL_MS {
+        state.caches.sessions.invalidate_session(session_id);
         let _ = sqlx::query("DELETE FROM user_sessions WHERE id = ? AND user_id = ?")
             .bind(session_id)
             .bind(user_id)
@@ -170,15 +237,24 @@ pub async fn is_session_active(
         return Ok(None);
     }
 
-    if elapsed > SESSION_TOUCH_INTERVAL_MS {
-        let _ =
-            sqlx::query("UPDATE user_sessions SET last_used_at = ? WHERE id = ? AND user_id = ?")
-                .bind(now_ms)
-                .bind(session_id)
-                .bind(user_id)
-                .execute(&state.db)
-                .await;
-    }
+    let cached_active_ms = if elapsed > SESSION_TOUCH_INTERVAL_MS {
+        spawn_session_touch(
+            state.db.clone(),
+            session_id.to_string(),
+            user_id.to_string(),
+            now_ms,
+        );
+        now_ms
+    } else {
+        last_active_ms
+    };
+
+    state.caches.sessions.insert(
+        session_id.to_string(),
+        user_id.to_string(),
+        is_bot,
+        cached_active_ms,
+    );
 
     Ok(Some(is_bot))
 }
@@ -202,12 +278,16 @@ pub async fn logout(state: &AppState, user_id: &str, session_id: &str) -> Result
         .execute(&state.db)
         .await?;
 
+    state.caches.sessions.invalidate_session(session_id);
     state.hub.close_auth_session(user_id, session_id);
     Ok(())
 }
 
 pub async fn login(state: &AppState, payload: LoginRequest) -> Result<LoginResponse, AppError> {
-    if payload.password.is_empty() || payload.password.len() > MAX_PASSWORD_LENGTH {
+    if payload.password.is_empty()
+        || payload.password.len() > MAX_PASSWORD_LENGTH * 4
+        || payload.password.chars().count() > MAX_PASSWORD_LENGTH
+    {
         return Err(AppError::validation(
             "login",
             ValidationCode::InvalidLoginOrPassword,
@@ -253,11 +333,9 @@ pub async fn login(state: &AppState, payload: LoginRequest) -> Result<LoginRespo
         Some(pair) => pair,
         None => {
             let password_owned = payload.password;
-            let _permit = ARGON2_SEMAPHORE
-                .acquire()
-                .await
-                .map_err(|e| AppError::internal(format!("Argon2 semaphore closed: {e}")))?;
+            let permit = acquire_argon2_permit().await?;
             let _ = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 if let Ok(parsed) = PasswordHash::new(&DUMMY_PASSWORD_HASH) {
                     let _ = Argon2::default().verify_password(password_owned.as_bytes(), &parsed);
                 }
@@ -273,11 +351,9 @@ pub async fn login(state: &AppState, payload: LoginRequest) -> Result<LoginRespo
 
     let password_owned = payload.password;
     let valid = {
-        let _permit = ARGON2_SEMAPHORE
-            .acquire()
-            .await
-            .map_err(|e| AppError::internal(format!("Argon2 semaphore closed: {e}")))?;
+        let permit = acquire_argon2_permit().await?;
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             PasswordHash::new(&hash_owned)
                 .map(|parsed| {
                     Argon2::default()
@@ -436,11 +512,9 @@ pub async fn register(
 
     let password_owned = password.to_string();
     let password_hash = {
-        let _permit = ARGON2_SEMAPHORE
-            .acquire()
-            .await
-            .map_err(|e| AppError::internal(format!("Argon2 semaphore closed: {e}")))?;
+        let permit = acquire_argon2_permit().await?;
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             Argon2::default()
                 .hash_password(password_owned.as_bytes())
                 .map(|h| h.to_string())
