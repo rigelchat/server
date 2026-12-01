@@ -1,7 +1,8 @@
 use serde::Deserialize;
 
 use crate::models::serde_helpers::{
-    deserialize_double_option, deserialize_opt_string_or_int, deserialize_opt_u64_string_or_int,
+    TimestampInput, deserialize_double_option, deserialize_opt_string_or_int,
+    deserialize_opt_u64_string_or_int, deserialize_opt_vec_string_or_int,
     deserialize_string_or_int, deserialize_template_overwrite_type,
 };
 
@@ -112,6 +113,8 @@ pub struct ListGuildsQuery {
 pub struct UpdateCurrentMemberRequest {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub nick: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub communication_disabled_until: Option<Option<TimestampInput>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,10 +122,48 @@ pub struct UpdateGuildMemberRequest {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub nick: Option<Option<String>>,
     pub roles: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub communication_disabled_until: Option<Option<TimestampInput>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub timeout_reason: Option<Option<String>>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ListMembersQuery {
     pub limit: Option<u32>,
     pub after: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum MemberSearchSortBy {
+    #[default]
+    JoinedAt,
+    Relevance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SortOrder {
+    Asc,
+    #[default]
+    Desc,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct GuildMemberSearchRequest {
+    pub query: Option<String>,
+    pub limit: Option<u32>,
+    pub offset: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_opt_vec_string_or_int")]
+    pub role_ids: Option<Vec<String>>,
+    pub joined_at_gte: Option<i64>,
+    pub joined_at_lte: Option<i64>,
+    pub join_source_type: Option<Vec<u8>>,
+    pub source_invite_code: Option<Vec<String>>,
+    pub is_bot: Option<bool>,
+    pub user_created_at_gte: Option<i64>,
+    pub user_created_at_lte: Option<i64>,
+    pub sort_by: Option<MemberSearchSortBy>,
+    pub sort_order: Option<SortOrder>,
 }

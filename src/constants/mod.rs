@@ -1,3 +1,4 @@
+pub mod audit_log;
 pub mod channel;
 pub mod flags;
 pub mod gateway;

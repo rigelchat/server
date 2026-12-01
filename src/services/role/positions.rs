@@ -1,22 +1,25 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::AppState;
+use crate::constants::audit_log::AuditLogActionType;
 use crate::constants::flags::PermissionFlags;
 use crate::constants::gateway::events;
 use crate::constants::limits::MAX_GUILD_ROLES;
 use crate::error::{AppError, ValidationCode};
+use crate::models::audit_log::AuditLogOptions;
 use crate::models::gateway::events::GuildRoleBulkEvent;
 use crate::models::rest::roles::{RoleHoistPositionUpdate, RolePositionUpdate};
 use crate::models::role::{Role, RoleRow};
-use crate::services::permission_service;
+use crate::services::{audit_log_service, permission_service};
 
-use super::crud::highest_member_role_position;
+use super::crud::{highest_member_role_position, role_audit_snapshot};
 
 pub async fn modify_role_positions(
     state: &AppState,
     guild_id: &str,
     user_id: &str,
     payload: Vec<RolePositionUpdate>,
+    audit_reason: Option<&str>,
 ) -> Result<(), AppError> {
     let actor_perms =
         permission_service::compute_guild_permissions(state, guild_id, user_id).await?;
@@ -86,6 +89,12 @@ pub async fn modify_role_positions(
         }
     }
 
+    let old_by_id: HashMap<String, Role> = rows
+        .iter()
+        .cloned()
+        .map(|r| (r.id.clone(), Role::from(r)))
+        .collect();
+
     let (updates, final_roles) =
         compute_reordered_positions(&rows, &payload, is_owner, highest_pos);
     if updates.is_empty() {
@@ -117,6 +126,34 @@ pub async fn modify_role_positions(
 
     crate::gateway::handlers::lazy_request::refresh_guild_member_lists(state, guild_id).await;
 
+    for next_role in &final_roles {
+        if let Some(old_role) = old_by_id.get(&next_role.id)
+            && old_role.position != next_role.position
+        {
+            let prev_snap = role_audit_snapshot(old_role);
+            let next_snap = role_audit_snapshot(next_role);
+            audit_log_service::record_best_effort(
+                state,
+                audit_log_service::RecordAuditLog {
+                    guild_id,
+                    actor_id: user_id,
+                    action: AuditLogActionType::RoleUpdate,
+                    target_id: Some(&next_role.id),
+                    reason: audit_reason,
+                    options: AuditLogOptions {
+                        role_name: Some(next_role.name.clone()),
+                        ..Default::default()
+                    },
+                    changes: audit_log_service::compute_snapshot_changes(
+                        Some(&prev_snap),
+                        Some(&next_snap),
+                    ),
+                },
+            )
+            .await;
+        }
+    }
+
     Ok(())
 }
 
@@ -125,6 +162,7 @@ pub async fn modify_role_hoist_positions(
     guild_id: &str,
     user_id: &str,
     payload: Vec<RoleHoistPositionUpdate>,
+    audit_reason: Option<&str>,
 ) -> Result<(), AppError> {
     let actor_perms =
         permission_service::compute_guild_permissions(state, guild_id, user_id).await?;
@@ -222,6 +260,31 @@ pub async fn modify_role_hoist_positions(
             )
             .await;
         crate::gateway::handlers::lazy_request::refresh_guild_member_lists(state, guild_id).await;
+        for next_role in &changed_roles {
+            if let Some(orig) = by_id.get(&next_role.id) {
+                let prev_snap = role_audit_snapshot(&Role::from(orig.clone()));
+                let next_snap = role_audit_snapshot(next_role);
+                audit_log_service::record_best_effort(
+                    state,
+                    audit_log_service::RecordAuditLog {
+                        guild_id,
+                        actor_id: user_id,
+                        action: AuditLogActionType::RoleUpdate,
+                        target_id: Some(&next_role.id),
+                        reason: audit_reason,
+                        options: AuditLogOptions {
+                            role_name: Some(next_role.name.clone()),
+                            ..Default::default()
+                        },
+                        changes: audit_log_service::compute_snapshot_changes(
+                            Some(&prev_snap),
+                            Some(&next_snap),
+                        ),
+                    },
+                )
+                .await;
+            }
+        }
     }
 
     Ok(())
@@ -231,6 +294,7 @@ pub async fn reset_role_hoist_positions(
     state: &AppState,
     guild_id: &str,
     user_id: &str,
+    audit_reason: Option<&str>,
 ) -> Result<(), AppError> {
     let actor_perms =
         permission_service::compute_guild_permissions(state, guild_id, user_id).await?;
@@ -262,6 +326,7 @@ pub async fn reset_role_hoist_positions(
 
     tx.commit().await?;
 
+    let old_roles: Vec<Role> = rows.iter().cloned().map(Role::from).collect();
     let cleared: Vec<Role> = rows
         .into_iter()
         .map(|mut r| {
@@ -281,6 +346,30 @@ pub async fn reset_role_hoist_positions(
         )
         .await;
     crate::gateway::handlers::lazy_request::refresh_guild_member_lists(state, guild_id).await;
+
+    for (old_role, next_role) in old_roles.iter().zip(cleared.iter()) {
+        let prev_snap = role_audit_snapshot(old_role);
+        let next_snap = role_audit_snapshot(next_role);
+        audit_log_service::record_best_effort(
+            state,
+            audit_log_service::RecordAuditLog {
+                guild_id,
+                actor_id: user_id,
+                action: AuditLogActionType::RoleUpdate,
+                target_id: Some(&next_role.id),
+                reason: audit_reason,
+                options: AuditLogOptions {
+                    role_name: Some(next_role.name.clone()),
+                    ..Default::default()
+                },
+                changes: audit_log_service::compute_snapshot_changes(
+                    Some(&prev_snap),
+                    Some(&next_snap),
+                ),
+            },
+        )
+        .await;
+    }
 
     Ok(())
 }

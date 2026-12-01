@@ -1,22 +1,25 @@
 use std::collections::HashSet;
 
 use chrono::Utc;
+use serde_json::{Value, json};
 use sqlx::{MySql, QueryBuilder};
 
 use crate::AppState;
+use crate::constants::audit_log::AuditLogActionType;
 use crate::constants::channel::{ChannelType, DEFAULT_AUTO_ARCHIVE_DURATION};
 use crate::constants::flags::{ChannelFlags, MessageFlags, PermissionFlags, ThreadMemberFlags};
 use crate::constants::gateway::events;
 use crate::constants::limits::MAX_MESSAGE_LENGTH;
 use crate::constants::message::MessageType;
 use crate::error::{AppError, ValidationCode};
+use crate::models::audit_log::AuditLogOptions;
 use crate::models::gateway::events::{GatewayMessageEvent, ThreadCreateEvent, ThreadDeleteEvent};
 use crate::models::guild_member::GuildMemberFields;
 use crate::models::message::{Message, MessageRow};
 use crate::models::rest::channels::UpdateChannelRequest;
 use crate::models::rest::threads::{StartThreadFromMessageRequest, StartThreadRequest};
 use crate::models::thread::{ForumPostResponse, StartThreadResponse, ThreadResponse, ThreadRow};
-use crate::services::{permission_service, queries, user};
+use crate::services::{audit_log_service, permission_service, queries, user};
 use crate::utils::snowflake::DISCORD_SNOWFLAKE;
 
 use super::helpers::{
@@ -30,8 +33,8 @@ async fn fetch_message_member_fields(
     guild_id: &str,
     user_id: &str,
 ) -> Option<GuildMemberFields> {
-    let row: Option<(Option<String>, u64)> = sqlx::query_as(
-        "SELECT nick, joined_at FROM guild_members WHERE guild_id = ? AND user_id = ?",
+    let row: Option<(Option<String>, u64, Option<u64>)> = sqlx::query_as(
+        "SELECT nick, joined_at, communication_disabled_until FROM guild_members WHERE guild_id = ? AND user_id = ?",
     )
     .bind(guild_id)
     .bind(user_id)
@@ -40,11 +43,16 @@ async fn fetch_message_member_fields(
     .ok()
     .flatten();
 
-    let (nick, joined_at) = row?;
+    let (nick, joined_at, communication_disabled_until) = row?;
     let roles = queries::fetch_member_roles(&state.db, guild_id, user_id)
         .await
         .unwrap_or_default();
-    Some(GuildMemberFields::new(nick, roles, joined_at))
+    Some(GuildMemberFields::new(
+        nick,
+        roles,
+        joined_at,
+        communication_disabled_until,
+    ))
 }
 
 pub async fn get_thread(
@@ -65,6 +73,7 @@ pub async fn get_thread(
     hydrate_thread(&mut conn, row, user_id, true).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn start_thread_from_message(
     state: &AppState,
     channel_id: &str,
@@ -73,6 +82,7 @@ pub async fn start_thread_from_message(
     can_use_threads: bool,
     is_bot: bool,
     payload: StartThreadFromMessageRequest,
+    audit_reason: Option<&str>,
 ) -> Result<ThreadResponse, AppError> {
     if !can_use_threads {
         return Err(AppError::not_found());
@@ -112,6 +122,9 @@ pub async fn start_thread_from_message(
             | PermissionFlags::READ_MESSAGE_HISTORY,
     )
     .await?;
+
+    crate::services::member_service::ensure_not_timed_out(state, &guild_id, user_id, parent_perms)
+        .await?;
 
     let rate_limit_per_user =
         validate_thread_rate_limit(payload.rate_limit_per_user.unwrap_or(default_rate_limit))?;
@@ -350,6 +363,25 @@ pub async fn start_thread_from_message(
         .await;
     }
 
+    let snap = thread_response_audit_snapshot(&thread, false);
+    audit_log_service::record_best_effort(
+        state,
+        audit_log_service::RecordAuditLog {
+            guild_id: &guild_id,
+            actor_id: user_id,
+            action: AuditLogActionType::ThreadCreate,
+            target_id: Some(&thread.id),
+            reason: audit_reason,
+            options: AuditLogOptions {
+                kind: Some(thread.kind),
+                thread_scoped: Some(true),
+                ..Default::default()
+            },
+            changes: audit_log_service::compute_snapshot_changes(None, Some(&snap)),
+        },
+    )
+    .await;
+
     Ok(thread)
 }
 
@@ -360,6 +392,7 @@ pub async fn start_thread(
     can_use_threads: bool,
     is_bot: bool,
     payload: StartThreadRequest,
+    audit_reason: Option<&str>,
 ) -> Result<StartThreadResponse, AppError> {
     if !can_use_threads {
         return Err(AppError::not_found());
@@ -428,6 +461,9 @@ pub async fn start_thread(
             user_id,
             required_perm,
         )
+        .await?;
+
+    crate::services::member_service::ensure_not_timed_out(state, &guild_id, user_id, parent_perms)
         .await?;
 
     let is_moderator = parent_perms.contains(PermissionFlags::MANAGE_THREADS);
@@ -707,6 +743,25 @@ pub async fn start_thread(
         .await;
     }
 
+    let snap = thread_response_audit_snapshot(&thread, is_forum_like);
+    audit_log_service::record_best_effort(
+        state,
+        audit_log_service::RecordAuditLog {
+            guild_id: &guild_id,
+            actor_id: user_id,
+            action: AuditLogActionType::ThreadCreate,
+            target_id: Some(&thread.id),
+            reason: audit_reason,
+            options: AuditLogOptions {
+                kind: Some(thread.kind),
+                thread_scoped: Some(true),
+                ..Default::default()
+            },
+            changes: audit_log_service::compute_snapshot_changes(None, Some(&snap)),
+        },
+    )
+    .await;
+
     if let Some((content, msg_flags, resolved)) = first_msg_data {
         let author = match state.hub.get_cached_partial_user(user_id) {
             Some(u) => u,
@@ -736,8 +791,8 @@ pub async fn start_thread(
         };
         let member = match member_roles {
             Some(roles) => {
-                let row: Option<(Option<String>, u64)> = sqlx::query_as(
-                    "SELECT nick, joined_at FROM guild_members WHERE guild_id = ? AND user_id = ?",
+                let row: Option<(Option<String>, u64, Option<u64>)> = sqlx::query_as(
+                    "SELECT nick, joined_at, communication_disabled_until FROM guild_members WHERE guild_id = ? AND user_id = ?",
                 )
                 .bind(&guild_id)
                 .bind(user_id)
@@ -745,7 +800,9 @@ pub async fn start_thread(
                 .await
                 .ok()
                 .flatten();
-                row.map(|(nick, joined_at)| GuildMemberFields::new(nick, roles, joined_at))
+                row.map(|(nick, joined_at, until)| {
+                    GuildMemberFields::new(nick, roles, joined_at, until)
+                })
             }
             None => fetch_message_member_fields(state, &guild_id, user_id).await,
         };
@@ -857,6 +914,7 @@ pub async fn update_thread(
     thread_id: &str,
     user_id: &str,
     payload: UpdateChannelRequest,
+    audit_reason: Option<&str>,
 ) -> Result<ThreadResponse, AppError> {
     let mut tx = state.db.begin().await?;
     let sql = format!(
@@ -902,6 +960,14 @@ pub async fn update_thread(
     if req_archived == Some(false) && !is_member && !is_moderator {
         return Err(AppError::missing_permissions());
     }
+
+    crate::services::member_service::ensure_not_timed_out_conn(
+        &mut tx,
+        &current.guild_id,
+        user_id,
+        parent_perms,
+    )
+    .await?;
 
     let mut ch_qb = QueryBuilder::<MySql>::new("UPDATE channels SET ");
     let mut ch_sep = ch_qb.separated(", ");
@@ -1013,6 +1079,7 @@ pub async fn update_thread(
     }
 
     let mut tags_changed = false;
+    let mut prev_applied_tags: Option<Vec<String>> = None;
     if is_forum_post && let Some(ref tag_inputs) = payload.applied_tags {
         let (parent_flags,): (u32,) = sqlx::query_as("SELECT flags FROM channels WHERE id = ?")
             .bind(&current.parent_id)
@@ -1039,6 +1106,7 @@ pub async fn update_thread(
             sync_thread_applied_tags(&mut tx, thread_id, &next_tags).await?;
             tags_changed = true;
         }
+        prev_applied_tags = Some(current_tags);
     }
 
     if has_ch_updates {
@@ -1071,6 +1139,30 @@ pub async fn update_thread(
             &broadcast,
         )
         .await;
+
+        let prev_snap = thread_row_audit_snapshot(&current, prev_applied_tags.as_deref());
+        let next_snap = thread_response_audit_snapshot(&updated, prev_applied_tags.is_some());
+        let changes =
+            audit_log_service::compute_snapshot_changes(Some(&prev_snap), Some(&next_snap));
+        if !changes.is_empty() {
+            audit_log_service::record_best_effort(
+                state,
+                audit_log_service::RecordAuditLog {
+                    guild_id: &current.guild_id,
+                    actor_id: user_id,
+                    action: AuditLogActionType::ThreadUpdate,
+                    target_id: Some(thread_id),
+                    reason: audit_reason,
+                    options: AuditLogOptions {
+                        kind: Some(updated.kind),
+                        thread_scoped: Some(true),
+                        ..Default::default()
+                    },
+                    changes,
+                },
+            )
+            .await;
+        }
     }
 
     Ok(updated)
@@ -1080,6 +1172,7 @@ pub async fn delete_thread(
     state: &AppState,
     thread_id: &str,
     user_id: &str,
+    audit_reason: Option<&str>,
 ) -> Result<(), AppError> {
     let mut conn = state.db.acquire().await?;
     let current = fetch_thread_row(&mut *conn, thread_id)
@@ -1090,6 +1183,24 @@ pub async fn delete_thread(
     if !parent_perms.contains(PermissionFlags::MANAGE_THREADS) {
         return Err(AppError::missing_permissions());
     }
+    crate::services::member_service::ensure_not_timed_out_conn(
+        &mut conn,
+        &current.guild_id,
+        user_id,
+        parent_perms,
+    )
+    .await?;
+    let prev_applied_tags = if ChannelType::is_forum_like(current.parent_kind) {
+        let tags: Vec<String> = sqlx::query_scalar(
+            "SELECT tag_id FROM thread_applied_tags WHERE thread_id = ? ORDER BY position ASC",
+        )
+        .bind(thread_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        Some(tags)
+    } else {
+        None
+    };
     drop(conn);
 
     let sessions = permission_service::filter_sessions_for_channel_with_ctx(
@@ -1139,5 +1250,92 @@ pub async fn delete_thread(
         },
     );
 
+    let snap = thread_row_audit_snapshot(&current, prev_applied_tags.as_deref());
+    audit_log_service::record_best_effort(
+        state,
+        audit_log_service::RecordAuditLog {
+            guild_id: &current.guild_id,
+            actor_id: user_id,
+            action: AuditLogActionType::ThreadDelete,
+            target_id: Some(thread_id),
+            reason: audit_reason,
+            options: AuditLogOptions {
+                kind: Some(current.kind),
+                thread_scoped: Some(true),
+                ..Default::default()
+            },
+            changes: audit_log_service::compute_snapshot_changes(Some(&snap), None),
+        },
+    )
+    .await;
+
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn thread_fields_snapshot(
+    name: &str,
+    kind: u32,
+    archived: bool,
+    locked: bool,
+    auto_archive_duration: u32,
+    rate_limit_per_user: u32,
+    flags: u32,
+    invitable: Option<bool>,
+    applied_tags: Option<&[String]>,
+) -> Vec<(&'static str, Value)> {
+    let mut fields = vec![
+        ("name", Value::String(name.to_string())),
+        ("type", json!(kind)),
+        ("archived", json!(archived)),
+        ("locked", json!(locked)),
+        ("auto_archive_duration", json!(auto_archive_duration)),
+        ("rate_limit_per_user", json!(rate_limit_per_user)),
+        ("flags", json!(flags)),
+    ];
+    if let Some(val) = invitable {
+        fields.push(("invitable", json!(val)));
+    }
+    if let Some(tags) = applied_tags {
+        fields.push(("applied_tags", json!(tags)));
+    }
+    fields
+}
+
+fn thread_response_audit_snapshot(
+    thread: &ThreadResponse,
+    include_applied_tags: bool,
+) -> Vec<(&'static str, Value)> {
+    thread_fields_snapshot(
+        &thread.name,
+        thread.kind,
+        thread.thread_metadata.archived,
+        thread.thread_metadata.locked,
+        thread.thread_metadata.auto_archive_duration,
+        thread.rate_limit_per_user,
+        thread.flags,
+        thread.thread_metadata.invitable,
+        include_applied_tags
+            .then_some(thread.applied_tags.as_deref())
+            .flatten(),
+    )
+}
+
+fn thread_row_audit_snapshot(
+    row: &ThreadRow,
+    applied_tags: Option<&[String]>,
+) -> Vec<(&'static str, Value)> {
+    let invitable =
+        (row.kind == ChannelType::PrivateThread as u32).then(|| row.invitable.unwrap_or(true));
+    thread_fields_snapshot(
+        &row.name,
+        row.kind,
+        row.archived,
+        row.locked,
+        row.auto_archive_duration,
+        row.rate_limit_per_user,
+        row.flags,
+        invitable,
+        applied_tags,
+    )
 }

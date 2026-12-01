@@ -28,7 +28,7 @@ use crate::gateway::session::GatewaySession;
 use crate::models::gateway::{
     GatewayPayload, GatewayQuery, HelloPayload, IdentifyPayload,
     events::RequestForumUnreadsPayload, lazy_request::LazyRequestPayload,
-    presence::PresenceUpdatePayload,
+    member_chunks::RequestGuildMembersCommand, presence::PresenceUpdatePayload,
 };
 
 pub async fn handler(
@@ -342,6 +342,14 @@ async fn process_gateway_message(text: &str, session_id: &str, state: &AppState)
                     error!(error = %err, "Failed to parse PRESENCE_UPDATE payload");
                     session.close(close_codes::DECODE_ERROR);
                 }
+            }
+        }
+        Opcode::RequestGuildMembers => {
+            let Some(d) = payload.d else {
+                return;
+            };
+            if let Some(cmd) = RequestGuildMembersCommand::parse(&d) {
+                handlers::member_chunks::handle(session_id, state, cmd).await;
             }
         }
         Opcode::LazyRequest => {

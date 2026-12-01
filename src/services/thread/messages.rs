@@ -143,16 +143,10 @@ pub async fn dispatch_thread_after_message(
     }
 
     if let Some((mut added_member, member_count)) = added_info {
-        let gm = sqlx::query_as::<_, GuildMemberUserRow>(
-            r#"
-            SELECT
-                gm.user_id, gm.joined_at, gm.nick,
-                u.username, u.discriminator, u.global_name, u.avatar, u.bot, u.public_flags
-            FROM guild_members gm
-            INNER JOIN users u ON u.id = gm.user_id
-            WHERE gm.guild_id = ? AND gm.user_id = ?
-            "#,
-        )
+        let gm = sqlx::query_as::<_, GuildMemberUserRow>(&format!(
+            "{} WHERE gm.guild_id = ? AND gm.user_id = ?",
+            GuildMemberUserRow::SELECT_FROM
+        ))
         .bind(&ctx.row.guild_id)
         .bind(user_id)
         .fetch_optional(&state.db)
@@ -213,13 +207,42 @@ pub async fn apply_thread_message_deleted(
     let is_forum_first_msg =
         ChannelType::is_forum_like(ctx.row.parent_kind) && deleted_message_id == ctx.row.id;
     if !is_forum_first_msg {
-        sqlx::query(
-            "UPDATE channel_threads SET message_count = IF(message_count > 0, message_count - 1, 0) WHERE channel_id = ?",
-        )
-        .bind(&ctx.row.id)
-        .execute(&mut **tx)
-        .await?;
+        decrement_thread_message_count(tx, &ctx.row.id, 1).await?;
     }
+    Ok(())
+}
+
+/// Decrements a thread's `message_count` after bulk-deleting messages, excluding the forum
+/// starter message when applicable.
+pub async fn apply_thread_messages_deleted(
+    tx: &mut sqlx::Transaction<'_, MySql>,
+    ctx: &ThreadMessageContext,
+    deleted_ids: &[String],
+) -> Result<(), AppError> {
+    let is_forum_like = ChannelType::is_forum_like(ctx.row.parent_kind);
+    let decrement = deleted_ids
+        .iter()
+        .filter(|id| !(is_forum_like && id.as_str() == ctx.row.id))
+        .count() as u32;
+    if decrement > 0 {
+        decrement_thread_message_count(tx, &ctx.row.id, decrement).await?;
+    }
+    Ok(())
+}
+
+async fn decrement_thread_message_count(
+    tx: &mut sqlx::Transaction<'_, MySql>,
+    thread_id: &str,
+    amount: u32,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE channel_threads SET message_count = IF(message_count > ?, message_count - ?, 0) WHERE channel_id = ?",
+    )
+    .bind(amount)
+    .bind(amount)
+    .bind(thread_id)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 

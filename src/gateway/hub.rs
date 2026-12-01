@@ -3,7 +3,10 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::constants::gateway::{
-    HEARTBEAT_TIMEOUT_MS, IDENTIFY_TIMEOUT_MS, REAPER_INTERVAL_SECS, close_codes,
+    HEARTBEAT_TIMEOUT_MS, IDENTIFY_TIMEOUT_MS, REAPER_INTERVAL_SECS,
+    REQUEST_GUILD_MEMBERS_ACCOUNT_MAX, REQUEST_GUILD_MEMBERS_ACCOUNT_WINDOW_MS,
+    REQUEST_GUILD_MEMBERS_BOT_FULL_LIST_COOLDOWN_MS, REQUEST_GUILD_MEMBERS_GUILD_MAX,
+    REQUEST_GUILD_MEMBERS_GUILD_WINDOW_MS, close_codes,
 };
 use crate::constants::user::PresenceStatus;
 use crate::gateway::session::GatewaySession;
@@ -77,6 +80,42 @@ pub struct UnregisteredSession {
     pub custom_status: Option<CustomStatus>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuildMemberRequestLimit {
+    Allowed,
+    GuildWindowExceeded,
+    BotFullListCooldown { retry_after_ms: u64 },
+}
+
+#[derive(Default)]
+struct RequestMembersRateState {
+    account_windows: HashMap<String, Vec<u64>>,
+    guild_windows: HashMap<String, Vec<u64>>,
+    bot_full_list_last_ms: HashMap<(String, String), u64>,
+}
+
+fn admit_rolling_window(
+    map: &mut HashMap<String, Vec<u64>>,
+    key: &str,
+    now_ms: u64,
+    window_ms: u64,
+    max_events: usize,
+) -> bool {
+    if map.len() >= 4096 {
+        map.retain(|_, stamps| {
+            stamps.retain(|&ts| now_ms.saturating_sub(ts) < window_ms);
+            !stamps.is_empty()
+        });
+    }
+    let stamps = map.entry(key.to_string()).or_default();
+    stamps.retain(|&ts| now_ms.saturating_sub(ts) < window_ms);
+    if stamps.len() >= max_events {
+        return false;
+    }
+    stamps.push(now_ms);
+    true
+}
+
 #[derive(Default)]
 struct HubInner {
     sessions: HashMap<String, Arc<GatewaySession>>,
@@ -84,6 +123,7 @@ struct HubInner {
     guild_sessions: HashMap<String, HashSet<String>>,
     user_profiles: HashMap<String, PartialUser>,
     user_custom_statuses: HashMap<String, Option<CustomStatus>>,
+    request_members_rates: RequestMembersRateState,
 }
 
 #[derive(Clone, Default)]
@@ -572,6 +612,59 @@ impl GatewayHub {
         }
     }
 
+    pub fn admit_member_request_account(&self, user_id: &str, now_ms: u64) -> bool {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        admit_rolling_window(
+            &mut inner.request_members_rates.account_windows,
+            user_id,
+            now_ms,
+            REQUEST_GUILD_MEMBERS_ACCOUNT_WINDOW_MS,
+            REQUEST_GUILD_MEMBERS_ACCOUNT_MAX,
+        )
+    }
+
+    pub fn admit_member_request_guild(
+        &self,
+        user_id: &str,
+        guild_id: &str,
+        is_bot: bool,
+        is_full_list: bool,
+        now_ms: u64,
+    ) -> GuildMemberRequestLimit {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let rates = &mut inner.request_members_rates;
+        if !admit_rolling_window(
+            &mut rates.guild_windows,
+            guild_id,
+            now_ms,
+            REQUEST_GUILD_MEMBERS_GUILD_WINDOW_MS,
+            REQUEST_GUILD_MEMBERS_GUILD_MAX,
+        ) {
+            return GuildMemberRequestLimit::GuildWindowExceeded;
+        }
+
+        if is_bot && is_full_list {
+            let cooldown_ms = REQUEST_GUILD_MEMBERS_BOT_FULL_LIST_COOLDOWN_MS;
+            if rates.bot_full_list_last_ms.len() >= 4096 {
+                rates
+                    .bot_full_list_last_ms
+                    .retain(|_, &mut last| now_ms.saturating_sub(last) < cooldown_ms);
+            }
+            let key = (user_id.to_string(), guild_id.to_string());
+            if let Some(&last) = rates.bot_full_list_last_ms.get(&key) {
+                let elapsed = now_ms.saturating_sub(last);
+                if elapsed < cooldown_ms {
+                    return GuildMemberRequestLimit::BotFullListCooldown {
+                        retry_after_ms: cooldown_ms - elapsed,
+                    };
+                }
+            }
+            rates.bot_full_list_last_ms.insert(key, now_ms);
+        }
+
+        GuildMemberRequestLimit::Allowed
+    }
+
     pub fn spawn_heartbeat_reaper(&self) {
         let hub = self.clone();
         tokio::spawn(async move {
@@ -726,5 +819,46 @@ mod tests {
         assert!(!unreg.has_other_session);
         assert_eq!(unreg.prev_live_state, ("dnd", false, true));
         assert_eq!(hub.count_guild_online("g1"), 1);
+    }
+
+    #[test]
+    fn request_guild_members_rate_limits_enforce_windows_and_bot_cooldown() {
+        let hub = GatewayHub::new();
+        let base_ms = 1_000_000u64;
+
+        for i in 0..REQUEST_GUILD_MEMBERS_ACCOUNT_MAX {
+            assert!(hub.admit_member_request_account("u1", base_ms + i as u64));
+        }
+        assert!(!hub.admit_member_request_account("u1", base_ms + 500));
+        assert!(hub.admit_member_request_account(
+            "u1",
+            base_ms + REQUEST_GUILD_MEMBERS_ACCOUNT_WINDOW_MS + 1
+        ));
+
+        assert_eq!(
+            hub.admit_member_request_guild("bot1", "g1", true, true, base_ms),
+            GuildMemberRequestLimit::Allowed
+        );
+        assert_eq!(
+            hub.admit_member_request_guild("bot1", "g1", true, true, base_ms + 5_000),
+            GuildMemberRequestLimit::BotFullListCooldown {
+                retry_after_ms: REQUEST_GUILD_MEMBERS_BOT_FULL_LIST_COOLDOWN_MS - 5_000
+            }
+        );
+        // Non-full-list query or different guild is not blocked by bot1's g1 full-list cooldown.
+        assert_eq!(
+            hub.admit_member_request_guild("bot1", "g1", true, false, base_ms + 5_001),
+            GuildMemberRequestLimit::Allowed
+        );
+        assert_eq!(
+            hub.admit_member_request_guild(
+                "bot1",
+                "g1",
+                true,
+                true,
+                base_ms + REQUEST_GUILD_MEMBERS_BOT_FULL_LIST_COOLDOWN_MS
+            ),
+            GuildMemberRequestLimit::Allowed
+        );
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use sqlx::{Executor, MySql};
+use sqlx::{Executor, MySql, MySqlPool, QueryBuilder};
 
 use crate::error::AppError;
 use crate::models::channel::{ChannelOverwriteRow, PermissionOverwrite};
@@ -45,6 +45,40 @@ where
     for r in rows {
         map.entry(r.user_id).or_default().push(r.role_id);
     }
+    Ok(map)
+}
+
+/// Fetches non-`@everyone` role IDs for a specific batch of guild members.
+pub async fn fetch_member_roles_for_users(
+    db: &MySqlPool,
+    guild_id: &str,
+    user_ids: &[String],
+) -> Result<HashMap<String, Vec<String>>, AppError> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    if user_ids.is_empty() {
+        return Ok(map);
+    }
+
+    for chunk in user_ids.chunks(500) {
+        let mut qb = QueryBuilder::<MySql>::new(
+            "SELECT user_id, role_id FROM guild_member_roles WHERE guild_id = ",
+        );
+        qb.push_bind(guild_id);
+        qb.push(" AND role_id != ");
+        qb.push_bind(guild_id);
+        qb.push(" AND user_id IN (");
+        let mut sep = qb.separated(", ");
+        for uid in chunk {
+            sep.push_bind(uid);
+        }
+        qb.push(")");
+
+        let rows = qb.build_query_as::<GuildMemberRole>().fetch_all(db).await?;
+        for r in rows {
+            map.entry(r.user_id).or_default().push(r.role_id);
+        }
+    }
+
     Ok(map)
 }
 

@@ -16,7 +16,7 @@ use crate::gateway::handlers::presence;
 use crate::models::gateway::events::{
     GatewayMessageEvent, ThreadCreateEvent, ThreadMemberUpdateEvent, ThreadMembersUpdateEvent,
 };
-use crate::models::guild_member::{GuildMemberFields, GuildMemberResponse, GuildMemberUserRow};
+use crate::models::guild_member::{GuildMemberResponse, GuildMemberUserRow};
 use crate::models::message::Message;
 use crate::models::rest::threads::{ListThreadMembersQuery, ModifyThreadMemberSettingsRequest};
 use crate::models::thread::{ThreadMember, ThreadMemberRow};
@@ -51,16 +51,10 @@ async fn fetch_guild_member_response(
     guild_id: &str,
     user_id: &str,
 ) -> Option<GuildMemberResponse> {
-    let row = sqlx::query_as::<_, GuildMemberUserRow>(
-        r#"
-        SELECT
-            gm.user_id, gm.joined_at, gm.nick,
-            u.username, u.discriminator, u.global_name, u.avatar, u.bot, u.public_flags
-        FROM guild_members gm
-        INNER JOIN users u ON u.id = gm.user_id
-        WHERE gm.guild_id = ? AND gm.user_id = ?
-        "#,
-    )
+    let row = sqlx::query_as::<_, GuildMemberUserRow>(&format!(
+        "{} WHERE gm.guild_id = ? AND gm.user_id = ?",
+        GuildMemberUserRow::SELECT_FROM
+    ))
     .bind(guild_id)
     .bind(user_id)
     .fetch_optional(&state.db)
@@ -187,6 +181,8 @@ pub async fn add_thread_member(
     if !actor_thread_perms.contains(PermissionFlags::SEND_MESSAGES_IN_THREADS) {
         return Err(AppError::missing_permissions());
     }
+    member_service::ensure_not_timed_out_conn(&mut tx, &row.guild_id, actor_id, actor_parent_perms)
+        .await?;
 
     if !member_service::is_member(state, &row.guild_id, target_user_id).await? {
         return Err(AppError::unknown_member());
@@ -335,7 +331,7 @@ pub async fn add_thread_member(
         };
         let actor_gm = fetch_guild_member_response(state, &row.guild_id, actor_id)
             .await
-            .map(|r| GuildMemberFields::new(r.member.nick, r.member.roles, r.member.joined_at));
+            .map(|r| r.member);
         permission_service::dispatch_channel_with_ctx(
             state,
             &row.guild_id,
@@ -437,6 +433,8 @@ pub async fn remove_thread_member(
     if !actor_is_mod && !is_private_owner {
         return Err(AppError::missing_permissions());
     }
+    member_service::ensure_not_timed_out_conn(&mut tx, &row.guild_id, actor_id, actor_parent_perms)
+        .await?;
     if row.archived {
         return Err(AppError::thread_archived());
     }
@@ -517,7 +515,7 @@ pub async fn remove_thread_member(
         };
         let actor_gm = fetch_guild_member_response(state, &row.guild_id, actor_id)
             .await
-            .map(|r| GuildMemberFields::new(r.member.nick, r.member.roles, r.member.joined_at));
+            .map(|r| r.member);
         permission_service::dispatch_channel_with_ctx(
             state,
             &row.guild_id,
@@ -618,16 +616,10 @@ pub async fn list_thread_members(
     let with_member = query.with_member.unwrap_or(false);
     let mut gm_by_user: HashMap<String, GuildMemberResponse> = HashMap::new();
     if with_member && !member_rows.is_empty() {
-        let mut mqb = QueryBuilder::<MySql>::new(
-            r#"
-            SELECT
-                gm.user_id, gm.joined_at, gm.nick,
-                u.username, u.discriminator, u.global_name, u.avatar, u.bot, u.public_flags
-            FROM guild_members gm
-            INNER JOIN users u ON u.id = gm.user_id
-            WHERE gm.guild_id = 
-            "#,
-        );
+        let mut mqb = QueryBuilder::<MySql>::new(format!(
+            "{} WHERE gm.guild_id = ",
+            GuildMemberUserRow::SELECT_FROM
+        ));
         mqb.push_bind(&row.guild_id);
         mqb.push(" AND gm.user_id IN (");
         let mut sep = mqb.separated(", ");

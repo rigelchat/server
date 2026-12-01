@@ -1,8 +1,47 @@
 use crate::constants::channel::ChannelType;
 use crate::constants::limits::{
-    MAX_ASSET_HASH_LENGTH, MAX_COLOR_VALUE, MAX_EMAIL_LENGTH, MAX_FORUM_TAG_EMOJI_NAME_LENGTH,
+    MAX_ASSET_HASH_LENGTH, MAX_AUDIT_LOG_REASON_LENGTH, MAX_COLOR_VALUE, MAX_EMAIL_LENGTH,
+    MAX_FORUM_TAG_EMOJI_NAME_LENGTH,
 };
 use crate::error::{AppError, ValidationCode};
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = decode_hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = decode_hex_nibble(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Percent-decodes an `X-Audit-Log-Reason` header value like `decodeURIComponent`,
+/// falling back to the raw string if invalid, then trims and enforces the 512-char limit.
+pub fn parse_audit_log_reason(raw: &str) -> Option<String> {
+    let decoded = percent_decode_utf8(raw).unwrap_or_else(|| raw.to_string());
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_AUDIT_LOG_REASON_LENGTH {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
 
 pub fn validate_asset_opt(field: &str, value: Option<&str>) -> Result<Option<String>, AppError> {
     let Some(trimmed) = value.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -226,6 +265,14 @@ pub fn validate_unicode_emoji(field: &str, raw: &str) -> Result<String, AppError
     }
 }
 
+/// Escapes `!`, `%`, and `_` for SQL `LIKE ... ESCAPE '!'` patterns.
+pub fn escape_like(input: &str) -> String {
+    input
+        .replace('!', "!!")
+        .replace('%', "!%")
+        .replace('_', "!_")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +340,34 @@ mod tests {
         ] {
             assert!(validate_unicode_emoji("emoji_name", bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn parses_audit_log_reason_header() {
+        assert_eq!(
+            parse_audit_log_reason("  Spamming  ").as_deref(),
+            Some("Spamming")
+        );
+        assert_eq!(
+            parse_audit_log_reason("Raison%20sp%C3%A9ciale%20%F0%9F%9B%A1%EF%B8%8F%20100%25")
+                .as_deref(),
+            Some("Raison spéciale 🛡️ 100%")
+        );
+        assert_eq!(parse_audit_log_reason("a+b%20c").as_deref(), Some("a+b c"));
+        assert_eq!(
+            parse_audit_log_reason("100% raw %zz").as_deref(),
+            Some("100% raw %zz")
+        );
+        assert_eq!(parse_audit_log_reason("%FF%FE").as_deref(), Some("%FF%FE"));
+        assert_eq!(parse_audit_log_reason("   "), None);
+        assert_eq!(parse_audit_log_reason("%20%20"), None);
+
+        let exact = "é".repeat(MAX_AUDIT_LOG_REASON_LENGTH);
+        assert_eq!(
+            parse_audit_log_reason(&exact).as_deref(),
+            Some(exact.as_str())
+        );
+        let too_long = "é".repeat(MAX_AUDIT_LOG_REASON_LENGTH + 1);
+        assert_eq!(parse_audit_log_reason(&too_long), None);
     }
 }

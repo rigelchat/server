@@ -103,3 +103,17 @@ pub const MAX_THEME_COLORS: usize = 2;
 
 pub const SESSION_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 pub const SESSION_TOUCH_INTERVAL_MS: u64 = 60 * 60 * 1000;
+
+pub const MAX_AUDIT_LOG_REASON_LENGTH: usize = 512;
+pub const AUDIT_LOG_RETENTION_DAYS: u64 = 45;
+pub const DEFAULT_AUDIT_LOG_LIMIT: u32 = 50;
+pub const MAX_AUDIT_LOG_LIMIT: u32 = 100;
+pub const MAX_TIMEOUT_DURATION_MS: u64 = 31_557_600_000; // 365.25 days (ms('1 year'))
+pub const MIN_BAN_DURATION_SECONDS: u64 = 60;
+pub const MAX_BAN_DURATION_SECONDS: u64 = 2 * 365 * 24 * 60 * 60;
+pub const MAX_BAN_DELETE_MESSAGE_SECONDS: u64 = 604_800;
+pub const MAX_BAN_DELETE_MESSAGE_DAYS: u64 = 7;
+pub const MAX_BULK_DELETE_MESSAGES: usize = 100;
+pub const DEFAULT_MEMBER_SEARCH_LIMIT: u32 = 25;
+pub const MAX_MEMBER_SEARCH_LIMIT: u32 = 100;
+pub const MAX_MEMBER_SEARCH_FILTER_ITEMS: usize = 10;

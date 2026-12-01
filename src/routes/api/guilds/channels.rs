@@ -7,7 +7,7 @@ use axum::{
 
 use crate::AppState;
 use crate::error::AppError;
-use crate::extractors::{AppJson, AuthUser, FluxerFeatures};
+use crate::extractors::{AppJson, AuditReason, AuthUser, FluxerFeatures};
 use crate::models::channel::ChannelResponse;
 use crate::models::rest::channels::{ChannelPositionUpdate, CreateChannelRequest};
 use crate::services::channel;
@@ -41,6 +41,7 @@ async fn create_guild_channel(
     State(state): State<AppState>,
     auth: AuthUser,
     features: FluxerFeatures,
+    audit_reason: AuditReason,
     Path(guild_id): Path<String>,
     AppJson(payload): AppJson<CreateChannelRequest>,
 ) -> Result<Json<ChannelResponse>, AppError> {
@@ -50,6 +51,7 @@ async fn create_guild_channel(
         &auth.user_id,
         features.has_channel_threads(auth.is_bot),
         payload,
+        audit_reason.as_deref(),
     )
     .await?;
     Ok(Json(channel))

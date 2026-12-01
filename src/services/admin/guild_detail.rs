@@ -318,17 +318,19 @@ pub async fn fetch_guild_snapshot(
     .fetch_all(db)
     .await?;
 
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
     let bans = sqlx::query_as::<_, GuildBanPreview>(
         r#"
         SELECT gb.user_id, COALESCE(u.username, gb.user_id) AS username, gb.reason, gb.banned_at
         FROM guild_bans gb
         LEFT JOIN users u ON u.id = gb.user_id
-        WHERE gb.guild_id = ?
+        WHERE gb.guild_id = ? AND (gb.expires_at IS NULL OR gb.expires_at > ?)
         ORDER BY gb.banned_at DESC
         LIMIT 100
         "#,
     )
     .bind(guild_id)
+    .bind(now_ms)
     .fetch_all(db)
     .await?;
 

@@ -13,6 +13,7 @@ use crate::gateway::session::GatewaySession;
 use crate::models::channel::{ChannelOverwriteRow, ChannelResponse, PermissionOverwrite};
 use crate::models::guild_member::GuildMemberRole;
 use crate::models::role::RolePerm;
+use crate::services::queries;
 
 #[derive(Debug, Clone)]
 pub struct ChannelPermissionContext {
@@ -196,14 +197,13 @@ async fn load_guild_role_context_conn(
     Ok((owner_id, roles, member_roles))
 }
 
-pub async fn compute_guild_permissions(
-    state: &AppState,
+pub async fn compute_guild_permissions_conn(
+    conn: &mut MySqlConnection,
     guild_id: &str,
     user_id: &str,
 ) -> Result<PermissionFlags, AppError> {
-    let mut conn = state.db.acquire().await?;
     let (owner_id, roles, member_roles) =
-        load_guild_role_context_conn(&mut conn, guild_id, user_id).await?;
+        load_guild_role_context_conn(conn, guild_id, user_id).await?;
     Ok(compute_base_permissions(
         &owner_id,
         guild_id,
@@ -211,6 +211,15 @@ pub async fn compute_guild_permissions(
         &roles,
         &member_roles,
     ))
+}
+
+pub async fn compute_guild_permissions(
+    state: &AppState,
+    guild_id: &str,
+    user_id: &str,
+) -> Result<PermissionFlags, AppError> {
+    let mut conn = state.db.acquire().await?;
+    compute_guild_permissions_conn(&mut conn, guild_id, user_id).await
 }
 
 pub async fn compute_user_channel_permissions_conn(
@@ -600,6 +609,83 @@ pub async fn dispatch_channel_with_ctx<T: Serialize>(
         sessions.retain(|s| s.has_channel_threads());
     }
     state.dispatch_to_sessions(&sessions, event_name, data);
+}
+
+/// Dispatches an event to all sessions connected to `guild_id` that hold `required_perm`
+/// (and `channel_threads` capability when `require_channel_threads` is true).
+pub async fn dispatch_guild_with_permission<T: Serialize>(
+    state: &AppState,
+    guild_id: &str,
+    required_perm: PermissionFlags,
+    require_channel_threads: bool,
+    event_name: &str,
+    data: &T,
+) {
+    let mut sessions = state.hub.sessions_for_guild(guild_id);
+    if require_channel_threads {
+        sessions.retain(|s| s.has_channel_threads());
+    }
+    if sessions.is_empty() {
+        return;
+    }
+
+    let owner_id: Option<String> = sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ?")
+        .bind(guild_id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+    let Some(owner_id) = owner_id else {
+        return;
+    };
+
+    let roles: Vec<RolePerm> = match sqlx::query_as(
+        "SELECT id, permissions FROM roles WHERE guild_id = ?",
+    )
+    .bind(guild_id)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            error!(error = %err, guild_id = %guild_id, "Failed to load guild roles for permission dispatch");
+            return;
+        }
+    };
+
+    let user_ids: Vec<String> = sessions
+        .iter()
+        .filter_map(|s| s.user_id())
+        .filter(|uid| uid != &owner_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let roles_by_user = match queries::fetch_member_roles_for_users(&state.db, guild_id, &user_ids)
+        .await
+    {
+        Ok(map) => map,
+        Err(err) => {
+            error!(error = %err, guild_id = %guild_id, "Failed to load member roles for permission dispatch");
+            return;
+        }
+    };
+
+    let allowed_users: HashSet<String> = user_ids
+        .into_iter()
+        .filter(|uid| {
+            let member_roles = roles_by_user.get(uid).map(Vec::as_slice).unwrap_or(&[]);
+            compute_base_permissions(&owner_id, guild_id, uid, &roles, member_roles)
+                .contains(required_perm)
+        })
+        .collect();
+
+    sessions.retain(|s| {
+        s.user_id()
+            .is_some_and(|uid| uid == owner_id || allowed_users.contains(&uid))
+    });
+    if !sessions.is_empty() {
+        state.dispatch_to_sessions(&sessions, event_name, data);
+    }
 }
 
 #[cfg(test)]

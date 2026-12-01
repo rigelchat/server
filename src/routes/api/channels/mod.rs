@@ -12,7 +12,7 @@ use axum::{
 
 use crate::AppState;
 use crate::error::AppError;
-use crate::extractors::{AppJson, AuthUser, FluxerFeatures};
+use crate::extractors::{AppJson, AuditReason, AuthUser, FluxerFeatures};
 use crate::models::channel::ChannelResponse;
 use crate::models::invite::InviteMetadata;
 use crate::models::rest::channels::{SetPermissionOverwriteRequest, UpdateChannelRequest};
@@ -70,6 +70,7 @@ async fn update_channel(
     State(state): State<AppState>,
     auth: AuthUser,
     features: FluxerFeatures,
+    audit_reason: AuditReason,
     Path(channel_id): Path<String>,
     AppJson(payload): AppJson<UpdateChannelRequest>,
 ) -> Result<Json<ChannelOrThreadResponse>, AppError> {
@@ -79,6 +80,7 @@ async fn update_channel(
         &auth.user_id,
         features.has_channel_threads(auth.is_bot),
         payload,
+        audit_reason.as_deref(),
     )
     .await?;
     Ok(Json(channel))
@@ -88,6 +90,7 @@ async fn delete_channel(
     State(state): State<AppState>,
     auth: AuthUser,
     features: FluxerFeatures,
+    audit_reason: AuditReason,
     Path(channel_id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     channel::delete_channel(
@@ -95,6 +98,7 @@ async fn delete_channel(
         &channel_id,
         &auth.user_id,
         features.has_channel_threads(auth.is_bot),
+        audit_reason.as_deref(),
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -104,6 +108,7 @@ async fn set_permission_overwrite(
     State(state): State<AppState>,
     auth: AuthUser,
     features: FluxerFeatures,
+    audit_reason: AuditReason,
     Path((channel_id, overwrite_id)): Path<(String, String)>,
     AppJson(payload): AppJson<SetPermissionOverwriteRequest>,
 ) -> Result<StatusCode, AppError> {
@@ -114,6 +119,7 @@ async fn set_permission_overwrite(
         &auth.user_id,
         features.has_channel_threads(auth.is_bot),
         payload,
+        audit_reason.as_deref(),
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -123,6 +129,7 @@ async fn delete_permission_overwrite(
     State(state): State<AppState>,
     auth: AuthUser,
     features: FluxerFeatures,
+    audit_reason: AuditReason,
     Path((channel_id, overwrite_id)): Path<(String, String)>,
 ) -> Result<StatusCode, AppError> {
     channel::delete_permission_overwrite(
@@ -131,6 +138,7 @@ async fn delete_permission_overwrite(
         &overwrite_id,
         &auth.user_id,
         features.has_channel_threads(auth.is_bot),
+        audit_reason.as_deref(),
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -140,6 +148,7 @@ async fn create_forum_tag(
     State(state): State<AppState>,
     auth: AuthUser,
     features: FluxerFeatures,
+    audit_reason: AuditReason,
     Path(channel_id): Path<String>,
     AppJson(payload): AppJson<CreateForumTagRequest>,
 ) -> Result<Json<ChannelResponse>, AppError> {
@@ -149,6 +158,7 @@ async fn create_forum_tag(
         &auth.user_id,
         features.has_channel_threads(auth.is_bot),
         payload,
+        audit_reason.as_deref(),
     )
     .await?;
     Ok(Json(updated))
@@ -158,6 +168,7 @@ async fn update_forum_tag(
     State(state): State<AppState>,
     auth: AuthUser,
     features: FluxerFeatures,
+    audit_reason: AuditReason,
     Path((channel_id, tag_id)): Path<(String, String)>,
     AppJson(payload): AppJson<UpdateForumTagRequest>,
 ) -> Result<Json<ChannelResponse>, AppError> {
@@ -168,6 +179,7 @@ async fn update_forum_tag(
         &auth.user_id,
         features.has_channel_threads(auth.is_bot),
         payload,
+        audit_reason.as_deref(),
     )
     .await?;
     Ok(Json(updated))
@@ -177,6 +189,7 @@ async fn delete_forum_tag(
     State(state): State<AppState>,
     auth: AuthUser,
     features: FluxerFeatures,
+    audit_reason: AuditReason,
     Path((channel_id, tag_id)): Path<(String, String)>,
 ) -> Result<Json<ChannelResponse>, AppError> {
     let updated = channel::delete_forum_tag(
@@ -185,6 +198,7 @@ async fn delete_forum_tag(
         &tag_id,
         &auth.user_id,
         features.has_channel_threads(auth.is_bot),
+        audit_reason.as_deref(),
     )
     .await?;
     Ok(Json(updated))
@@ -228,6 +242,7 @@ async fn create_channel_invite(
     State(state): State<AppState>,
     auth: AuthUser,
     features: FluxerFeatures,
+    audit_reason: AuditReason,
     Path(channel_id): Path<String>,
     body: Bytes,
 ) -> Result<Json<InviteMetadata>, AppError> {
@@ -243,6 +258,7 @@ async fn create_channel_invite(
         &auth.user_id,
         features.has_channel_threads(auth.is_bot),
         payload,
+        audit_reason.as_deref(),
     )
     .await?;
     Ok(Json(invite))

@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
+use serde_json::{Value, json};
 use sqlx::{MySql, QueryBuilder};
 
 use crate::AppState;
+use crate::constants::audit_log::AuditLogActionType;
 use crate::constants::channel::ChannelType;
 use crate::constants::flags::PermissionFlags;
 use crate::constants::gateway::events;
@@ -15,13 +17,14 @@ use crate::constants::limits::{
     MIN_VOICE_BITRATE, MIN_VOICE_CONNECTION_LIMIT,
 };
 use crate::error::{AppError, ValidationCode};
+use crate::models::audit_log::AuditLogOptions;
 use crate::models::channel::{
     ChannelOverwriteRow, ChannelResponse, ChannelRow, PermissionOverwrite,
 };
 use crate::models::guild::{Guild, GuildRow};
 use crate::models::rest::channels::{CreateChannelRequest, UpdateChannelRequest};
 use crate::models::thread::ChannelOrThreadResponse;
-use crate::services::{member_service, permission_service, queries};
+use crate::services::{audit_log_service, member_service, permission_service, queries};
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
 use crate::utils::validation::{collapse_channel_whitespace, slugify_channel_name};
 
@@ -34,7 +37,7 @@ use super::forum::{
 };
 use super::overwrites::{
     dispatch_channel_update_with_visibility, propagate_category_overwrites,
-    replace_channel_overwrites, validate_and_normalize_overwrites,
+    record_overwrite_diff_audit, replace_channel_overwrites, validate_and_normalize_overwrites,
 };
 
 pub async fn get_channel(
@@ -160,6 +163,7 @@ pub async fn create_guild_channel(
     user_id: &str,
     can_use_threads: bool,
     payload: CreateChannelRequest,
+    audit_reason: Option<&str>,
 ) -> Result<ChannelResponse, AppError> {
     if !ChannelType::is_supported_guild_channel(payload.kind)
         || (!can_use_threads && ChannelType::is_forum_like(payload.kind))
@@ -466,6 +470,26 @@ pub async fn create_guild_channel(
     )
     .await;
 
+    let snap = channel_audit_snapshot(&response);
+    audit_log_service::record_best_effort(
+        state,
+        audit_log_service::RecordAuditLog {
+            guild_id,
+            actor_id: user_id,
+            action: AuditLogActionType::ChannelCreate,
+            target_id: Some(&channel_id),
+            reason: audit_reason,
+            options: AuditLogOptions {
+                kind: Some(response.base.kind),
+                thread_scoped: ChannelType::requires_channel_threads_capability(response.base.kind)
+                    .then_some(true),
+                ..Default::default()
+            },
+            changes: audit_log_service::compute_snapshot_changes(None, Some(&snap)),
+        },
+    )
+    .await;
+
     if !can_use_threads {
         response.strip_thread_fields();
     }
@@ -479,6 +503,7 @@ pub async fn update_channel(
     user_id: &str,
     can_use_threads: bool,
     payload: UpdateChannelRequest,
+    audit_reason: Option<&str>,
 ) -> Result<ChannelOrThreadResponse, AppError> {
     let current = sqlx::query_as::<_, ChannelRow>(&format!(
         "SELECT {} FROM channels WHERE id = ?",
@@ -496,8 +521,14 @@ pub async fn update_channel(
     }
 
     if ChannelType::is_thread(current.kind) {
-        let thread =
-            crate::services::thread::update_thread(state, channel_id, user_id, payload).await?;
+        let thread = crate::services::thread::update_thread(
+            state,
+            channel_id,
+            user_id,
+            payload,
+            audit_reason,
+        )
+        .await?;
         return Ok(ChannelOrThreadResponse::Thread(Box::new(thread)));
     }
 
@@ -784,6 +815,11 @@ pub async fn update_channel(
     } else {
         Vec::new()
     };
+    let prev_snap = channel_audit_snapshot(&ChannelResponse::from_row(
+        current_locked.clone(),
+        Vec::new(),
+        existing_tags.clone(),
+    ));
     let existing_tag_ids: HashSet<String> = existing_tags.iter().map(|t| t.id.clone()).collect();
     let tags_changed = is_forum_like && payload.available_tags.is_some();
     let new_tags = if is_forum_like {
@@ -879,11 +915,13 @@ pub async fn update_channel(
     tx.commit().await?;
 
     let mut updated = ChannelResponse::from_row(updated_row, new_overwrites, new_tags);
+    let next_snap = channel_audit_snapshot(&updated);
+    let guild_id = current_locked.guild_id.clone();
 
     if overwrites_changed {
         dispatch_channel_update_with_visibility(
             state,
-            &current_locked.guild_id,
+            &guild_id,
             channel_id,
             old_sessions,
             &updated,
@@ -893,7 +931,7 @@ pub async fn update_channel(
         for child in synced_children {
             permission_service::dispatch_channel_with_ctx(
                 state,
-                &current_locked.guild_id,
+                &guild_id,
                 &child.base.id,
                 None,
                 events::CHANNEL_UPDATE,
@@ -902,21 +940,58 @@ pub async fn update_channel(
             .await;
         }
 
-        crate::gateway::handlers::lazy_request::refresh_guild_member_lists(
-            state,
-            &current_locked.guild_id,
-        )
-        .await;
+        crate::gateway::handlers::lazy_request::refresh_guild_member_lists(state, &guild_id).await;
     } else if has_col_updates || tags_changed {
         permission_service::dispatch_channel_with_ctx(
             state,
-            &current_locked.guild_id,
+            &guild_id,
             channel_id,
             perm_ctx.as_ref(),
             events::CHANNEL_UPDATE,
             &updated,
         )
         .await;
+    }
+
+    if overwrites_changed {
+        record_overwrite_diff_audit(
+            state,
+            &guild_id,
+            updated.base.kind,
+            channel_id,
+            user_id,
+            audit_reason,
+            &old_overwrites,
+            &updated.permission_overwrites,
+        )
+        .await;
+    }
+
+    if has_col_updates || tags_changed {
+        let changes =
+            audit_log_service::compute_snapshot_changes(Some(&prev_snap), Some(&next_snap));
+        if !changes.is_empty() {
+            audit_log_service::record_best_effort(
+                state,
+                audit_log_service::RecordAuditLog {
+                    guild_id: &guild_id,
+                    actor_id: user_id,
+                    action: AuditLogActionType::ChannelUpdate,
+                    target_id: Some(channel_id),
+                    reason: audit_reason,
+                    options: AuditLogOptions {
+                        kind: Some(updated.base.kind),
+                        thread_scoped: ChannelType::requires_channel_threads_capability(
+                            updated.base.kind,
+                        )
+                        .then_some(true),
+                        ..Default::default()
+                    },
+                    changes,
+                },
+            )
+            .await;
+        }
     }
 
     if !can_use_threads {
@@ -931,6 +1006,7 @@ pub async fn delete_channel(
     channel_id: &str,
     user_id: &str,
     can_use_threads: bool,
+    audit_reason: Option<&str>,
 ) -> Result<(), AppError> {
     let row = sqlx::query_as::<_, ChannelRow>(&format!(
         "SELECT {} FROM channels WHERE id = ?",
@@ -948,7 +1024,8 @@ pub async fn delete_channel(
     }
 
     if ChannelType::is_thread(row.kind) {
-        return crate::services::thread::delete_thread(state, channel_id, user_id).await;
+        return crate::services::thread::delete_thread(state, channel_id, user_id, audit_reason)
+            .await;
     }
 
     let (perm_ctx, _, _) = permission_service::require_channel_permission_with_ctx(
@@ -1117,7 +1194,84 @@ pub async fn delete_channel(
             .await;
     }
 
+    let snap = channel_audit_snapshot(&deleted_channel);
+    audit_log_service::record_best_effort(
+        state,
+        audit_log_service::RecordAuditLog {
+            guild_id: &guild_id,
+            actor_id: user_id,
+            action: AuditLogActionType::ChannelDelete,
+            target_id: Some(channel_id),
+            reason: audit_reason,
+            options: AuditLogOptions {
+                kind: Some(deleted_channel.base.kind),
+                thread_scoped: ChannelType::requires_channel_threads_capability(
+                    deleted_channel.base.kind,
+                )
+                .then_some(true),
+                ..Default::default()
+            },
+            changes: audit_log_service::compute_snapshot_changes(Some(&snap), None),
+        },
+    )
+    .await;
+
     Ok(())
+}
+
+pub(crate) fn channel_audit_snapshot(channel: &ChannelResponse) -> Vec<(&'static str, Value)> {
+    let mut fields = vec![
+        ("name", Value::String(channel.base.name.clone())),
+        ("type", json!(channel.base.kind)),
+        ("position", json!(channel.base.position)),
+        ("topic", json!(channel.topic)),
+        ("nsfw", json!(channel.nsfw)),
+        ("nsfw_override", json!(channel.nsfw_override)),
+        (
+            "content_warning_level",
+            json!(channel.content_warning_level),
+        ),
+        ("content_warning_text", json!(channel.content_warning_text)),
+        ("rate_limit_per_user", json!(channel.rate_limit_per_user)),
+        ("parent_id", json!(channel.base.parent_id)),
+    ];
+    if let Some(ref url) = channel.url {
+        fields.push(("url", json!(url)));
+    }
+    if let Some(flags) = channel.flags {
+        fields.push(("flags", json!(flags)));
+    }
+    if let Some(val) = channel.default_auto_archive_duration {
+        fields.push(("default_auto_archive_duration", json!(val)));
+    }
+    if let Some(val) = channel.default_thread_rate_limit_per_user {
+        fields.push(("default_thread_rate_limit_per_user", json!(val)));
+    }
+    if let Some(ref tags) = channel.available_tags {
+        fields.push(("available_tags", json!(tags)));
+    }
+    if let Some(ref reaction) = channel.default_reaction_emoji {
+        fields.push(("default_reaction_emoji", json!(reaction)));
+    }
+    if let Some(val) = channel.default_sort_order {
+        fields.push(("default_sort_order", json!(val)));
+    }
+    if let Some(val) = channel.default_forum_layout {
+        fields.push(("default_forum_layout", json!(val)));
+    }
+    if let Some(ref val) = channel.default_tag_setting {
+        fields.push(("default_tag_setting", json!(val)));
+    }
+    if let Some(val) = channel.bitrate {
+        fields.push(("bitrate", json!(val)));
+    }
+    if let Some(val) = channel.user_limit {
+        fields.push(("user_limit", json!(val)));
+    }
+    if let Some(val) = channel.voice_connection_limit {
+        fields.push(("voice_connection_limit", json!(val)));
+    }
+    fields
 }
 
 fn normalize_channel_name(raw: &str, kind: u32) -> Result<String, AppError> {

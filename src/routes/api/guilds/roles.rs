@@ -7,7 +7,7 @@ use axum::{
 
 use crate::AppState;
 use crate::error::AppError;
-use crate::extractors::{AppJson, AuthUser, FluxerFeatures};
+use crate::extractors::{AppJson, AuditReason, AuthUser, FluxerFeatures};
 use crate::models::rest::roles::{
     CreateRoleRequest, RoleHoistPositionUpdate, RolePositionUpdate, UpdateRoleRequest,
 };
@@ -48,6 +48,7 @@ async fn get_roles(
 async fn create_role(
     State(state): State<AppState>,
     auth: AuthUser,
+    audit_reason: AuditReason,
     features: FluxerFeatures,
     Path(guild_id): Path<String>,
     AppJson(payload): AppJson<CreateRoleRequest>,
@@ -58,6 +59,7 @@ async fn create_role(
         &auth.user_id,
         features.has_channel_threads(auth.is_bot),
         payload,
+        audit_reason.as_deref(),
     )
     .await?;
     Ok(Json(role))
@@ -66,6 +68,7 @@ async fn create_role(
 async fn update_role(
     State(state): State<AppState>,
     auth: AuthUser,
+    audit_reason: AuditReason,
     features: FluxerFeatures,
     Path((guild_id, role_id)): Path<(String, String)>,
     AppJson(payload): AppJson<UpdateRoleRequest>,
@@ -77,6 +80,7 @@ async fn update_role(
         &auth.user_id,
         features.has_channel_threads(auth.is_bot),
         payload,
+        audit_reason.as_deref(),
     )
     .await?;
     Ok(Json(role))
@@ -85,37 +89,63 @@ async fn update_role(
 async fn delete_role(
     State(state): State<AppState>,
     auth: AuthUser,
+    audit_reason: AuditReason,
     Path((guild_id, role_id)): Path<(String, String)>,
 ) -> Result<StatusCode, AppError> {
-    role::delete_role(&state, &guild_id, &role_id, &auth.user_id).await?;
+    role::delete_role(
+        &state,
+        &guild_id,
+        &role_id,
+        &auth.user_id,
+        audit_reason.as_deref(),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn modify_role_positions(
     State(state): State<AppState>,
     auth: AuthUser,
+    audit_reason: AuditReason,
     Path(guild_id): Path<String>,
     AppJson(payload): AppJson<Vec<RolePositionUpdate>>,
 ) -> Result<StatusCode, AppError> {
-    role::modify_role_positions(&state, &guild_id, &auth.user_id, payload).await?;
+    role::modify_role_positions(
+        &state,
+        &guild_id,
+        &auth.user_id,
+        payload,
+        audit_reason.as_deref(),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn modify_role_hoist_positions(
     State(state): State<AppState>,
     auth: AuthUser,
+    audit_reason: AuditReason,
     Path(guild_id): Path<String>,
     AppJson(payload): AppJson<Vec<RoleHoistPositionUpdate>>,
 ) -> Result<StatusCode, AppError> {
-    role::modify_role_hoist_positions(&state, &guild_id, &auth.user_id, payload).await?;
+    role::modify_role_hoist_positions(
+        &state,
+        &guild_id,
+        &auth.user_id,
+        payload,
+        audit_reason.as_deref(),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn reset_role_hoist_positions(
     State(state): State<AppState>,
     auth: AuthUser,
+    audit_reason: AuditReason,
     Path(guild_id): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    role::reset_role_hoist_positions(&state, &guild_id, &auth.user_id).await?;
+    role::reset_role_hoist_positions(&state, &guild_id, &auth.user_id, audit_reason.as_deref())
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }

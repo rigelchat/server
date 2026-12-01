@@ -1,4 +1,6 @@
+pub mod audit_logs;
 pub mod auth;
+pub mod bans;
 pub mod channels;
 pub mod discoverable_guilds;
 pub mod discovery;

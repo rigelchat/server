@@ -37,23 +37,40 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
+/// Deserializes a JSON value wrapped in `Option` when the field itself is present
+/// (preserving explicit JSON `null` as `Some(Value::Null)` when combined with `#[serde(default)]`).
+pub fn deserialize_present_value<'de, D>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StringOrInt {
+    Str(String),
+    Int(i64),
+    Uint(u64),
+}
+
+impl From<StringOrInt> for String {
+    fn from(value: StringOrInt) -> Self {
+        match value {
+            StringOrInt::Str(s) => s,
+            StringOrInt::Int(i) => i.to_string(),
+            StringOrInt::Uint(u) => u.to_string(),
+        }
+    }
+}
+
 pub fn deserialize_string_or_int<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum StringOrInt {
-        Str(String),
-        Int(i64),
-        Uint(u64),
-    }
-
-    match StringOrInt::deserialize(deserializer)? {
-        StringOrInt::Str(s) => Ok(s),
-        StringOrInt::Int(i) => Ok(i.to_string()),
-        StringOrInt::Uint(u) => Ok(u.to_string()),
-    }
+    StringOrInt::deserialize(deserializer).map(String::from)
 }
 
 pub fn deserialize_template_overwrite_type<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
@@ -109,20 +126,17 @@ pub fn deserialize_opt_string_or_int<'de, D>(deserializer: D) -> Result<Option<S
 where
     D: Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum StringOrInt {
-        Str(String),
-        Int(i64),
-        Uint(u64),
-    }
+    Ok(Option::<StringOrInt>::deserialize(deserializer)?.map(String::from))
+}
 
-    match Option::<StringOrInt>::deserialize(deserializer)? {
-        Some(StringOrInt::Str(s)) => Ok(Some(s)),
-        Some(StringOrInt::Int(i)) => Ok(Some(i.to_string())),
-        Some(StringOrInt::Uint(u)) => Ok(Some(u.to_string())),
-        None => Ok(None),
-    }
+pub fn deserialize_opt_vec_string_or_int<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Vec<StringOrInt>>::deserialize(deserializer)?
+        .map(|items| items.into_iter().map(String::from).collect()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

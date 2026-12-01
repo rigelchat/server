@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::models::serde_helpers::{deserialize_opt_string_or_int, deserialize_string_or_int};
+use crate::models::serde_helpers::{
+    deserialize_opt_string_or_int, deserialize_opt_vec_string_or_int, deserialize_string_or_int,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct MessageReferenceInput {
@@ -38,6 +40,14 @@ pub struct EditMessageRequest {
     pub content: Option<String>,
     pub allowed_mentions: Option<AllowedMentionsInput>,
     pub flags: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct BulkDeleteMessagesRequest {
+    #[serde(default, deserialize_with = "deserialize_opt_vec_string_or_int")]
+    pub message_ids: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_vec_string_or_int")]
+    pub messages: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

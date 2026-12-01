@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::models::audit_log::AuditLogEntry;
 use crate::models::gateway::presence::GatewayPresence;
 use crate::models::guild_member::{GuildMemberFields, GuildMemberResponse};
 use crate::models::message::Message;
@@ -45,11 +46,21 @@ pub struct GuildMemberRemoveEvent<'a> {
     pub user: GuildMemberRemoveUser<'a>,
 }
 
+pub type GuildBanEvent<'a> = GuildMemberRemoveEvent<'a>;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MessageDeleteEvent<'a> {
     pub id: &'a str,
     pub channel_id: &'a str,
     pub guild_id: &'a str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MessageDeleteBulkEvent<'a> {
+    pub ids: &'a [String],
+    pub channel_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guild_id: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,4 +193,37 @@ pub struct TypingStartEvent {
     pub guild_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub member: Option<GuildMemberResponse>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GuildMembersChunkEvent<'a> {
+    pub guild_id: &'a str,
+    pub members: &'a [GuildMemberResponse],
+    pub chunk_index: usize,
+    pub chunk_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presences: Option<Vec<GatewayPresence>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GatewayRateLimitMeta {
+    pub guild_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GatewayRateLimitEvent {
+    pub opcode: u8,
+    pub retry_after: f64,
+    pub meta: GatewayRateLimitMeta,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GuildAuditLogEntryCreateEvent {
+    pub guild_id: String,
+    #[serde(flatten)]
+    pub entry: AuditLogEntry,
 }

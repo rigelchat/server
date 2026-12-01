@@ -34,6 +34,7 @@ struct SnapshotMember {
     nick: Option<String>,
     roles: Vec<String>,
     joined_at: u64,
+    communication_disabled_until: Option<u64>,
     status: &'static str,
     mobile: bool,
     afk: bool,
@@ -79,7 +80,12 @@ impl GuildMemberListSnapshot {
             MemberListItem::Member {
                 member: Box::new(MemberListMember {
                     user: m.user.clone(),
-                    member: GuildMemberFields::new(m.nick.clone(), m.roles.clone(), m.joined_at),
+                    member: GuildMemberFields::new(
+                        m.nick.clone(),
+                        m.roles.clone(),
+                        m.joined_at,
+                        m.communication_disabled_until,
+                    ),
                     presence,
                 }),
             }
@@ -216,17 +222,10 @@ async fn fetch_snapshot(
 
     let mut live_presences = state.hub.guild_live_presences(guild_id);
 
-    let member_rows = match sqlx::query_as::<_, GuildMemberUserRow>(
-        r#"
-        SELECT
-            gm.user_id, gm.joined_at, gm.nick,
-            u.username, u.discriminator, u.global_name, u.avatar, u.bot, u.public_flags
-        FROM guild_members gm
-        INNER JOIN users u ON u.id = gm.user_id
-        WHERE gm.guild_id = ?
-        ORDER BY COALESCE(gm.nick, u.global_name, u.username) ASC, gm.joined_at ASC
-        "#,
-    )
+    let member_rows = match sqlx::query_as::<_, GuildMemberUserRow>(&format!(
+        "{} WHERE gm.guild_id = ? ORDER BY COALESCE(gm.nick, u.global_name, u.username) ASC, gm.joined_at ASC",
+        GuildMemberUserRow::SELECT_FROM
+    ))
     .bind(guild_id)
     .fetch_all(&state.db)
     .await
@@ -295,11 +294,13 @@ async fn fetch_snapshot(
 
         let nick = row.nick.clone();
         let joined_at = row.joined_at;
+        let communication_disabled_until = row.communication_disabled_until;
         let member = SnapshotMember {
             user: row.into_partial_user(),
             nick,
             roles,
             joined_at,
+            communication_disabled_until,
             status,
             mobile,
             afk,
@@ -603,6 +604,7 @@ mod tests {
             nick: None,
             roles: vec![],
             joined_at: 0,
+            communication_disabled_until: None,
             status,
             mobile: false,
             afk: false,

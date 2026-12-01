@@ -8,7 +8,7 @@ use axum::{
 
 use crate::AppState;
 use crate::error::AppError;
-use crate::extractors::{AppJson, AuthUser, FluxerFeatures};
+use crate::extractors::{AppJson, AuditReason, AuthUser, FluxerFeatures};
 use crate::models::rest::threads::{
     GetThreadMemberQuery, ListArchivedThreadsQuery, ListThreadMembersQuery,
     ModifyThreadMemberSettingsRequest, SearchThreadsResponse, StartThreadFromMessageRequest,
@@ -58,6 +58,7 @@ async fn start_thread(
     State(state): State<AppState>,
     auth: AuthUser,
     features: FluxerFeatures,
+    audit_reason: AuditReason,
     Path(channel_id): Path<String>,
     AppJson(payload): AppJson<StartThreadRequest>,
 ) -> Result<(StatusCode, Json<StartThreadResponse>), AppError> {
@@ -68,6 +69,7 @@ async fn start_thread(
         features.has_channel_threads(auth.is_bot),
         auth.is_bot,
         payload,
+        audit_reason.as_deref(),
     )
     .await?;
     Ok((StatusCode::CREATED, Json(res)))
@@ -77,6 +79,7 @@ async fn start_thread_from_message(
     State(state): State<AppState>,
     auth: AuthUser,
     features: FluxerFeatures,
+    audit_reason: AuditReason,
     Path((channel_id, message_id)): Path<(String, String)>,
     AppJson(payload): AppJson<StartThreadFromMessageRequest>,
 ) -> Result<(StatusCode, Json<ThreadResponse>), AppError> {
@@ -88,6 +91,7 @@ async fn start_thread_from_message(
         features.has_channel_threads(auth.is_bot),
         auth.is_bot,
         payload,
+        audit_reason.as_deref(),
     )
     .await?;
     Ok((StatusCode::CREATED, Json(res)))

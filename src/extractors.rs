@@ -114,3 +114,30 @@ where
         Ok(features)
     }
 }
+
+/// Optional `X-Audit-Log-Reason` header extracted and normalized per Fluxer spec.
+#[derive(Debug, Clone, Default)]
+pub struct AuditReason(pub Option<String>);
+
+#[allow(dead_code)]
+impl AuditReason {
+    pub fn as_deref(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+impl<S> FromRequestParts<S> for AuditReason
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let reason = parts
+            .headers
+            .get("x-audit-log-reason")
+            .and_then(|v| v.to_str().ok())
+            .and_then(crate::utils::validation::parse_audit_log_reason);
+        Ok(Self(reason))
+    }
+}

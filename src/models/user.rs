@@ -43,6 +43,34 @@ pub struct PartialUser {
     pub flags: u32,
 }
 
+impl PartialUser {
+    pub fn deleted(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            username: "DeletedUser".to_string(),
+            discriminator: "0000".to_string(),
+            global_name: None,
+            avatar: None,
+            avatar_color: None,
+            bot: false,
+            flags: 0,
+        }
+    }
+
+    pub fn system() -> Self {
+        Self {
+            id: "0".to_string(),
+            username: "System".to_string(),
+            discriminator: "0000".to_string(),
+            global_name: None,
+            avatar: None,
+            avatar_color: None,
+            bot: true,
+            flags: UserFlags::STAFF.bits(),
+        }
+    }
+}
+
 impl From<&UserRow> for PartialUser {
     fn from(u: &UserRow) -> Self {
         Self {

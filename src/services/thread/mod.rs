@@ -20,6 +20,6 @@ pub use members::{
 };
 pub use messages::{
     ThreadMessageContext, apply_thread_message_created, apply_thread_message_deleted,
-    dispatch_thread_after_message, fetch_threads_for_messages, now_ms_u64,
-    require_thread_message_access,
+    apply_thread_messages_deleted, dispatch_thread_after_message, fetch_threads_for_messages,
+    now_ms_u64, require_thread_message_access,
 };

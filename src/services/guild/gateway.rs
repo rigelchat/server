@@ -38,6 +38,7 @@ struct SelfMemberBatchRow {
     guild_id: String,
     joined_at: u64,
     nick: Option<String>,
+    communication_disabled_until: Option<u64>,
 }
 
 #[derive(FromRow)]
@@ -46,6 +47,7 @@ struct GuildMemberBatchRow {
     user_id: String,
     joined_at: u64,
     nick: Option<String>,
+    communication_disabled_until: Option<u64>,
     username: String,
     discriminator: String,
     global_name: Option<String>,
@@ -238,7 +240,7 @@ pub async fn build_gateway_guilds_batch(
     }
 
     let mut mqb = QueryBuilder::<MySql>::new(
-        "SELECT guild_id, joined_at, nick FROM guild_members WHERE user_id = ",
+        "SELECT guild_id, joined_at, nick, communication_disabled_until FROM guild_members WHERE user_id = ",
     );
     mqb.push_bind(user_id);
     mqb.push(" AND guild_id IN (");
@@ -259,6 +261,7 @@ pub async fn build_gateway_guilds_batch(
             GuildMemberRow {
                 joined_at: r.joined_at,
                 nick: r.nick,
+                communication_disabled_until: r.communication_disabled_until,
             },
         );
     }
@@ -347,7 +350,12 @@ pub async fn build_gateway_guilds_batch(
                 user: GuildMemberUserRef {
                     id: user_id.to_string(),
                 },
-                member: GuildMemberFields::new(member.nick, member_roles, member.joined_at),
+                member: GuildMemberFields::new(
+                    member.nick,
+                    member_roles,
+                    member.joined_at,
+                    member.communication_disabled_until,
+                ),
             }],
             emojis: vec![],
             stickers: vec![],
@@ -374,7 +382,7 @@ async fn build_full_gateway_guilds_batch(
     let mut mqb = QueryBuilder::<MySql>::new(
         r#"
         SELECT
-            gm.guild_id, gm.user_id, gm.joined_at, gm.nick,
+            gm.guild_id, gm.user_id, gm.joined_at, gm.nick, gm.communication_disabled_until,
             u.username, u.discriminator, u.global_name, u.avatar, u.bot, u.public_flags
         FROM guild_members gm
         INNER JOIN users u ON u.id = gm.user_id
@@ -457,6 +465,7 @@ async fn build_full_gateway_guilds_batch(
                     user_id: m.user_id,
                     joined_at: m.joined_at,
                     nick: m.nick,
+                    communication_disabled_until: m.communication_disabled_until,
                     username: m.username,
                     discriminator: m.discriminator,
                     global_name: m.global_name,

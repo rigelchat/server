@@ -205,16 +205,10 @@ pub async fn build_thread_member_list_update(
     }
 
     let user_ids: Vec<String> = member_rows.iter().map(|m| m.user_id.clone()).collect();
-    let mut mqb = QueryBuilder::<MySql>::new(
-        r#"
-        SELECT
-            gm.user_id, gm.joined_at, gm.nick,
-            u.username, u.discriminator, u.global_name, u.avatar, u.bot, u.public_flags
-        FROM guild_members gm
-        INNER JOIN users u ON u.id = gm.user_id
-        WHERE gm.guild_id = 
-        "#,
-    );
+    let mut mqb = QueryBuilder::<MySql>::new(format!(
+        "{} WHERE gm.guild_id = ",
+        GuildMemberUserRow::SELECT_FROM
+    ));
     mqb.push_bind(guild_id);
     mqb.push(" AND gm.user_id IN (");
     let mut sep = mqb.separated(", ");

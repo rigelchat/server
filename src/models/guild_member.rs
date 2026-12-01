@@ -1,13 +1,19 @@
+use chrono::Utc;
 use serde::Serialize;
 use sqlx::FromRow;
 
-use crate::models::serde_helpers::serialize_millis_iso;
+use crate::models::serde_helpers::{millis_to_iso, serialize_millis_iso};
 use crate::models::user::PartialUser;
+
+pub fn is_timeout_active(until_ms: Option<u64>, now_ms: u64) -> bool {
+    until_ms.is_some_and(|ts| ts > now_ms)
+}
 
 #[derive(Debug, Clone, FromRow)]
 pub struct GuildMemberRow {
     pub joined_at: u64,
     pub nick: Option<String>,
+    pub communication_disabled_until: Option<u64>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -21,6 +27,7 @@ pub struct GuildMemberUserRow {
     pub user_id: String,
     pub joined_at: u64,
     pub nick: Option<String>,
+    pub communication_disabled_until: Option<u64>,
     pub username: String,
     pub discriminator: String,
     pub global_name: Option<String>,
@@ -30,6 +37,14 @@ pub struct GuildMemberUserRow {
 }
 
 impl GuildMemberUserRow {
+    pub const SELECT_FROM: &'static str = r#"
+        SELECT
+            gm.user_id, gm.joined_at, gm.nick, gm.communication_disabled_until,
+            u.username, u.discriminator, u.global_name, u.avatar, u.bot, u.public_flags
+        FROM guild_members gm
+        INNER JOIN users u ON u.id = gm.user_id
+    "#;
+
     pub fn into_partial_user(self) -> PartialUser {
         PartialUser {
             id: self.user_id,
@@ -46,9 +61,10 @@ impl GuildMemberUserRow {
     pub fn into_member_response(self, roles: Vec<String>) -> GuildMemberResponse {
         let joined_at = self.joined_at;
         let nick = self.nick.clone();
+        let communication_disabled_until = self.communication_disabled_until;
         GuildMemberResponse {
             user: self.into_partial_user(),
-            member: GuildMemberFields::new(nick, roles, joined_at),
+            member: GuildMemberFields::new(nick, roles, joined_at, communication_disabled_until),
         }
     }
 }
@@ -73,7 +89,13 @@ pub struct GuildMemberFields {
 }
 
 impl GuildMemberFields {
-    pub fn new(nick: Option<String>, roles: Vec<String>, joined_at: u64) -> Self {
+    pub fn new(
+        nick: Option<String>,
+        roles: Vec<String>,
+        joined_at: u64,
+        communication_disabled_until: Option<u64>,
+    ) -> Self {
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
         Self {
             nick,
             avatar: None,
@@ -81,9 +103,9 @@ impl GuildMemberFields {
             accent_color: None,
             roles,
             joined_at,
-            mute: false,
+            mute: is_timeout_active(communication_disabled_until, now_ms),
             deaf: false,
-            communication_disabled_until: None,
+            communication_disabled_until: communication_disabled_until.map(millis_to_iso),
         }
     }
 }
@@ -102,4 +124,72 @@ pub struct GuildMemberResponse {
     pub user: PartialUser,
     #[serde(flatten)]
     pub member: GuildMemberFields,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct GuildMemberSearchRow {
+    pub user_id: String,
+    pub joined_at: u64,
+    pub nick: Option<String>,
+    pub join_source_type: Option<u8>,
+    pub source_invite_code: Option<String>,
+    pub inviter_id: Option<String>,
+    pub username: String,
+    pub discriminator: String,
+    pub global_name: Option<String>,
+    pub bot: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct GuildMemberSearchSupplemental {
+    pub join_source_type: Option<u8>,
+    pub source_invite_code: Option<String>,
+    pub inviter_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GuildMemberSearchResult {
+    pub id: String,
+    pub guild_id: String,
+    pub user_id: String,
+    pub username: String,
+    pub discriminator: String,
+    pub global_name: Option<String>,
+    pub nickname: Option<String>,
+    pub role_ids: Vec<String>,
+    pub joined_at: u64,
+    pub supplemental: GuildMemberSearchSupplemental,
+    pub is_bot: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GuildMemberSearchResponse {
+    pub guild_id: String,
+    pub members: Vec<GuildMemberSearchResult>,
+    pub page_result_count: usize,
+    pub total_result_count: u64,
+    pub indexing: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_status_controls_mute_and_iso_timestamp() {
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+
+        let none = GuildMemberFields::new(None, vec![], now_ms, None);
+        assert!(!none.mute);
+        assert_eq!(none.communication_disabled_until, None);
+
+        let past =
+            GuildMemberFields::new(None, vec![], now_ms, Some(now_ms.saturating_sub(60_000)));
+        assert!(!past.mute);
+        assert!(past.communication_disabled_until.is_some());
+
+        let future = GuildMemberFields::new(None, vec![], now_ms, Some(now_ms + 120_000));
+        assert!(future.mute);
+        assert!(future.communication_disabled_until.is_some());
+    }
 }

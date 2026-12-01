@@ -1,18 +1,21 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use sqlx::MySql;
+use serde_json::Value;
+use sqlx::{MySql, QueryBuilder};
 
 use crate::AppState;
+use crate::constants::audit_log::AuditLogActionType;
 use crate::constants::channel::{ChannelType, OverwriteType};
 use crate::constants::flags::PermissionFlags;
 use crate::constants::gateway::events;
 use crate::constants::limits::MAX_CHANNEL_OVERWRITES;
 use crate::error::{AppError, ValidationCode};
 use crate::gateway::session::GatewaySession;
+use crate::models::audit_log::AuditLogOptions;
 use crate::models::channel::{ChannelResponse, ChannelRow, PermissionOverwrite};
 use crate::models::rest::channels::{PermissionOverwriteInput, SetPermissionOverwriteRequest};
-use crate::services::{permission_service, queries};
+use crate::services::{audit_log_service, permission_service, queries};
 use crate::utils::snowflake::validate_snowflake;
 
 use super::forum::{fetch_channel_forum_tags, fetch_guild_forum_tags};
@@ -24,6 +27,7 @@ pub async fn set_permission_overwrite(
     user_id: &str,
     can_write_thread_perms: bool,
     payload: SetPermissionOverwriteRequest,
+    audit_reason: Option<&str>,
 ) -> Result<(), AppError> {
     let current = sqlx::query_as::<_, ChannelRow>(&format!(
         "SELECT {} FROM channels WHERE id = ?",
@@ -145,6 +149,18 @@ pub async fn set_permission_overwrite(
 
     crate::gateway::handlers::lazy_request::refresh_guild_member_lists(state, &guild_id).await;
 
+    record_overwrite_diff_audit(
+        state,
+        &guild_id,
+        updated.base.kind,
+        channel_id,
+        user_id,
+        audit_reason,
+        &old_overwrites,
+        &updated.permission_overwrites,
+    )
+    .await;
+
     Ok(())
 }
 
@@ -154,6 +170,7 @@ pub async fn delete_permission_overwrite(
     overwrite_id: &str,
     user_id: &str,
     can_write_thread_perms: bool,
+    audit_reason: Option<&str>,
 ) -> Result<(), AppError> {
     let current = sqlx::query_as::<_, ChannelRow>(&format!(
         "SELECT {} FROM channels WHERE id = ?",
@@ -303,7 +320,147 @@ pub async fn delete_permission_overwrite(
 
     crate::gateway::handlers::lazy_request::refresh_guild_member_lists(state, &guild_id).await;
 
+    record_overwrite_diff_audit(
+        state,
+        &guild_id,
+        updated.base.kind,
+        channel_id,
+        user_id,
+        audit_reason,
+        &old_overwrites,
+        &updated.permission_overwrites,
+    )
+    .await;
+
     Ok(())
+}
+
+fn overwrite_audit_snapshot(ow: &PermissionOverwrite) -> [(&'static str, Value); 4] {
+    [
+        ("id", Value::String(ow.id.clone())),
+        ("type", Value::String(ow.kind.to_string())),
+        ("allow", Value::String(ow.allow.to_string())),
+        ("deny", Value::String(ow.deny.to_string())),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn record_overwrite_diff_audit(
+    state: &AppState,
+    guild_id: &str,
+    channel_kind: u32,
+    channel_id: &str,
+    actor_id: &str,
+    reason: Option<&str>,
+    old_overwrites: &[PermissionOverwrite],
+    new_overwrites: &[PermissionOverwrite],
+) {
+    let old_by_id: HashMap<&str, &PermissionOverwrite> =
+        old_overwrites.iter().map(|o| (o.id.as_str(), o)).collect();
+    let new_by_id: HashMap<&str, &PermissionOverwrite> =
+        new_overwrites.iter().map(|o| (o.id.as_str(), o)).collect();
+
+    let mut entries: Vec<(
+        AuditLogActionType,
+        &PermissionOverwrite,
+        Vec<crate::models::audit_log::AuditLogChange>,
+    )> = Vec::new();
+
+    for old_ow in old_overwrites {
+        match new_by_id.get(old_ow.id.as_str()) {
+            None => {
+                let snap = overwrite_audit_snapshot(old_ow);
+                entries.push((
+                    AuditLogActionType::ChannelOverwriteDelete,
+                    old_ow,
+                    audit_log_service::compute_snapshot_changes(Some(&snap), None),
+                ));
+            }
+            Some(&new_ow) if new_ow != old_ow => {
+                let prev = overwrite_audit_snapshot(old_ow);
+                let next = overwrite_audit_snapshot(new_ow);
+                let changes = audit_log_service::compute_snapshot_changes(Some(&prev), Some(&next));
+                if !changes.is_empty() {
+                    entries.push((AuditLogActionType::ChannelOverwriteUpdate, new_ow, changes));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    for new_ow in new_overwrites {
+        if !old_by_id.contains_key(new_ow.id.as_str()) {
+            let snap = overwrite_audit_snapshot(new_ow);
+            entries.push((
+                AuditLogActionType::ChannelOverwriteCreate,
+                new_ow,
+                audit_log_service::compute_snapshot_changes(None, Some(&snap)),
+            ));
+        }
+    }
+
+    if entries.is_empty() {
+        return;
+    }
+
+    let role_ids: Vec<&str> = entries
+        .iter()
+        .filter_map(|(_, ow, _)| {
+            (ow.kind == OverwriteType::Role as u32 && ow.id != guild_id).then_some(ow.id.as_str())
+        })
+        .collect();
+
+    let role_names: HashMap<String, String> = if role_ids.is_empty() {
+        HashMap::new()
+    } else {
+        let mut qb = QueryBuilder::<MySql>::new("SELECT id, name FROM roles WHERE guild_id = ");
+        qb.push_bind(guild_id);
+        qb.push(" AND id IN (");
+        let mut sep = qb.separated(", ");
+        for rid in role_ids {
+            sep.push_bind(rid);
+        }
+        qb.push(")");
+        match qb
+            .build_query_as::<(String, String)>()
+            .fetch_all(&state.db)
+            .await
+        {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(_) => HashMap::new(),
+        }
+    };
+
+    let thread_scoped =
+        ChannelType::requires_channel_threads_capability(channel_kind).then_some(true);
+
+    for (action, ow, changes) in entries {
+        let role_name = if ow.kind == OverwriteType::Role as u32 && ow.id != guild_id {
+            role_names.get(&ow.id).cloned()
+        } else {
+            None
+        };
+        audit_log_service::record_best_effort(
+            state,
+            audit_log_service::RecordAuditLog {
+                guild_id,
+                actor_id,
+                action,
+                target_id: Some(channel_id),
+                reason,
+                options: AuditLogOptions {
+                    id: Some(ow.id.clone()),
+                    kind: Some(ow.kind),
+                    channel_id: Some(channel_id.to_string()),
+                    role_name,
+                    thread_scoped,
+                    ..Default::default()
+                },
+                changes,
+            },
+        )
+        .await;
+    }
 }
 
 pub(super) async fn replace_channel_overwrites(

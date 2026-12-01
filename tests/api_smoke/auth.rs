@@ -1,0 +1,165 @@
+use reqwest::StatusCode;
+use serde_json::Value;
+
+use rigel_server::settings::RegistrationMode;
+
+use crate::spawn_test_server;
+
+#[tokio::test]
+async fn auth_rejection_validation_and_closed_registration_work_deterministically() {
+    let base = spawn_test_server(RegistrationMode::Closed, vec!["*".to_string()]).await;
+    let client = reqwest::Client::new();
+
+    for (method, path) in [
+        (reqwest::Method::GET, "/api/users/@me"),
+        (reqwest::Method::GET, "/api/users/@me/guilds"),
+        (reqwest::Method::PATCH, "/api/users/@me/settings"),
+        (reqwest::Method::POST, "/api/guilds"),
+        (reqwest::Method::GET, "/api/guilds/123456/invites"),
+        (reqwest::Method::GET, "/api/v9/guilds/123456/invites"),
+        (reqwest::Method::DELETE, "/api/guilds/123456/members/789012"),
+        (
+            reqwest::Method::DELETE,
+            "/api/v9/guilds/123456/members/789012",
+        ),
+        (reqwest::Method::PATCH, "/api/guilds/123456/members/789012"),
+        (reqwest::Method::PATCH, "/api/guilds/123456/members/@me"),
+        (reqwest::Method::POST, "/api/guilds/123456/members-search"),
+        (
+            reqwest::Method::POST,
+            "/api/v9/guilds/123456/members-search",
+        ),
+        (reqwest::Method::GET, "/api/guilds/123456/bans"),
+        (reqwest::Method::GET, "/api/v9/guilds/123456/bans"),
+        (reqwest::Method::GET, "/api/guilds/123456/bans/789012"),
+        (reqwest::Method::PUT, "/api/guilds/123456/bans/789012"),
+        (reqwest::Method::DELETE, "/api/guilds/123456/bans/789012"),
+        (reqwest::Method::GET, "/api/channels/123456/invites"),
+        (reqwest::Method::GET, "/api/v9/channels/123456/invites"),
+        (reqwest::Method::GET, "/api/channels/123456/messages"),
+        (
+            reqwest::Method::POST,
+            "/api/channels/123456/messages/bulk-delete",
+        ),
+        (
+            reqwest::Method::POST,
+            "/api/v9/channels/123456/messages/bulk-delete",
+        ),
+        (reqwest::Method::GET, "/api/guilds/123456/audit-logs"),
+        (reqwest::Method::GET, "/api/v9/guilds/123456/audit-logs"),
+    ] {
+        let res = client
+            .request(method, format!("{base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let body: Value = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["code"], "MISSING_AUTHORIZATION");
+    }
+
+    let bad_token = client
+        .get(format!("{base}/api/users/@me"))
+        .header("authorization", "Bearer invalid.session.sig")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_token.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = serde_json::from_slice(&bad_token.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["code"], "INVALID_AUTH_TOKEN");
+
+    let bad_json = client
+        .post(format!("{base}/api/auth/login"))
+        .header("content-type", "application/json")
+        .body("{not valid json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(&bad_json.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["code"], "INVALID_FORM_BODY");
+
+    let reg_closed = client
+        .post(format!("{base}/api/auth/register"))
+        .header("content-type", "application/json")
+        .body(r#"{"username":"alice","password":"strongpassword"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_closed.status(), StatusCode::FORBIDDEN);
+    let body: Value = serde_json::from_slice(&reg_closed.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["code"], "REGISTRATION_CLOSED");
+
+    let suggest = client
+        .post(format!("{base}/api/auth/username-suggestions"))
+        .header("content-type", "application/json")
+        .body(r#"{"global_name":"Jean Dupont!"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(suggest.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&suggest.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["suggestions"][0], "jean_dupont");
+}
+
+#[tokio::test]
+async fn cors_allows_only_configured_origins_and_auth_rate_limit_triggers_429() {
+    let base = spawn_test_server(
+        RegistrationMode::Open,
+        vec!["https://app.example.com".to_string()],
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    let allowed = client
+        .get(format!("{base}/api/ping"))
+        .header("origin", "https://app.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://app.example.com")
+    );
+
+    let disallowed = client
+        .get(format!("{base}/api/ping"))
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        disallowed
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+
+    for _ in 0..15 {
+        let res = client
+            .post(format!("{base}/api/auth/login"))
+            .header("content-type", "application/json")
+            .body("{bad")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let throttled = client
+        .post(format!("{base}/api/auth/login"))
+        .header("content-type", "application/json")
+        .body("{bad")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(throttled.headers().contains_key("retry-after"));
+    let body: Value = serde_json::from_slice(&throttled.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["code"], "RATE_LIMITED");
+    assert_eq!(body["global"], false);
+    assert!(body["retry_after"].as_f64().is_some_and(|v| v > 0.0));
+}

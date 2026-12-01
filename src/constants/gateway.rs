@@ -21,6 +21,14 @@ pub const READY_VERSION: u8 = 1;
 pub const MEMBER_LIST_RANGE_MAX_SPAN: i64 = 99;
 pub const LARGE_GUILD_THRESHOLD: usize = 250;
 pub const MAX_IGNORED_EVENTS: usize = 256;
+pub const REQUEST_GUILD_MEMBERS_CHUNK_SIZE: usize = 1_000;
+pub const REQUEST_GUILD_MEMBERS_FULL_LIST_LIMIT: u32 = 100_000;
+pub const REQUEST_GUILD_MEMBERS_DEFAULT_QUERY_LIMIT: u32 = 25;
+pub const REQUEST_GUILD_MEMBERS_ACCOUNT_WINDOW_MS: u64 = 10_000;
+pub const REQUEST_GUILD_MEMBERS_ACCOUNT_MAX: usize = 12;
+pub const REQUEST_GUILD_MEMBERS_GUILD_WINDOW_MS: u64 = 10_000;
+pub const REQUEST_GUILD_MEMBERS_GUILD_MAX: usize = 40;
+pub const REQUEST_GUILD_MEMBERS_BOT_FULL_LIST_COOLDOWN_MS: u64 = 30_000;
 
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -146,6 +154,7 @@ pub mod events {
     pub const READY: &str = "READY";
     pub const SESSIONS_REPLACE: &str = "SESSIONS_REPLACE";
     pub const RESUMED: &str = "RESUMED";
+    pub const RATE_LIMITED: &str = "RATE_LIMITED";
     pub const GUILD_CREATE: &str = "GUILD_CREATE";
     pub const GUILD_UPDATE: &str = "GUILD_UPDATE";
     pub const GUILD_DELETE: &str = "GUILD_DELETE";
@@ -167,10 +176,15 @@ pub mod events {
     pub const GUILD_MEMBER_ADD: &str = "GUILD_MEMBER_ADD";
     pub const GUILD_MEMBER_UPDATE: &str = "GUILD_MEMBER_UPDATE";
     pub const GUILD_MEMBER_REMOVE: &str = "GUILD_MEMBER_REMOVE";
+    pub const GUILD_MEMBERS_CHUNK: &str = "GUILD_MEMBERS_CHUNK";
     pub const GUILD_MEMBER_LIST_UPDATE: &str = "GUILD_MEMBER_LIST_UPDATE";
+    pub const GUILD_AUDIT_LOG_ENTRY_CREATE: &str = "GUILD_AUDIT_LOG_ENTRY_CREATE";
+    pub const GUILD_BAN_ADD: &str = "GUILD_BAN_ADD";
+    pub const GUILD_BAN_REMOVE: &str = "GUILD_BAN_REMOVE";
     pub const MESSAGE_CREATE: &str = "MESSAGE_CREATE";
     pub const MESSAGE_UPDATE: &str = "MESSAGE_UPDATE";
     pub const MESSAGE_DELETE: &str = "MESSAGE_DELETE";
+    pub const MESSAGE_DELETE_BULK: &str = "MESSAGE_DELETE_BULK";
     pub const MESSAGE_ACK: &str = "MESSAGE_ACK";
     pub const TYPING_START: &str = "TYPING_START";
     pub const PRESENCE_UPDATE: &str = "PRESENCE_UPDATE";

@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 
 use chrono::Utc;
+use serde_json::Value;
 use sqlx::{MySql, QueryBuilder};
 
 use crate::AppState;
+use crate::constants::audit_log::AuditLogActionType;
 use crate::constants::channel::{ChannelType, OverwriteType};
 use crate::constants::flags::{PermissionFlags, UserFlags};
 use crate::constants::gateway::events;
@@ -14,11 +16,14 @@ use crate::constants::limits::{
     MAX_GUILDS_PAGE_LIMIT, MAX_GUILDS_PER_USER, MAX_VERIFICATION_LEVEL, MIN_AFK_TIMEOUT,
 };
 use crate::error::{AppError, ValidationCode};
+use crate::models::audit_log::AuditLogOptions;
 use crate::models::gateway::events::GuildDeleteEvent;
 use crate::models::guild::{Guild, GuildRow};
 use crate::models::rest::guilds::{CreateGuildRequest, ListGuildsQuery, UpdateGuildRequest};
 use crate::models::role::RolePerm;
-use crate::services::{channel, member_service, permission_service, queries, role};
+use crate::services::{
+    audit_log_service, channel, member_service, permission_service, queries, role,
+};
 use crate::settings::GuildCreationPolicy;
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
 use crate::utils::validation::{reject_control_chars, validate_asset_opt};
@@ -247,12 +252,15 @@ pub async fn create_guild(
         }
     }
 
-    sqlx::query("INSERT INTO guild_members (guild_id, user_id, joined_at) VALUES (?, ?, ?)")
-        .bind(&guild_id)
-        .bind(owner_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO guild_members (guild_id, user_id, joined_at, join_source_type) VALUES (?, ?, ?, ?)",
+    )
+    .bind(&guild_id)
+    .bind(owner_id)
+    .bind(now)
+    .bind(crate::constants::audit_log::JoinSourceType::Creator as u8)
+    .execute(&mut *tx)
+    .await?;
 
     tx.commit().await?;
 
@@ -340,6 +348,7 @@ pub async fn update_guild(
     guild_id: &str,
     user_id: &str,
     payload: UpdateGuildRequest,
+    audit_reason: Option<&str>,
 ) -> Result<Guild, AppError> {
     let perms = permission_service::compute_guild_permissions(state, guild_id, user_id).await?;
     if !perms.contains(PermissionFlags::MANAGE_GUILD) {
@@ -617,6 +626,8 @@ pub async fn update_guild(
         has_updates = true;
     }
 
+    let prev_snapshot = guild_audit_snapshot(&Guild::from(current.clone()));
+
     if !has_updates {
         tx.commit().await?;
         return Ok(Guild::from(current));
@@ -638,7 +649,56 @@ pub async fn update_guild(
         .dispatch_guild(events::GUILD_UPDATE, &updated, guild_id)
         .await;
 
+    let next_snapshot = guild_audit_snapshot(&updated);
+    audit_log_service::record_best_effort(
+        state,
+        audit_log_service::RecordAuditLog {
+            guild_id,
+            actor_id: user_id,
+            action: AuditLogActionType::GuildUpdate,
+            target_id: Some(guild_id),
+            reason: audit_reason,
+            options: AuditLogOptions::default(),
+            changes: audit_log_service::compute_snapshot_changes(
+                Some(&prev_snapshot),
+                Some(&next_snapshot),
+            ),
+        },
+    )
+    .await;
+
     Ok(updated)
+}
+
+fn guild_audit_snapshot(guild: &Guild) -> Vec<(&'static str, Value)> {
+    let opt_str = |v: &Option<String>| {
+        v.as_deref()
+            .map_or(Value::Null, |s| Value::String(s.to_string()))
+    };
+    vec![
+        ("name", Value::String(guild.name.clone())),
+        ("owner_id", Value::String(guild.owner_id.clone())),
+        ("vanity_url_code", opt_str(&guild.vanity_url_code)),
+        ("icon_hash", opt_str(&guild.icon)),
+        ("banner_hash", opt_str(&guild.banner)),
+        ("verification_level", Value::from(guild.verification_level)),
+        ("nsfw", Value::Bool(guild.nsfw)),
+        (
+            "explicit_content_filter",
+            Value::from(guild.explicit_content_filter),
+        ),
+        (
+            "default_message_notifications",
+            Value::from(guild.default_message_notifications),
+        ),
+        ("system_channel_id", opt_str(&guild.system_channel_id)),
+        (
+            "system_channel_flags",
+            Value::from(guild.system_channel_flags),
+        ),
+        ("afk_channel_id", opt_str(&guild.afk_channel_id)),
+        ("afk_timeout", Value::from(guild.afk_timeout)),
+    ]
 }
 
 pub async fn delete_guild(state: &AppState, guild_id: &str, user_id: &str) -> Result<(), AppError> {

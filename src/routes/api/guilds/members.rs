@@ -7,7 +7,7 @@ use axum::{
 
 use crate::AppState;
 use crate::error::AppError;
-use crate::extractors::{AppJson, AuthUser};
+use crate::extractors::{AppJson, AuditReason, AuthUser};
 use crate::models::guild_member::GuildMemberResponse;
 use crate::models::rest::guilds::{
     ListMembersQuery, UpdateCurrentMemberRequest, UpdateGuildMemberRequest,
@@ -18,7 +18,10 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(get_members))
         .route("/@me", get(get_current_member).patch(update_current_member))
-        .route("/{user_id}", get(get_member).patch(update_member))
+        .route(
+            "/{user_id}",
+            get(get_member).patch(update_member).delete(remove_member),
+        )
         .route(
             "/{user_id}/roles/{role_id}",
             put(add_member_role).delete(remove_member_role),
@@ -55,11 +58,18 @@ async fn get_current_member(
 async fn update_current_member(
     State(state): State<AppState>,
     auth: AuthUser,
+    audit_reason: AuditReason,
     Path(guild_id): Path<String>,
     AppJson(payload): AppJson<UpdateCurrentMemberRequest>,
 ) -> Result<Json<GuildMemberResponse>, AppError> {
-    let member =
-        member_service::update_current_member(&state, &guild_id, &auth.user_id, payload).await?;
+    let member = member_service::update_current_member(
+        &state,
+        &guild_id,
+        &auth.user_id,
+        payload,
+        audit_reason.as_deref(),
+    )
+    .await?;
     Ok(Json(member))
 }
 
@@ -76,29 +86,71 @@ async fn get_member(
 async fn update_member(
     State(state): State<AppState>,
     auth: AuthUser,
+    audit_reason: AuditReason,
     Path((guild_id, user_id)): Path<(String, String)>,
     AppJson(payload): AppJson<UpdateGuildMemberRequest>,
 ) -> Result<Json<GuildMemberResponse>, AppError> {
-    let member =
-        member_service::update_member(&state, &guild_id, &auth.user_id, &user_id, payload).await?;
+    let member = member_service::update_member(
+        &state,
+        &guild_id,
+        &auth.user_id,
+        &user_id,
+        payload,
+        audit_reason.as_deref(),
+    )
+    .await?;
     Ok(Json(member))
+}
+
+async fn remove_member(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    audit_reason: AuditReason,
+    Path((guild_id, user_id)): Path<(String, String)>,
+) -> Result<StatusCode, AppError> {
+    member_service::kick_member(
+        &state,
+        &guild_id,
+        &auth.user_id,
+        &user_id,
+        audit_reason.as_deref(),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn add_member_role(
     State(state): State<AppState>,
     auth: AuthUser,
+    audit_reason: AuditReason,
     Path((guild_id, user_id, role_id)): Path<(String, String, String)>,
 ) -> Result<StatusCode, AppError> {
-    member_service::add_member_role(&state, &guild_id, &auth.user_id, &user_id, &role_id).await?;
+    member_service::add_member_role(
+        &state,
+        &guild_id,
+        &auth.user_id,
+        &user_id,
+        &role_id,
+        audit_reason.as_deref(),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn remove_member_role(
     State(state): State<AppState>,
     auth: AuthUser,
+    audit_reason: AuditReason,
     Path((guild_id, user_id, role_id)): Path<(String, String, String)>,
 ) -> Result<StatusCode, AppError> {
-    member_service::remove_member_role(&state, &guild_id, &auth.user_id, &user_id, &role_id)
-        .await?;
+    member_service::remove_member_role(
+        &state,
+        &guild_id,
+        &auth.user_id,
+        &user_id,
+        &role_id,
+        audit_reason.as_deref(),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

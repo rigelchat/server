@@ -699,7 +699,17 @@ pub async fn join_guild(state: &AppState, user_id: &str, guild_id: &str) -> Resu
         return Err(AppError::discovery_not_discoverable());
     }
 
-    crate::services::member_service::add_member_to_guild(state, user_id, guild_id).await
+    crate::services::member_service::add_member_to_guild_with_source(
+        state,
+        user_id,
+        guild_id,
+        Some(crate::services::member_service::JoinSource {
+            kind: crate::constants::audit_log::JoinSourceType::Discovery,
+            invite_code: None,
+            inviter_id: None,
+        }),
+    )
+    .await
 }
 
 pub async fn get_discovery_status(

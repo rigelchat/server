@@ -45,6 +45,91 @@ pub async fn run(pool: &MySqlPool) -> Result<u32, sqlx::Error> {
         );
     }
 
+    if version < 3 {
+        ensure_column(
+            pool,
+            "guild_members",
+            "communication_disabled_until",
+            "ALTER TABLE guild_members ADD COLUMN communication_disabled_until BIGINT UNSIGNED DEFAULT NULL",
+        )
+        .await?;
+        ensure_column(
+            pool,
+            "guild_members",
+            "join_source_type",
+            "ALTER TABLE guild_members ADD COLUMN join_source_type TINYINT UNSIGNED DEFAULT NULL",
+        )
+        .await?;
+        ensure_column(
+            pool,
+            "guild_members",
+            "source_invite_code",
+            "ALTER TABLE guild_members ADD COLUMN source_invite_code VARCHAR(16) DEFAULT NULL",
+        )
+        .await?;
+        ensure_column(
+            pool,
+            "guild_members",
+            "inviter_id",
+            "ALTER TABLE guild_members ADD COLUMN inviter_id VARCHAR(20) DEFAULT NULL",
+        )
+        .await?;
+
+        ensure_column(
+            pool,
+            "guild_bans",
+            "moderator_id",
+            "ALTER TABLE guild_bans ADD COLUMN moderator_id VARCHAR(20) NOT NULL DEFAULT '0'",
+        )
+        .await?;
+        ensure_column(
+            pool,
+            "guild_bans",
+            "expires_at",
+            "ALTER TABLE guild_bans ADD COLUMN expires_at BIGINT UNSIGNED DEFAULT NULL",
+        )
+        .await?;
+        ensure_index(
+            pool,
+            "guild_bans",
+            "idx_guild_bans_guild_expires",
+            "ALTER TABLE guild_bans ADD INDEX idx_guild_bans_guild_expires (guild_id, expires_at)",
+        )
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS guild_audit_logs (
+                id VARCHAR(20) NOT NULL PRIMARY KEY,
+                id_num BIGINT UNSIGNED GENERATED ALWAYS AS (CAST(id AS UNSIGNED)) VIRTUAL,
+                guild_id VARCHAR(20) NOT NULL,
+                user_id VARCHAR(20) NOT NULL,
+                target_id VARCHAR(64) DEFAULT NULL,
+                action_type INT UNSIGNED NOT NULL,
+                reason VARCHAR(512) DEFAULT NULL,
+                options_json TEXT DEFAULT NULL,
+                changes_json MEDIUMTEXT DEFAULT NULL,
+                created_at BIGINT UNSIGNED NOT NULL,
+                INDEX idx_audit_logs_guild_idnum (guild_id, id_num),
+                INDEX idx_audit_logs_guild_user_idnum (guild_id, user_id, id_num),
+                INDEX idx_audit_logs_guild_action_idnum (guild_id, action_type, id_num),
+                INDEX idx_audit_logs_created_at (created_at),
+                FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE CASCADE
+            )
+            "#,
+        )
+        .execute(pool)
+        .await?;
+
+        record(pool, 3, "add_moderation_and_audit_logs").await?;
+        version = 3;
+        info!(
+            version,
+            name = "add_moderation_and_audit_logs",
+            "Applied database migration"
+        );
+    }
+
     Ok(version)
 }
 
@@ -53,6 +138,33 @@ pub async fn current_version(pool: &MySqlPool) -> Result<u32, sqlx::Error> {
         .fetch_one(pool)
         .await?;
     Ok(version.unwrap_or(0))
+}
+
+async fn ensure_column(
+    pool: &MySqlPool,
+    table: &str,
+    column_name: &str,
+    alter_sql: &str,
+) -> Result<(), sqlx::Error> {
+    let exists: Option<(i32,)> = sqlx::query_as(
+        r#"
+        SELECT 1
+        FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = ?
+          AND COLUMN_NAME = ?
+        LIMIT 1
+        "#,
+    )
+    .bind(table)
+    .bind(column_name)
+    .fetch_optional(pool)
+    .await?;
+
+    if exists.is_none() {
+        sqlx::query(alter_sql).execute(pool).await?;
+    }
+    Ok(())
 }
 
 async fn ensure_index(

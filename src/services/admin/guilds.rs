@@ -1,11 +1,15 @@
 use std::collections::HashMap;
 
 use chrono::Utc;
+use serde_json::Value;
 use sqlx::{FromRow, MySql, QueryBuilder, mysql::MySqlPool};
 
+use crate::constants::audit_log::AuditLogActionType;
 use crate::constants::channel::ChannelType;
 use crate::constants::guild::{DiscoveryApplicationStatus, DiscoveryCategory, VerificationLevel};
 use crate::error::{AppError, ValidationCode};
+use crate::models::audit_log::{AuditLogChange, AuditLogOptions};
+use crate::services::{audit_log_service, ban_service};
 use crate::utils::snowflake::DISCORD_SNOWFLAKE;
 
 use super::escape_like;
@@ -394,6 +398,24 @@ pub async fn transfer_ownership(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+
+    audit_log_service::record_admin_best_effort(
+        db,
+        audit_log_service::RecordAuditLog {
+            guild_id,
+            actor_id: "0",
+            action: AuditLogActionType::GuildUpdate,
+            target_id: Some(guild_id),
+            reason: None,
+            options: AuditLogOptions::default(),
+            changes: vec![AuditLogChange {
+                key: "owner_id".to_string(),
+                old_value: Some(Value::String(owner_id)),
+                new_value: Some(Value::String(new_owner_id.to_string())),
+            }],
+        },
+    )
+    .await;
     Ok(())
 }
 
@@ -415,30 +437,26 @@ pub async fn kick_member(db: &MySqlPool, guild_id: &str, user_id: &str) -> Resul
         ));
     }
 
-    sqlx::query("DELETE FROM guild_member_roles WHERE guild_id = ? AND user_id = ?")
-        .bind(guild_id)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-
-    let res = sqlx::query("DELETE FROM guild_members WHERE guild_id = ? AND user_id = ?")
-        .bind(guild_id)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-    if res.rows_affected() == 0 {
+    let (removed, _) =
+        crate::services::member_service::remove_member_tx(&mut tx, guild_id, user_id).await?;
+    if !removed {
         return Err(AppError::unknown_member());
     }
 
-    sqlx::query(
-        "DELETE rs FROM read_states rs INNER JOIN channels c ON c.id = rs.channel_id WHERE rs.user_id = ? AND c.guild_id = ?",
-    )
-    .bind(user_id)
-    .bind(guild_id)
-    .execute(&mut *tx)
-    .await?;
-
     tx.commit().await?;
+    audit_log_service::record_admin_best_effort(
+        db,
+        audit_log_service::RecordAuditLog {
+            guild_id,
+            actor_id: "0",
+            action: AuditLogActionType::MemberKick,
+            target_id: Some(user_id),
+            reason: None,
+            options: AuditLogOptions::default(),
+            changes: Vec::new(),
+        },
+    )
+    .await;
     Ok(())
 }
 
@@ -465,23 +483,7 @@ pub async fn ban_member(
         ));
     }
 
-    sqlx::query("DELETE FROM guild_member_roles WHERE guild_id = ? AND user_id = ?")
-        .bind(guild_id)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM guild_members WHERE guild_id = ? AND user_id = ?")
-        .bind(guild_id)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "DELETE rs FROM read_states rs INNER JOIN channels c ON c.id = rs.channel_id WHERE rs.user_id = ? AND c.guild_id = ?",
-    )
-    .bind(user_id)
-    .bind(guild_id)
-    .execute(&mut *tx)
-    .await?;
+    let _ = crate::services::member_service::remove_member_tx(&mut tx, guild_id, user_id).await?;
 
     let clean_reason = reason
         .map(str::trim)
@@ -492,9 +494,13 @@ pub async fn ban_member(
 
     sqlx::query(
         r#"
-        INSERT INTO guild_bans (id, banned_at, guild_id, user_id, reason)
-        VALUES (?, ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE banned_at = VALUES(banned_at), reason = VALUES(reason)
+        INSERT INTO guild_bans (id, banned_at, guild_id, user_id, moderator_id, expires_at, reason)
+        VALUES (?, ?, ?, ?, '0', NULL, ?)
+        ON DUPLICATE KEY UPDATE
+            banned_at = VALUES(banned_at),
+            moderator_id = '0',
+            expires_at = NULL,
+            reason = VALUES(reason)
         "#,
     )
     .bind(&ban_id)
@@ -506,25 +512,110 @@ pub async fn ban_member(
     .await?;
 
     tx.commit().await?;
+
+    let snap = ban_service::ban_audit_snapshot(user_id, "0", now, None, clean_reason.as_deref());
+    audit_log_service::record_admin_best_effort(
+        db,
+        audit_log_service::RecordAuditLog {
+            guild_id,
+            actor_id: "0",
+            action: AuditLogActionType::MemberBanAdd,
+            target_id: Some(user_id),
+            reason: clean_reason.as_deref(),
+            options: AuditLogOptions::default(),
+            changes: audit_log_service::compute_snapshot_changes(None, Some(&snap)),
+        },
+    )
+    .await;
     Ok(())
 }
 
 pub async fn unban_user(db: &MySqlPool, guild_id: &str, user_id: &str) -> Result<bool, AppError> {
-    let res = sqlx::query("DELETE FROM guild_bans WHERE guild_id = ? AND user_id = ?")
-        .bind(guild_id)
-        .bind(user_id)
-        .execute(db)
+    let mut tx = db.begin().await?;
+    let existing = sqlx::query_as::<_, ban_service::BanRemovalRow>(&format!(
+        "SELECT {} FROM guild_bans WHERE guild_id = ? AND user_id = ? FOR UPDATE",
+        ban_service::BanRemovalRow::SELECT_COLS
+    ))
+    .bind(guild_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(ban_service::BanRemovalRow {
+        id: ban_id,
+        moderator_id: mod_id,
+        banned_at,
+        expires_at,
+        reason,
+    }) = existing
+    else {
+        return Ok(false);
+    };
+    sqlx::query("DELETE FROM guild_bans WHERE id = ?")
+        .bind(&ban_id)
+        .execute(&mut *tx)
         .await?;
-    Ok(res.rows_affected() > 0)
+    tx.commit().await?;
+
+    let snap =
+        ban_service::ban_audit_snapshot(user_id, &mod_id, banned_at, expires_at, reason.as_deref());
+    audit_log_service::record_admin_best_effort(
+        db,
+        audit_log_service::RecordAuditLog {
+            guild_id,
+            actor_id: "0",
+            action: AuditLogActionType::MemberBanRemove,
+            target_id: Some(user_id),
+            reason: None,
+            options: AuditLogOptions::default(),
+            changes: audit_log_service::compute_snapshot_changes(Some(&snap), None),
+        },
+    )
+    .await;
+    Ok(true)
 }
 
 pub async fn revoke_invite(db: &MySqlPool, guild_id: &str, code: &str) -> Result<bool, AppError> {
+    let existing: Option<(String, String, u32, u32, Option<u64>)> = sqlx::query_as(
+        "SELECT channel_id, inviter_id, max_uses, max_age, expires_at FROM invites WHERE guild_id = ? AND code = ? LIMIT 1",
+    )
+    .bind(guild_id)
+    .bind(code)
+    .fetch_optional(db)
+    .await?;
+
     let res = sqlx::query("DELETE FROM invites WHERE guild_id = ? AND code = ?")
         .bind(guild_id)
         .bind(code)
         .execute(db)
         .await?;
-    Ok(res.rows_affected() > 0)
+    if res.rows_affected() == 0 {
+        return Ok(false);
+    }
+
+    if let Some((channel_id, inviter_id, max_uses, max_age, _)) = existing {
+        audit_log_service::record_admin_best_effort(
+            db,
+            audit_log_service::RecordAuditLog {
+                guild_id,
+                actor_id: "0",
+                action: AuditLogActionType::InviteDelete,
+                target_id: Some(code),
+                reason: None,
+                options: AuditLogOptions {
+                    channel_id: Some(channel_id),
+                    inviter_id: Some(inviter_id),
+                    max_age: Some(max_age),
+                    max_uses: Some(max_uses),
+                    temporary: Some(false),
+                    ..Default::default()
+                },
+                changes: Vec::new(),
+            },
+        )
+        .await;
+    }
+    Ok(true)
 }
 
 pub async fn delete_channel(
@@ -580,7 +671,33 @@ pub async fn delete_channel(
         .await?;
 
     tx.commit().await?;
-    Ok(res.rows_affected() > 0)
+    let removed = res.rows_affected() > 0;
+    if removed {
+        let is_thread = ChannelType::is_thread(kind);
+        audit_log_service::record_admin_best_effort(
+            db,
+            audit_log_service::RecordAuditLog {
+                guild_id,
+                actor_id: "0",
+                action: if is_thread {
+                    AuditLogActionType::ThreadDelete
+                } else {
+                    AuditLogActionType::ChannelDelete
+                },
+                target_id: Some(channel_id),
+                reason: None,
+                options: AuditLogOptions {
+                    kind: Some(kind),
+                    thread_scoped: ChannelType::requires_channel_threads_capability(kind)
+                        .then_some(true),
+                    ..Default::default()
+                },
+                changes: Vec::new(),
+            },
+        )
+        .await;
+    }
+    Ok(removed)
 }
 
 pub async fn approve_discovery(db: &MySqlPool, guild_id: &str) -> Result<(), AppError> {

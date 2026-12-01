@@ -1,6 +1,8 @@
+use serde_json::Value;
 use sqlx::{MySql, QueryBuilder};
 
 use crate::AppState;
+use crate::constants::audit_log::AuditLogActionType;
 use crate::constants::channel::OverwriteType;
 use crate::constants::flags::PermissionFlags;
 use crate::constants::gateway::events;
@@ -8,10 +10,11 @@ use crate::constants::limits::{
     MAX_COLOR_VALUE, MAX_GUILD_ROLES, MAX_ROLE_NAME_LENGTH, MAX_ROLE_UNICODE_EMOJI_LENGTH,
 };
 use crate::error::{AppError, ValidationCode};
+use crate::models::audit_log::{AuditLogChange, AuditLogOptions};
 use crate::models::gateway::events::{GuildRoleBulkEvent, GuildRoleDeleteEvent, GuildRoleEvent};
 use crate::models::rest::roles::{CreateRoleRequest, UpdateRoleRequest};
 use crate::models::role::{Role, RoleRow};
-use crate::services::{member_service, permission_service};
+use crate::services::{audit_log_service, member_service, permission_service};
 use crate::utils::snowflake::DISCORD_SNOWFLAKE;
 use crate::utils::validation::{reject_control_chars, validate_asset_opt};
 
@@ -75,6 +78,7 @@ pub async fn create_role(
     user_id: &str,
     can_write_thread_perms: bool,
     payload: CreateRoleRequest,
+    audit_reason: Option<&str>,
 ) -> Result<Role, AppError> {
     let actor_perms =
         permission_service::compute_guild_permissions(state, guild_id, user_id).await?;
@@ -266,6 +270,21 @@ pub async fn create_role(
         )
         .await;
 
+    let snap = role_audit_snapshot(&role);
+    audit_log_service::record_best_effort(
+        state,
+        audit_log_service::RecordAuditLog {
+            guild_id,
+            actor_id: user_id,
+            action: AuditLogActionType::RoleCreate,
+            target_id: Some(&role.id),
+            reason: audit_reason,
+            options: AuditLogOptions::default(),
+            changes: audit_log_service::compute_snapshot_changes(None, Some(&snap)),
+        },
+    )
+    .await;
+
     if !can_write_thread_perms {
         role.permissions &= !PermissionFlags::THREAD_GATED_BITS.bits();
     }
@@ -279,6 +298,7 @@ pub async fn update_role(
     user_id: &str,
     can_write_thread_perms: bool,
     payload: UpdateRoleRequest,
+    audit_reason: Option<&str>,
 ) -> Result<Role, AppError> {
     let actor_perms =
         permission_service::compute_guild_permissions(state, guild_id, user_id).await?;
@@ -447,9 +467,11 @@ pub async fn update_role(
         }
     }
 
+    let prev_role = Role::from(current.clone());
+
     if !has_updates {
         tx.commit().await?;
-        return Ok(Role::from(current));
+        return Ok(prev_role);
     }
 
     query.push(" WHERE id = ");
@@ -481,6 +503,37 @@ pub async fn update_role(
         )
         .await;
 
+    let prev_snap = role_audit_snapshot(&prev_role);
+    let next_snap = role_audit_snapshot(&updated);
+    let mut changes =
+        audit_log_service::compute_snapshot_changes(Some(&prev_snap), Some(&next_snap));
+    if prev_role.permissions != updated.permissions {
+        changes.push(AuditLogChange {
+            key: "permissions_diff".to_string(),
+            old_value: None,
+            new_value: Some(audit_log_service::compute_permissions_diff(
+                prev_role.permissions,
+                updated.permissions,
+            )),
+        });
+    }
+    audit_log_service::record_best_effort(
+        state,
+        audit_log_service::RecordAuditLog {
+            guild_id,
+            actor_id: user_id,
+            action: AuditLogActionType::RoleUpdate,
+            target_id: Some(role_id),
+            reason: audit_reason,
+            options: AuditLogOptions {
+                role_name: Some(updated.name.clone()),
+                ..Default::default()
+            },
+            changes,
+        },
+    )
+    .await;
+
     if needs_member_list_refresh {
         crate::gateway::handlers::lazy_request::refresh_guild_member_lists(state, guild_id).await;
     }
@@ -496,6 +549,7 @@ pub async fn delete_role(
     guild_id: &str,
     role_id: &str,
     user_id: &str,
+    audit_reason: Option<&str>,
 ) -> Result<(), AppError> {
     let actor_perms =
         permission_service::compute_guild_permissions(state, guild_id, user_id).await?;
@@ -517,16 +571,20 @@ pub async fn delete_role(
         .await?
         .ok_or_else(AppError::unknown_guild)?;
 
-    let role_pos: Option<u32> =
-        sqlx::query_scalar("SELECT position FROM roles WHERE id = ? AND guild_id = ? FOR UPDATE")
-            .bind(role_id)
-            .bind(guild_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let target_row: Option<RoleRow> = sqlx::query_as(&format!(
+        "SELECT {} FROM roles WHERE id = ? AND guild_id = ? FOR UPDATE",
+        RoleRow::SELECT_COLS
+    ))
+    .bind(role_id)
+    .bind(guild_id)
+    .fetch_optional(&mut *tx)
+    .await?;
 
-    let Some(target_pos) = role_pos else {
+    let Some(target_row) = target_row else {
         return Err(AppError::unknown_role());
     };
+    let target_pos = target_row.position;
+    let deleted_role = Role::from(target_row);
 
     if user_id != owner_id {
         let highest_pos = highest_member_role_position(&mut *tx, guild_id, user_id).await?;
@@ -604,7 +662,44 @@ pub async fn delete_role(
 
     crate::gateway::handlers::lazy_request::refresh_guild_member_lists(state, guild_id).await;
 
+    let deleted_snap = role_audit_snapshot(&deleted_role);
+    audit_log_service::record_best_effort(
+        state,
+        audit_log_service::RecordAuditLog {
+            guild_id,
+            actor_id: user_id,
+            action: AuditLogActionType::RoleDelete,
+            target_id: Some(role_id),
+            reason: audit_reason,
+            options: AuditLogOptions::default(),
+            changes: audit_log_service::compute_snapshot_changes(Some(&deleted_snap), None),
+        },
+    )
+    .await;
+
     Ok(())
+}
+
+pub(crate) fn role_audit_snapshot(role: &Role) -> Vec<(&'static str, Value)> {
+    let opt_str = |v: &Option<String>| {
+        v.as_deref()
+            .map_or(Value::Null, |s| Value::String(s.to_string()))
+    };
+    vec![
+        ("role_id", Value::String(role.id.clone())),
+        ("name", Value::String(role.name.clone())),
+        ("permissions", Value::String(role.permissions.to_string())),
+        ("position", Value::from(role.position)),
+        (
+            "hoist_position",
+            role.hoist_position.map_or(Value::Null, Value::from),
+        ),
+        ("color", Value::from(role.color)),
+        ("icon_hash", opt_str(&role.icon)),
+        ("unicode_emoji", opt_str(&role.unicode_emoji)),
+        ("hoist", Value::Bool(role.hoist)),
+        ("mentionable", Value::Bool(role.mentionable)),
+    ]
 }
 
 fn validate_role_name(raw: &str) -> Result<String, AppError> {

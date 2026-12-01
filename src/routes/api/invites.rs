@@ -7,7 +7,7 @@ use axum::{
 
 use crate::AppState;
 use crate::error::AppError;
-use crate::extractors::AuthUser;
+use crate::extractors::{AuditReason, AuthUser};
 use crate::models::invite::InviteResponse;
 use crate::services::invite_service;
 
@@ -38,8 +38,9 @@ async fn accept_invite(
 async fn delete_invite(
     State(state): State<AppState>,
     auth: AuthUser,
+    audit_reason: AuditReason,
     Path(code): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    invite_service::delete_invite(&state, &code, &auth.user_id).await?;
+    invite_service::delete_invite(&state, &code, &auth.user_id, audit_reason.as_deref()).await?;
     Ok(StatusCode::NO_CONTENT)
 }

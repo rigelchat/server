@@ -1,8 +1,10 @@
 use chrono::Utc;
+use serde_json::Value;
 use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::constants::audit_log::AuditLogActionType;
 use crate::constants::channel::ChannelType;
 use crate::constants::flags::PermissionFlags;
 use crate::constants::guild::FEATURE_DISCOVERABLE;
@@ -12,11 +14,12 @@ use crate::constants::limits::{
     MAX_INVITES_PER_GUILD,
 };
 use crate::error::AppError;
+use crate::models::audit_log::AuditLogOptions;
 use crate::models::invite::{InviteChannel, InviteGuild, InviteMetadata, InviteResponse};
 use crate::models::rest::invites::CreateInviteRequest;
 use crate::models::serde_helpers::millis_to_iso;
 use crate::models::user::PartialUser;
-use crate::services::{member_service, permission_service, thread};
+use crate::services::{audit_log_service, member_service, permission_service, thread};
 
 const SELECT_INVITE_COLS: &str = r#"
     SELECT
@@ -129,6 +132,10 @@ struct InviteDeleteRow {
     channel_id: String,
     inviter_id: String,
     owner_id: String,
+    uses: u32,
+    max_uses: u32,
+    max_age: u32,
+    created_at: u64,
 }
 
 fn compute_max_age(created_at: u64, expires_at: Option<u64>) -> u32 {
@@ -292,6 +299,7 @@ pub async fn create_channel_invite(
     user_id: &str,
     can_use_threads: bool,
     payload: CreateInviteRequest,
+    audit_reason: Option<&str>,
 ) -> Result<InviteMetadata, AppError> {
     let (guild_id, channel_type): (String, u32) =
         sqlx::query_as("SELECT guild_id, type FROM channels WHERE id = ?")
@@ -373,6 +381,38 @@ pub async fn create_channel_invite(
     let (_, mut invite) = fetch_invite_details(state, &code).await?;
     invite.temporary = payload.temporary.unwrap_or(false);
 
+    let snap = invite_audit_snapshot(
+        &code,
+        channel_id,
+        &guild_id,
+        user_id,
+        0,
+        max_uses,
+        max_age,
+        invite.temporary,
+        created_at,
+    );
+    audit_log_service::record_best_effort(
+        state,
+        audit_log_service::RecordAuditLog {
+            guild_id: &guild_id,
+            actor_id: user_id,
+            action: AuditLogActionType::InviteCreate,
+            target_id: Some(&code),
+            reason: audit_reason,
+            options: AuditLogOptions {
+                channel_id: Some(channel_id.to_string()),
+                inviter_id: Some(user_id.to_string()),
+                max_age: Some(max_age),
+                max_uses: Some(max_uses),
+                temporary: Some(invite.temporary),
+                ..Default::default()
+            },
+            changes: audit_log_service::compute_snapshot_changes(None, Some(&snap)),
+        },
+    )
+    .await;
+
     Ok(InviteMetadata {
         invite,
         created_at,
@@ -416,7 +456,14 @@ pub async fn accept_invite(
         return Err(AppError::unknown_invite());
     }
 
-    let inserted = member_service::insert_member_tx(&mut tx, user_id, &guild_id).await?;
+    let source = member_service::JoinSource {
+        kind: crate::constants::audit_log::JoinSourceType::InstantInvite,
+        invite_code: Some(code),
+        inviter_id: invite.inviter.as_ref().map(|u| u.id.as_str()),
+    };
+    let inserted =
+        member_service::insert_member_tx_with_source(&mut tx, user_id, &guild_id, Some(source))
+            .await?;
     if !inserted {
         tx.rollback().await?;
         return Ok(invite);
@@ -437,11 +484,18 @@ pub async fn accept_invite(
     Ok(invite)
 }
 
-pub async fn delete_invite(state: &AppState, code: &str, user_id: &str) -> Result<(), AppError> {
+pub async fn delete_invite(
+    state: &AppState,
+    code: &str,
+    user_id: &str,
+    audit_reason: Option<&str>,
+) -> Result<(), AppError> {
     validate_invite_code(code)?;
     let row = sqlx::query_as::<_, InviteDeleteRow>(
         r#"
-        SELECT i.guild_id, i.channel_id, i.inviter_id, g.owner_id
+        SELECT i.guild_id, i.channel_id, i.inviter_id, g.owner_id,
+               i.uses, i.max_uses, i.created_at,
+               IF(i.expires_at IS NULL OR i.expires_at <= i.created_at, 0, CAST((i.expires_at - i.created_at) / 1000 AS UNSIGNED)) AS max_age
         FROM invites i
         INNER JOIN guilds g ON g.id = i.guild_id
         WHERE i.code = ?
@@ -476,7 +530,64 @@ pub async fn delete_invite(state: &AppState, code: &str, user_id: &str) -> Resul
         .execute(&state.db)
         .await?;
 
+    let snap = invite_audit_snapshot(
+        code,
+        &row.channel_id,
+        &row.guild_id,
+        &row.inviter_id,
+        row.uses,
+        row.max_uses,
+        row.max_age,
+        false,
+        row.created_at,
+    );
+    audit_log_service::record_best_effort(
+        state,
+        audit_log_service::RecordAuditLog {
+            guild_id: &row.guild_id,
+            actor_id: user_id,
+            action: AuditLogActionType::InviteDelete,
+            target_id: Some(code),
+            reason: audit_reason,
+            options: AuditLogOptions {
+                channel_id: Some(row.channel_id),
+                inviter_id: Some(row.inviter_id),
+                max_age: Some(row.max_age),
+                max_uses: Some(row.max_uses),
+                temporary: Some(false),
+                ..Default::default()
+            },
+            changes: audit_log_service::compute_snapshot_changes(Some(&snap), None),
+        },
+    )
+    .await;
+
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invite_audit_snapshot(
+    code: &str,
+    channel_id: &str,
+    guild_id: &str,
+    inviter_id: &str,
+    uses: u32,
+    max_uses: u32,
+    max_age: u32,
+    temporary: bool,
+    created_at: u64,
+) -> Vec<(&'static str, Value)> {
+    vec![
+        ("code", Value::String(code.to_string())),
+        ("channel_id", Value::String(channel_id.to_string())),
+        ("guild_id", Value::String(guild_id.to_string())),
+        ("inviter_id", Value::String(inviter_id.to_string())),
+        ("uses", Value::from(uses)),
+        ("max_uses", Value::from(max_uses)),
+        ("max_age", Value::from(max_age)),
+        ("temporary", Value::Bool(temporary)),
+        ("created_at", Value::String(millis_to_iso(created_at))),
+    ]
 }
 
 #[cfg(test)]

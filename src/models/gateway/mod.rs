@@ -1,5 +1,6 @@
 pub mod events;
 pub mod lazy_request;
+pub mod member_chunks;
 pub mod presence;
 pub mod ready;
 

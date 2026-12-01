@@ -29,10 +29,12 @@ pub enum ApiErrorCode {
     UnknownForumTag,
     UnknownEmoji,
     UnknownThreadMember,
+    UnknownBan,
     InvalidChannelType,
     CannotSendEmptyMessage,
     CannotSendMessagesInNonTextChannel,
     CannotEditOtherUserMessage,
+    CannotExecuteOnDm,
     UserBannedFromGuild,
     Conflict,
     RegistrationClosed,
@@ -91,10 +93,12 @@ impl ApiErrorCode {
             Self::UnknownForumTag => "UNKNOWN_FORUM_TAG",
             Self::UnknownEmoji => "UNKNOWN_EMOJI",
             Self::UnknownThreadMember => "UNKNOWN_THREAD_MEMBER",
+            Self::UnknownBan => "UNKNOWN_BAN",
             Self::InvalidChannelType => "INVALID_CHANNEL_TYPE",
             Self::CannotSendEmptyMessage => "CANNOT_SEND_EMPTY_MESSAGE",
             Self::CannotSendMessagesInNonTextChannel => "CANNOT_SEND_MESSAGES_IN_NON_TEXT_CHANNEL",
             Self::CannotEditOtherUserMessage => "CANNOT_EDIT_OTHER_USER_MESSAGE",
+            Self::CannotExecuteOnDm => "CANNOT_EXECUTE_ON_DM",
             Self::UserBannedFromGuild => "USER_BANNED_FROM_GUILD",
             Self::Conflict => "CONFLICT",
             Self::RegistrationClosed => "REGISTRATION_CLOSED",
@@ -175,6 +179,12 @@ pub enum ValidationCode {
     RoleIconSourceAndIconExclusive,
     CannotSetIconOnEveryoneRole,
     NotAValidUnicodeEmoji,
+    UserIsNotBanned,
+    InvalidTimeoutValue,
+    TimeoutCannotExceed365Days,
+    CannotSpecifyBothBeforeAndAfter,
+    MessageIdsCannotBeEmpty,
+    CannotDeleteMoreThan100Messages,
 }
 
 impl ValidationCode {
@@ -223,6 +233,12 @@ impl ValidationCode {
             Self::RoleIconSourceAndIconExclusive => "ROLE_ICON_SOURCE_AND_ICON_EXCLUSIVE",
             Self::CannotSetIconOnEveryoneRole => "CANNOT_SET_ICON_ON_EVERYONE_ROLE",
             Self::NotAValidUnicodeEmoji => "NOT_A_VALID_UNICODE_EMOJI",
+            Self::UserIsNotBanned => "USER_IS_NOT_BANNED",
+            Self::InvalidTimeoutValue => "INVALID_TIMEOUT_VALUE",
+            Self::TimeoutCannotExceed365Days => "TIMEOUT_CANNOT_EXCEED_365_DAYS",
+            Self::CannotSpecifyBothBeforeAndAfter => "CANNOT_SPECIFY_BOTH_BEFORE_AND_AFTER",
+            Self::MessageIdsCannotBeEmpty => "MESSAGE_IDS_CANNOT_BE_EMPTY",
+            Self::CannotDeleteMoreThan100Messages => "CANNOT_DELETE_MORE_THAN_100_MESSAGES",
         }
     }
 }
@@ -410,6 +426,30 @@ impl AppError {
             StatusCode::NOT_FOUND,
             ApiErrorCode::UnknownMember,
             "Unknown member",
+        )
+    }
+
+    pub fn unknown_ban() -> Self {
+        Self::coded(
+            StatusCode::NOT_FOUND,
+            ApiErrorCode::UnknownBan,
+            "Unknown ban",
+        )
+    }
+
+    pub fn communication_disabled() -> Self {
+        Self::coded(
+            StatusCode::FORBIDDEN,
+            ApiErrorCode::CommunicationDisabled,
+            "Communication is disabled.",
+        )
+    }
+
+    pub fn cannot_execute_on_dm() -> Self {
+        Self::coded(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::CannotExecuteOnDm,
+            "Cannot execute this action on a direct message channel.",
         )
     }
 

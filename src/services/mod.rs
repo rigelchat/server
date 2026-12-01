@@ -1,9 +1,12 @@
 pub mod admin;
+pub mod audit_log_service;
 pub mod auth_service;
+pub mod ban_service;
 pub mod channel;
 pub mod discovery_service;
 pub mod guild;
 pub mod invite_service;
+pub mod member_search_service;
 pub mod member_service;
 pub mod mention_service;
 pub mod message_service;

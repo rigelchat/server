@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use sqlx::{Executor, MySql, QueryBuilder};
 
 use crate::AppState;
+use crate::constants::audit_log::AuditLogActionType;
 use crate::constants::channel::{
     AUTO_ARCHIVE_DURATIONS, ChannelType, DEFAULT_FORUM_TAG_SETTING, ForumLayout, ForumSortOrder,
     VALID_FORUM_TAG_SETTINGS,
@@ -14,6 +15,7 @@ use crate::constants::limits::{
     MAX_FORUM_TAGS,
 };
 use crate::error::{AppError, ValidationCode};
+use crate::models::audit_log::AuditLogOptions;
 use crate::models::channel::{ChannelResponse, ChannelRow, ForumTag, ForumTagRow};
 use crate::models::guild_member::{GuildMemberResponse, GuildMemberUserRow};
 use crate::models::message::{Message, MessageRow};
@@ -22,7 +24,7 @@ use crate::models::rest::forums::{
     CreateForumTagRequest, ForumPostDataItem, ForumPostDataResponse, GetForumPostDataRequest,
     UpdateForumTagRequest,
 };
-use crate::services::{permission_service, queries};
+use crate::services::{audit_log_service, permission_service, queries};
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
 use crate::utils::validation::{reject_control_chars, validate_unicode_emoji};
 
@@ -387,12 +389,47 @@ async fn lock_forum_channel_for_tag_edit(
     Ok(row)
 }
 
+async fn record_forum_tags_audit(
+    state: &AppState,
+    guild_id: &str,
+    channel: &ChannelResponse,
+    actor_id: &str,
+    reason: Option<&str>,
+    prev_tags: &[ForumTag],
+) {
+    let next_tags = channel.available_tags.as_deref().unwrap_or(&[]);
+    let prev = [("available_tags", serde_json::json!(prev_tags))];
+    let next = [("available_tags", serde_json::json!(next_tags))];
+    let changes = audit_log_service::compute_snapshot_changes(Some(&prev), Some(&next));
+    if changes.is_empty() {
+        return;
+    }
+    audit_log_service::record_best_effort(
+        state,
+        audit_log_service::RecordAuditLog {
+            guild_id,
+            actor_id,
+            action: AuditLogActionType::ChannelUpdate,
+            target_id: Some(&channel.base.id),
+            reason,
+            options: AuditLogOptions {
+                kind: Some(channel.base.kind),
+                thread_scoped: Some(true),
+                ..Default::default()
+            },
+            changes,
+        },
+    )
+    .await;
+}
+
 pub async fn create_forum_tag(
     state: &AppState,
     channel_id: &str,
     user_id: &str,
     can_use_threads: bool,
     payload: CreateForumTagRequest,
+    audit_reason: Option<&str>,
 ) -> Result<ChannelResponse, AppError> {
     if !can_use_threads {
         return Err(AppError::not_found());
@@ -409,6 +446,7 @@ pub async fn create_forum_tag(
     let mut tx = state.db.begin().await?;
     let row = lock_forum_channel_for_tag_edit(&mut tx, channel_id, user_id).await?;
     let mut tags = fetch_channel_forum_tags(&mut *tx, channel_id).await?;
+    let prev_tags = tags.clone();
 
     if tags.len() >= MAX_FORUM_TAGS {
         return Err(AppError::max_forum_tags());
@@ -465,6 +503,16 @@ pub async fn create_forum_tag(
     )
     .await;
 
+    record_forum_tags_audit(
+        state,
+        &guild_id,
+        &updated,
+        user_id,
+        audit_reason,
+        &prev_tags,
+    )
+    .await;
+
     Ok(updated)
 }
 
@@ -475,6 +523,7 @@ pub async fn update_forum_tag(
     user_id: &str,
     can_use_threads: bool,
     payload: UpdateForumTagRequest,
+    audit_reason: Option<&str>,
 ) -> Result<ChannelResponse, AppError> {
     if !can_use_threads {
         return Err(AppError::not_found());
@@ -494,6 +543,7 @@ pub async fn update_forum_tag(
     let mut tx = state.db.begin().await?;
     let row = lock_forum_channel_for_tag_edit(&mut tx, channel_id, user_id).await?;
     let mut tags = fetch_channel_forum_tags(&mut *tx, channel_id).await?;
+    let prev_tags = tags.clone();
 
     let Some(idx) = tags.iter().position(|t| t.id == tag_id) else {
         return Err(AppError::unknown_forum_tag());
@@ -536,6 +586,16 @@ pub async fn update_forum_tag(
     )
     .await;
 
+    record_forum_tags_audit(
+        state,
+        &guild_id,
+        &updated,
+        user_id,
+        audit_reason,
+        &prev_tags,
+    )
+    .await;
+
     Ok(updated)
 }
 
@@ -545,6 +605,7 @@ pub async fn delete_forum_tag(
     tag_id: &str,
     user_id: &str,
     can_use_threads: bool,
+    audit_reason: Option<&str>,
 ) -> Result<ChannelResponse, AppError> {
     if !can_use_threads {
         return Err(AppError::not_found());
@@ -556,6 +617,7 @@ pub async fn delete_forum_tag(
     let mut tx = state.db.begin().await?;
     let row = lock_forum_channel_for_tag_edit(&mut tx, channel_id, user_id).await?;
     let mut tags = fetch_channel_forum_tags(&mut *tx, channel_id).await?;
+    let prev_tags = tags.clone();
 
     let Some(idx) = tags.iter().position(|t| t.id == tag_id) else {
         return Err(AppError::unknown_forum_tag());
@@ -582,6 +644,16 @@ pub async fn delete_forum_tag(
         None,
         events::CHANNEL_UPDATE,
         &updated,
+    )
+    .await;
+
+    record_forum_tags_audit(
+        state,
+        &guild_id,
+        &updated,
+        user_id,
+        audit_reason,
+        &prev_tags,
     )
     .await;
 
@@ -663,16 +735,10 @@ pub async fn get_forum_post_data(
             .into_iter()
             .collect();
 
-        let mut mqb = QueryBuilder::<MySql>::new(
-            r#"
-            SELECT
-                gm.user_id, gm.joined_at, gm.nick,
-                u.username, u.discriminator, u.global_name, u.avatar, u.bot, u.public_flags
-            FROM guild_members gm
-            INNER JOIN users u ON u.id = gm.user_id
-            WHERE gm.guild_id = 
-            "#,
-        );
+        let mut mqb = QueryBuilder::<MySql>::new(format!(
+            "{} WHERE gm.guild_id = ",
+            GuildMemberUserRow::SELECT_FROM
+        ));
         mqb.push_bind(&guild_id);
         mqb.push(" AND gm.user_id IN (");
         let mut sep = mqb.separated(", ");

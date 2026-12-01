@@ -280,6 +280,9 @@ pub async fn indicate_typing(
         (ctx, roles, perms, None)
     };
 
+    crate::services::member_service::ensure_not_timed_out(state, &meta.guild_id, user_id, perms)
+        .await?;
+
     let now = Utc::now();
     let now_ms = now.timestamp_millis().max(0) as u64;
     let cooldown_response = if can_use_threads
@@ -397,6 +400,7 @@ mod tests {
                 Some("Ada L.".into()),
                 vec!["55".into()],
                 1_700_000_000_000,
+                None,
             ),
         };
         let evt = serde_json::to_value(TypingStartEvent {

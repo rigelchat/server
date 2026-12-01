@@ -1,3 +1,5 @@
+pub mod audit_log;
+pub mod ban;
 pub mod channel;
 pub mod gateway;
 pub mod guild;

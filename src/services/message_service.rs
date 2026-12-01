@@ -1,23 +1,31 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::Utc;
 use sqlx::{FromRow, MySql, QueryBuilder};
 
 use crate::AppState;
+use crate::constants::audit_log::AuditLogActionType;
 use crate::constants::channel::ChannelType;
 use crate::constants::flags::{MessageFlags, PermissionFlags};
 use crate::constants::gateway::events;
 use crate::constants::limits::{
-    DEFAULT_MESSAGES_PAGE_LIMIT, MAX_MESSAGE_LENGTH, MAX_MESSAGE_NONCE_LENGTH,
-    MAX_MESSAGES_PAGE_LIMIT,
+    DEFAULT_MESSAGES_PAGE_LIMIT, MAX_BULK_DELETE_MESSAGES, MAX_MESSAGE_LENGTH,
+    MAX_MESSAGE_NONCE_LENGTH, MAX_MESSAGES_PAGE_LIMIT,
 };
 use crate::constants::message::MessageType;
 use crate::error::{AppError, ValidationCode};
-use crate::models::gateway::events::{GatewayMessageEvent, MessageDeleteEvent, MessageMember};
+use crate::models::audit_log::AuditLogOptions;
+use crate::models::gateway::events::{
+    GatewayMessageEvent, MessageDeleteBulkEvent, MessageDeleteEvent, MessageMember,
+};
 use crate::models::message::{Message, MessageReference, MessageReferenceType, MessageRow};
-use crate::models::rest::messages::{CreateMessageRequest, EditMessageRequest, GetMessagesQuery};
+use crate::models::rest::messages::{
+    BulkDeleteMessagesRequest, CreateMessageRequest, EditMessageRequest, GetMessagesQuery,
+};
 use crate::models::user::PartialUser;
-use crate::services::{mention_service, permission_service, queries, thread, user};
+use crate::services::{
+    audit_log_service, member_service, mention_service, permission_service, queries, thread, user,
+};
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
 
 #[derive(FromRow)]
@@ -107,8 +115,8 @@ async fn fetch_message_member(
     user_id: &str,
     preloaded_roles: Option<Vec<String>>,
 ) -> Option<MessageMember> {
-    let row: Option<(Option<String>, u64)> = sqlx::query_as(
-        "SELECT nick, joined_at FROM guild_members WHERE guild_id = ? AND user_id = ?",
+    let row: Option<(Option<String>, u64, Option<u64>)> = sqlx::query_as(
+        "SELECT nick, joined_at, communication_disabled_until FROM guild_members WHERE guild_id = ? AND user_id = ?",
     )
     .bind(guild_id)
     .bind(user_id)
@@ -117,7 +125,7 @@ async fn fetch_message_member(
     .ok()
     .flatten();
 
-    let (nick, joined_at) = row?;
+    let (nick, joined_at, communication_disabled_until) = row?;
     let roles = match preloaded_roles {
         Some(r) => r,
         None => queries::fetch_member_roles(&state.db, guild_id, user_id)
@@ -125,7 +133,12 @@ async fn fetch_message_member(
             .unwrap_or_default(),
     };
 
-    Some(MessageMember::new(nick, roles, joined_at))
+    Some(MessageMember::new(
+        nick,
+        roles,
+        joined_at,
+        communication_disabled_until,
+    ))
 }
 
 async fn fetch_message_row(state: &AppState, message_id: &str) -> Result<MessageRow, AppError> {
@@ -472,6 +485,8 @@ pub async fn create_message(
         (ctx, roles, perms, None)
     };
 
+    member_service::ensure_not_timed_out(state, &meta.guild_id, user_id, sender_perms).await?;
+
     let (message_reference, referenced_message, reply_author_id) = match payload.message_reference {
         None => (None, None, None),
         Some(ref_input) => {
@@ -795,6 +810,8 @@ pub async fn edit_message(
         if payload.flags.is_none() || !perms.contains(PermissionFlags::MANAGE_MESSAGES) {
             return Err(AppError::cannot_edit_other_message());
         }
+    } else {
+        member_service::ensure_not_timed_out(state, &meta.guild_id, user_id, perms).await?;
     }
 
     let content_changed = payload.content.is_some();
@@ -922,6 +939,7 @@ pub async fn delete_message(
     message_id: &str,
     user_id: &str,
     can_use_threads: bool,
+    audit_reason: Option<&str>,
 ) -> Result<(), AppError> {
     let meta = get_channel_meta(state, channel_id).await?;
     if !can_use_threads
@@ -981,23 +999,7 @@ pub async fn delete_message(
         thread::apply_thread_message_deleted(&mut tx, ctx, message_id).await?;
     }
 
-    sqlx::query(
-        r#"
-        UPDATE channels
-        SET last_message_id = (
-            SELECT m.id FROM messages m
-            WHERE m.channel_id = ?
-            ORDER BY m.id_num DESC
-            LIMIT 1
-        )
-        WHERE id = ? AND last_message_id = ?
-        "#,
-    )
-    .bind(channel_id)
-    .bind(channel_id)
-    .bind(message_id)
-    .execute(&mut *tx)
-    .await?;
+    refresh_channel_last_message_id(&mut tx, channel_id, message_id).await?;
 
     tx.commit().await?;
 
@@ -1017,6 +1019,368 @@ pub async fn delete_message(
         },
     )
     .await;
+
+    if !meta.guild_id.is_empty() {
+        audit_log_service::record_best_effort(
+            state,
+            audit_log_service::RecordAuditLog {
+                guild_id: &meta.guild_id,
+                actor_id: user_id,
+                action: AuditLogActionType::MessageDelete,
+                target_id: Some(message_id),
+                reason: audit_reason,
+                options: AuditLogOptions {
+                    channel_id: Some(channel_id.to_string()),
+                    thread_scoped: is_thread.then_some(true),
+                    ..Default::default()
+                },
+                changes: Vec::new(),
+            },
+        )
+        .await;
+    }
+
+    Ok(())
+}
+
+/// Validates, normalizes, and deduplicates message IDs for `POST /messages/bulk-delete`.
+pub fn validate_bulk_delete_ids(
+    payload: BulkDeleteMessagesRequest,
+) -> Result<Vec<String>, AppError> {
+    let raw_ids = payload.message_ids.or(payload.messages).unwrap_or_default();
+    if raw_ids.is_empty() {
+        return Err(AppError::validation(
+            "message_ids",
+            ValidationCode::MessageIdsCannotBeEmpty,
+            "message_ids cannot be empty.",
+        ));
+    }
+    if raw_ids.len() > MAX_BULK_DELETE_MESSAGES {
+        return Err(AppError::validation(
+            "message_ids",
+            ValidationCode::CannotDeleteMoreThan100Messages,
+            format!("You cannot delete more than {MAX_BULK_DELETE_MESSAGES} messages at once."),
+        ));
+    }
+
+    let mut seen = HashSet::with_capacity(raw_ids.len());
+    let mut unique_ids = Vec::with_capacity(raw_ids.len());
+    for id in raw_ids {
+        validate_snowflake("message_ids", &id)?;
+        if seen.insert(id.clone()) {
+            unique_ids.push(id);
+        }
+    }
+    Ok(unique_ids)
+}
+
+/// Bulk-deletes up to `MAX_BULK_DELETE_MESSAGES` messages in a guild channel and dispatches
+/// `MESSAGE_DELETE_BULK` for the messages actually removed.
+pub async fn bulk_delete_messages(
+    state: &AppState,
+    channel_id: &str,
+    user_id: &str,
+    can_use_threads: bool,
+    payload: BulkDeleteMessagesRequest,
+    audit_reason: Option<&str>,
+) -> Result<(), AppError> {
+    let target_ids = validate_bulk_delete_ids(payload)?;
+
+    let meta = get_channel_meta(state, channel_id).await?;
+    if meta.guild_id.is_empty()
+        || meta.channel_type == ChannelType::Dm as u32
+        || meta.channel_type == ChannelType::GroupDm as u32
+        || meta.channel_type == ChannelType::DmPersonalNotes as u32
+    {
+        return Err(AppError::cannot_execute_on_dm());
+    }
+    if !can_use_threads
+        && (ChannelType::is_forum_like(meta.channel_type)
+            || ChannelType::is_thread(meta.channel_type))
+    {
+        return Err(AppError::unknown_channel());
+    }
+
+    let is_thread = ChannelType::is_thread(meta.channel_type);
+    let (perm_ctx, thread_ctx) = if is_thread {
+        let ctx = thread::require_thread_message_access(state, channel_id, user_id).await?;
+        if !ctx.thread_perms.contains(PermissionFlags::MANAGE_MESSAGES) {
+            return Err(AppError::missing_permissions());
+        }
+        (None, Some(ctx))
+    } else {
+        let (ctx, _, _) = permission_service::require_channel_permission_with_ctx(
+            state,
+            &meta.guild_id,
+            channel_id,
+            user_id,
+            PermissionFlags::VIEW_CHANNEL | PermissionFlags::MANAGE_MESSAGES,
+        )
+        .await?;
+        (ctx, None)
+    };
+
+    let mut tx = state.db.begin().await?;
+
+    // Lock in deterministic id_num order to prevent deadlocks across overlapping bulk deletes.
+    let mut select_qb = QueryBuilder::<MySql>::new("SELECT id FROM messages WHERE channel_id = ");
+    select_qb.push_bind(channel_id);
+    select_qb.push(" AND id IN (");
+    let mut sep = select_qb.separated(", ");
+    for id in &target_ids {
+        sep.push_bind(id);
+    }
+    select_qb.push(") ORDER BY id_num ASC FOR UPDATE");
+    let existing_ids: Vec<String> = select_qb.build_query_scalar().fetch_all(&mut *tx).await?;
+
+    if existing_ids.is_empty() {
+        let _ = tx.rollback().await;
+        return Ok(());
+    }
+
+    let mut del_qb = QueryBuilder::<MySql>::new("DELETE FROM messages WHERE channel_id = ");
+    del_qb.push_bind(channel_id);
+    del_qb.push(" AND id IN (");
+    let mut sep = del_qb.separated(", ");
+    for id in &existing_ids {
+        sep.push_bind(id);
+    }
+    del_qb.push(")");
+    del_qb.build().execute(&mut *tx).await?;
+
+    if let Some(ref ctx) = thread_ctx {
+        thread::apply_thread_messages_deleted(&mut tx, ctx, &existing_ids).await?;
+    }
+
+    let deleted_set: HashSet<&str> = existing_ids.iter().map(String::as_str).collect();
+    let last_message_id: Option<String> =
+        sqlx::query_scalar("SELECT last_message_id FROM channels WHERE id = ?")
+            .bind(channel_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+    if let Some(last_mid) = last_message_id
+        && deleted_set.contains(last_mid.as_str())
+    {
+        refresh_channel_last_message_id(&mut tx, channel_id, &last_mid).await?;
+    }
+
+    tx.commit().await?;
+
+    let dispatch_channel_id = thread_ctx
+        .as_ref()
+        .map_or(channel_id, |ctx| ctx.row.parent_id.as_str());
+    permission_service::dispatch_channel_with_ctx(
+        state,
+        &meta.guild_id,
+        dispatch_channel_id,
+        perm_ctx.as_ref(),
+        events::MESSAGE_DELETE_BULK,
+        &MessageDeleteBulkEvent {
+            ids: &existing_ids,
+            channel_id,
+            guild_id: Some(&meta.guild_id),
+        },
+    )
+    .await;
+
+    if !meta.guild_id.is_empty() && !existing_ids.is_empty() {
+        audit_log_service::record_best_effort(
+            state,
+            audit_log_service::RecordAuditLog {
+                guild_id: &meta.guild_id,
+                actor_id: user_id,
+                action: AuditLogActionType::MessageBulkDelete,
+                target_id: None,
+                reason: audit_reason,
+                options: AuditLogOptions {
+                    channel_id: Some(channel_id.to_string()),
+                    count: Some(existing_ids.len() as u64),
+                    thread_scoped: is_thread.then_some(true),
+                    ..Default::default()
+                },
+                changes: Vec::new(),
+            },
+        )
+        .await;
+    }
+
+    Ok(())
+}
+
+async fn refresh_channel_last_message_id(
+    tx: &mut sqlx::Transaction<'_, MySql>,
+    channel_id: &str,
+    expected_last_id: &str,
+) -> Result<(), AppError> {
+    sqlx::query(
+        r#"
+        UPDATE channels
+        SET last_message_id = (
+            SELECT m.id FROM messages m
+            WHERE m.channel_id = ?
+            ORDER BY m.id_num DESC
+            LIMIT 1
+        )
+        WHERE id = ? AND last_message_id = ?
+        "#,
+    )
+    .bind(channel_id)
+    .bind(channel_id)
+    .bind(expected_last_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[derive(FromRow)]
+struct PurgeMessageRow {
+    id: String,
+    channel_id: String,
+    #[sqlx(rename = "type")]
+    channel_type: u32,
+    parent_id: Option<String>,
+}
+
+struct ChannelPurgeGroup {
+    parent_id: Option<String>,
+    msg_ids: Vec<String>,
+    thread_decrement: u32,
+}
+
+/// Deletes a banned user's messages in `guild_id` from `cutoff_ms` onwards in bounded
+/// batches and broadcasts `MESSAGE_DELETE_BULK` events per affected channel.
+pub async fn purge_user_guild_messages(
+    state: &AppState,
+    guild_id: &str,
+    user_id: &str,
+    cutoff_ms: u64,
+) -> Result<(), AppError> {
+    const BATCH_LIMIT: usize = 500;
+
+    loop {
+        let batch: Vec<PurgeMessageRow> = sqlx::query_as(
+            r#"
+            SELECT m.id, m.channel_id, c.type, ct.parent_id
+            FROM messages m
+            INNER JOIN channels c ON c.id = m.channel_id
+            LEFT JOIN channel_threads ct ON ct.channel_id = c.id
+            WHERE c.guild_id = ? AND m.author_id = ? AND m.timestamp >= ?
+            ORDER BY m.id_num DESC
+            LIMIT 500
+            "#,
+        )
+        .bind(guild_id)
+        .bind(user_id)
+        .bind(cutoff_ms)
+        .fetch_all(&state.db)
+        .await?;
+
+        let batch_len = batch.len();
+        if batch_len == 0 {
+            break;
+        }
+
+        let mut deleted_ids: HashSet<String> = HashSet::with_capacity(batch_len);
+        let mut grouped: BTreeMap<String, ChannelPurgeGroup> = BTreeMap::new();
+        for row in batch {
+            deleted_ids.insert(row.id.clone());
+            let is_thread = ChannelType::is_thread(row.channel_type);
+            let is_forum_starter = is_thread && row.id == row.channel_id;
+            let entry = grouped
+                .entry(row.channel_id)
+                .or_insert_with(|| ChannelPurgeGroup {
+                    parent_id: row.parent_id,
+                    msg_ids: Vec::new(),
+                    thread_decrement: 0,
+                });
+            if is_thread && !is_forum_starter {
+                entry.thread_decrement = entry.thread_decrement.saturating_add(1);
+            }
+            entry.msg_ids.push(row.id);
+        }
+
+        let mut tx = state.db.begin().await?;
+
+        let mut dqb = QueryBuilder::<MySql>::new("DELETE FROM messages WHERE id IN (");
+        let mut sep = dqb.separated(", ");
+        for id in &deleted_ids {
+            sep.push_bind(id);
+        }
+        dqb.push(")");
+        dqb.build().execute(&mut *tx).await?;
+
+        let mut cqb =
+            QueryBuilder::<MySql>::new("SELECT id, last_message_id FROM channels WHERE id IN (");
+        let mut sep = cqb.separated(", ");
+        for cid in grouped.keys() {
+            sep.push_bind(cid);
+        }
+        cqb.push(")");
+        let last_msg_rows: Vec<(String, Option<String>)> =
+            cqb.build_query_as().fetch_all(&mut *tx).await?;
+
+        for (cid, last_mid) in last_msg_rows {
+            if let Some(mid) = last_mid
+                && deleted_ids.contains(&mid)
+            {
+                refresh_channel_last_message_id(&mut tx, &cid, &mid).await?;
+            }
+        }
+
+        let thread_decrements: Vec<(&str, u32)> = grouped
+            .iter()
+            .filter_map(|(cid, g)| {
+                (g.thread_decrement > 0).then_some((cid.as_str(), g.thread_decrement))
+            })
+            .collect();
+        if !thread_decrements.is_empty() {
+            let mut tqb = QueryBuilder::<MySql>::new(
+                "UPDATE channel_threads SET message_count = CASE channel_id ",
+            );
+            for (tid, dec) in &thread_decrements {
+                tqb.push("WHEN ");
+                tqb.push_bind(*tid);
+                tqb.push(" THEN IF(message_count > ");
+                tqb.push_bind(*dec);
+                tqb.push(", message_count - ");
+                tqb.push_bind(*dec);
+                tqb.push(", 0) ");
+            }
+            tqb.push("ELSE message_count END WHERE channel_id IN (");
+            let mut sep = tqb.separated(", ");
+            for (tid, _) in &thread_decrements {
+                sep.push_bind(*tid);
+            }
+            tqb.push(")");
+            tqb.build().execute(&mut *tx).await?;
+        }
+
+        tx.commit().await?;
+
+        for (channel_id, group) in &grouped {
+            let dispatch_channel_id = group.parent_id.as_deref().unwrap_or(channel_id);
+            for chunk in group.msg_ids.chunks(MAX_BULK_DELETE_MESSAGES) {
+                permission_service::dispatch_channel_with_ctx(
+                    state,
+                    guild_id,
+                    dispatch_channel_id,
+                    None,
+                    events::MESSAGE_DELETE_BULK,
+                    &MessageDeleteBulkEvent {
+                        ids: chunk,
+                        channel_id,
+                        guild_id: Some(guild_id),
+                    },
+                )
+                .await;
+            }
+        }
+
+        if batch_len < BATCH_LIMIT {
+            break;
+        }
+    }
 
     Ok(())
 }
@@ -1049,5 +1413,71 @@ mod tests {
             Some(123456789012345678)
         );
         assert!(parse_snowflake_opt("before", Some("abc")).is_err());
+    }
+
+    #[test]
+    fn validates_bulk_delete_request_and_snowflakes() {
+        let parsed: BulkDeleteMessagesRequest = serde_json::from_str(
+            r#"{"message_ids":["123456789012345678", 123456789012345679, "123456789012345678"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            validate_bulk_delete_ids(parsed).unwrap(),
+            vec![
+                "123456789012345678".to_string(),
+                "123456789012345679".to_string(),
+            ]
+        );
+
+        let alias_parsed: BulkDeleteMessagesRequest =
+            serde_json::from_str(r#"{"messages":["123456789012345680"]}"#).unwrap();
+        assert_eq!(
+            validate_bulk_delete_ids(alias_parsed).unwrap(),
+            vec!["123456789012345680".to_string()]
+        );
+
+        let empty: BulkDeleteMessagesRequest =
+            serde_json::from_str(r#"{"message_ids":[]}"#).unwrap();
+        match validate_bulk_delete_ids(empty) {
+            Err(AppError::Coded { code, errors, .. }) => {
+                assert_eq!(code.as_str(), "INVALID_FORM_BODY");
+                assert_eq!(errors[0].code, "MESSAGE_IDS_CANNOT_BE_EMPTY");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let missing: BulkDeleteMessagesRequest = serde_json::from_str(r#"{}"#).unwrap();
+        match validate_bulk_delete_ids(missing) {
+            Err(AppError::Coded { errors, .. }) => {
+                assert_eq!(errors[0].code, "MESSAGE_IDS_CANNOT_BE_EMPTY");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let too_many = BulkDeleteMessagesRequest {
+            message_ids: Some(
+                (0..=MAX_BULK_DELETE_MESSAGES)
+                    .map(|i| (123456789012345678_u64 + i as u64).to_string())
+                    .collect(),
+            ),
+            messages: None,
+        };
+        match validate_bulk_delete_ids(too_many) {
+            Err(AppError::Coded { errors, .. }) => {
+                assert_eq!(errors[0].code, "CANNOT_DELETE_MORE_THAN_100_MESSAGES");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let invalid_sf = BulkDeleteMessagesRequest {
+            message_ids: Some(vec!["not-a-snowflake".to_string()]),
+            messages: None,
+        };
+        match validate_bulk_delete_ids(invalid_sf) {
+            Err(AppError::Coded { errors, .. }) => {
+                assert_eq!(errors[0].code, "INVALID_FORMAT");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 }
