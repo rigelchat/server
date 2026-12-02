@@ -287,7 +287,7 @@ fn render_create_user_modal(frame: &mut Frame, full_area: Rect, modal: &CreateUs
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "↑/↓/Tab Field · Space Toggle · Ctrl+R Show PW · Enter Create · Esc Cancel",
+        "↑/↓/Tab Field · Space Toggle · Ctrl+R Show Password · Enter Create · Esc Cancel",
         Style::default().fg(theme::TEXT_DIM),
     )));
 
@@ -367,18 +367,29 @@ fn render_help_modal(frame: &mut Frame, full_area: Rect, scroll: u16) {
         Line::from("  r / ? / q              : Refresh all  ·  Help  ·  Quit"),
         Line::from(""),
         Line::from(Span::styled("Tabs", section_style)),
-        Line::from("  Overview : ←/→ Focus Alerts/Recent  ·  Enter Act/Open  ·  p/u/s/m Shortcuts"),
+        Line::from("  Overview : ←/→ Focus Alerts/Recent  ·  Enter Act/Open"),
+        Line::from("             p Pending Guilds  ·  u Users  ·  s Settings  ·  m Maintenance"),
         Line::from("  Monitor  : Space Pause/Resume live sampling"),
         Line::from("  Settings : ←/→ Pane  ·  / Live Search  ·  Enter/Space Edit  ·  d Reset"),
-        Line::from("  Users    : ←/→ Pane  ·  [/] Sub-tab  ·  / Search  ·  t Filter  ·  s Sort"),
-        Line::from("             PgUp/PgDn Page  ·  n New User  ·  f Flags  ·  p Reset PW"),
-        Line::from("             v Verify  ·  m Clear Profile  ·  o Revoke All  ·  x Del/Revoke"),
-        Line::from("  Guilds   : ←/→ Pane  ·  [/] Sub-tab  ·  / Search  ·  t/p Filter  ·  s Sort"),
-        Line::from("             PgUp/PgDn Page  ·  a/d/u Discovery  ·  n NSFW  ·  o Owner"),
-        Line::from("             b Ban  ·  x Kick / Unban / Revoke Invite / Delete Channel/Guild"),
-        Line::from("  System   : ←/→ Pane  ·  [/] Section or DB Table  ·  ↑/↓/PgUp/PgDn Scroll"),
-        Line::from("             Updates: c Check  ·  p Pre-rel  ·  u Install"),
-        Line::from("             DB: m Purge Sessions  ·  i Purge Invites  ·  e Reset Twemoji"),
+        Line::from("  Users    : ←/→ Pane  ·  < > or [ ] Sub-tab  ·  / Search  ·  t Filter Type"),
+        Line::from(
+            "             s Sort  ·  PgUp/PgDn Page  ·  n New User  ·  f Flags  ·  p Password",
+        ),
+        Line::from(
+            "             v Verify  ·  c Clear Profile  ·  o Logout All  ·  x Delete / Revoke",
+        ),
+        Line::from(
+            "  Guilds   : ←/→ Pane  ·  < > or [ ] Sub-tab  ·  / Search  ·  t Filter  ·  p Pending",
+        ),
+        Line::from("             s Sort  ·  PgUp/PgDn Page  ·  a Approve  ·  d Deny  ·  u Unlist"),
+        Line::from("             n NSFW  ·  o Make Owner  ·  b Ban  ·  x Kick/Unban/Revoke/Delete"),
+        Line::from(
+            "  System   : ←/→ Pane  ·  < > or [ ] Section or Table  ·  ↑/↓/PgUp/PgDn Scroll",
+        ),
+        Line::from("             Updates: c Check  ·  p Pre-releases  ·  u Install"),
+        Line::from(
+            "             Database: s Purge Sessions  ·  i Purge Invites  ·  e Reset Twemoji",
+        ),
         Line::from("             Service: c Status  ·  s Start  ·  t Stop  ·  x Restart"),
         Line::from(""),
         Line::from(Span::styled(

@@ -46,6 +46,10 @@ pub struct LiveMetricsSnapshot {
     pub db_pool_idle: usize,
     pub db_pool_max: u32,
     pub memory_rss_bytes: Option<u64>,
+    #[serde(default)]
+    pub memory_peak_bytes: Option<u64>,
+    #[serde(default)]
+    pub process_threads: Option<u32>,
     pub cpu_percent: Option<f32>,
 }
 
@@ -134,6 +138,7 @@ impl ServerMetrics {
         let (ws_sessions, ws_online_users) = hub.session_stats();
         let c4xx = self.inner.http_4xx_total.load(Ordering::Relaxed);
         let c5xx = self.inner.http_5xx_total.load(Ordering::Relaxed);
+        let proc_mem = read_process_status_stats();
 
         LiveMetricsSnapshot {
             uptime_secs: self.inner.started_at.elapsed().as_secs(),
@@ -151,7 +156,9 @@ impl ServerMetrics {
             db_pool_size: db.size(),
             db_pool_idle: db.num_idle(),
             db_pool_max: max_db_conns.max(1),
-            memory_rss_bytes: read_process_rss_bytes(),
+            memory_rss_bytes: proc_mem.rss_bytes,
+            memory_peak_bytes: proc_mem.peak_rss_bytes,
+            process_threads: proc_mem.threads,
             cpu_percent: self.sample_cpu_percent(),
         }
     }
@@ -258,21 +265,56 @@ pub async fn handler(
     )))
 }
 
+#[derive(Default)]
+struct ProcessStatusStats {
+    rss_bytes: Option<u64>,
+    peak_rss_bytes: Option<u64>,
+    threads: Option<u32>,
+}
+
 #[cfg(target_os = "linux")]
-fn read_process_rss_bytes() -> Option<u64> {
-    let content = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in content.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb.saturating_mul(1024));
-        }
-    }
-    None
+fn read_process_status_stats() -> ProcessStatusStats {
+    let Ok(content) = std::fs::read_to_string("/proc/self/status") else {
+        return ProcessStatusStats::default();
+    };
+    parse_linux_proc_status(&content)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_process_rss_bytes() -> Option<u64> {
-    None
+fn read_process_status_stats() -> ProcessStatusStats {
+    ProcessStatusStats::default()
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_linux_proc_status(content: &str) -> ProcessStatusStats {
+    let mut stats = ProcessStatusStats::default();
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                stats.rss_bytes = Some(kb.saturating_mul(1024));
+            }
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            if let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                stats.peak_rss_bytes = Some(kb.saturating_mul(1024));
+            }
+        } else if let Some(rest) = line.strip_prefix("Threads:")
+            && let Some(t) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u32>().ok())
+        {
+            stats.threads = Some(t);
+        }
+    }
+    stats
 }
 
 #[cfg(target_os = "linux")]
@@ -345,5 +387,19 @@ mod tests {
         assert_eq!(m.inner.http_4xx_total.load(Ordering::Relaxed), 2);
         assert_eq!(m.inner.http_5xx_total.load(Ordering::Relaxed), 1);
         assert_eq!(m.inner.http_rate_limited_total.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn parses_linux_proc_status_rss_hwm_and_threads() {
+        let sample = "\
+Name:\trigel-server
+Threads:\t12
+VmHWM:\t   28160 kB
+VmRSS:\t   20890 kB
+";
+        let stats = parse_linux_proc_status(sample);
+        assert_eq!(stats.rss_bytes, Some(20_890 * 1024));
+        assert_eq!(stats.peak_rss_bytes, Some(28_160 * 1024));
+        assert_eq!(stats.threads, Some(12));
     }
 }

@@ -26,7 +26,6 @@ pub const BORDER_MUTED: Color = Color::Rgb(68, 76, 86);
 
 pub const SEL_ACTIVE_BG: Color = Color::Rgb(30, 58, 95);
 pub const SEL_INACTIVE_BG: Color = Color::Rgb(36, 41, 49);
-pub const GAUGE_TRACK: Color = Color::Rgb(54, 61, 70);
 
 pub const HIGHLIGHT_SYMBOL: &str = "▸ ";
 
@@ -147,7 +146,7 @@ pub fn render_inline_search(
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             ),
             Span::raw(query.to_string()),
-            Span::styled("  ([/] edit · [Esc] clear)", Style::default().fg(TEXT_DIM)),
+            Span::styled("  (/ edit · Esc clear)", Style::default().fg(TEXT_DIM)),
         ])
     } else {
         Line::from(vec![
@@ -171,16 +170,18 @@ pub fn build_keycap_line(items: &[(&str, &str)], max_width: u16) -> Line<'static
 
     for (idx, (key, label)) in items.iter().enumerate() {
         let sep_w = if idx > 0 { 2 } else { 0 };
-        let item_w = key.chars().count() + 1 + label.chars().count();
+        let item_w = key.chars().count() + 3 + label.chars().count();
         if used + sep_w + item_w > budget {
-            if idx + 1 < items.len() && used + 10 <= budget {
+            if idx + 1 < items.len() && used + sep_w + 8 <= budget {
                 if idx > 0 {
                     spans.push(Span::raw("  "));
                 }
+                spans.push(Span::styled("[", Style::default().fg(TEXT_DIM)));
                 spans.push(Span::styled(
                     "?",
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ));
+                spans.push(Span::styled("]", Style::default().fg(TEXT_DIM)));
                 spans.push(Span::styled(" more", Style::default().fg(TEXT_MUTED)));
             }
             break;
@@ -189,12 +190,14 @@ pub fn build_keycap_line(items: &[(&str, &str)], max_width: u16) -> Line<'static
             spans.push(Span::raw("  "));
             used += 2;
         }
+        spans.push(Span::styled("[", Style::default().fg(TEXT_DIM)));
         spans.push(Span::styled(
             (*key).to_string(),
             Style::default()
                 .fg(ACCENT_SOFT)
                 .add_modifier(Modifier::BOLD),
         ));
+        spans.push(Span::styled("]", Style::default().fg(TEXT_DIM)));
         spans.push(Span::styled(
             format!(" {label}"),
             Style::default().fg(TEXT_MUTED),
@@ -286,7 +289,7 @@ mod tests {
         let line = build_keycap_line(&items, 24);
         let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(rendered.chars().count() <= 24);
-        assert!(rendered.contains("↑/↓ Move"));
+        assert!(rendered.contains("[↑/↓] Move"));
         assert!(!rendered.contains("Delete"));
     }
 }

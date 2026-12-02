@@ -465,7 +465,7 @@ impl App {
         match code {
             KeyCode::Left | KeyCode::Char('h') => self.system_focus = SystemFocus::Sections,
             KeyCode::Right | KeyCode::Char('l') => self.system_focus = SystemFocus::Content,
-            KeyCode::Char('[') => {
+            KeyCode::Char('[' | '<') => {
                 if self.system_focus == SystemFocus::Content
                     && self.system_section == SystemSection::Database
                 {
@@ -477,7 +477,7 @@ impl App {
                     self.switch_system_section(self.system_section.prev());
                 }
             }
-            KeyCode::Char(']') => {
+            KeyCode::Char(']' | '>') => {
                 if self.system_focus == SystemFocus::Content
                     && self.system_section == SystemSection::Database
                 {
@@ -635,7 +635,9 @@ impl App {
                     ),
                 });
             }
-            KeyCode::Char('m') => {
+            KeyCode::Char('m') | KeyCode::Char('s')
+                if code == KeyCode::Char('m') || self.system_section == SystemSection::Database =>
+            {
                 self.modal = Some(ModalState::Confirm {
                     action: ConfirmAction::PurgeExpiredSessions,
                     title: "Purge Expired Sessions".to_string(),

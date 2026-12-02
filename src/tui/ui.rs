@@ -6,7 +6,11 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap},
 };
 
-use crate::tui::app::{ActiveTab, App, GuildsFocus, SettingsFocus, SystemSection, UsersFocus};
+use crate::services::admin::guilds::AdminGuildItem;
+use crate::tui::app::{
+    ActiveTab, App, GuildDetailTab, GuildsFocus, SettingsFocus, SystemSection, UserDetailTab,
+    UsersFocus,
+};
 use crate::tui::monitor::MonitorState;
 use crate::tui::{
     theme, ui_guilds, ui_modals, ui_monitor, ui_overview, ui_settings, ui_system, ui_users,
@@ -77,16 +81,16 @@ fn render_too_small(frame: &mut Frame, area: Rect) {
 
 fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     let (live_label, live_color) = if app.monitor.paused {
-        ("⏸ PAUSED", theme::WARN)
+        ("PAUSED", theme::WARN)
     } else if app.monitor.server_online {
-        ("● LIVE", theme::OK)
+        ("ONLINE", theme::OK)
     } else {
-        ("○ OFFLINE", theme::DANGER)
+        ("OFFLINE", theme::DANGER)
     };
 
     let db_ms = MonitorState::last_u64(&app.monitor.db_latency_us) as f64 / 1000.0;
     let (db_label, db_color) = if !app.monitor.db_online {
-        ("DB ERR".to_string(), theme::DANGER)
+        ("DB ERROR".to_string(), theme::DANGER)
     } else if !app.monitor.db_latency_us.is_empty() {
         let color = if db_ms >= 25.0 {
             theme::DANGER
@@ -212,128 +216,202 @@ fn render_header(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(Line::from(spans)), inner);
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
-    let hints: &[(&str, &str)] = if app.is_inline_search_active() {
-        &[
+fn append_guild_discovery_hints(
+    hints: &mut Vec<(&'static str, &'static str)>,
+    guild: Option<&AdminGuildItem>,
+) {
+    let Some(g) = guild else {
+        return;
+    };
+    match g.discovery_status.as_deref() {
+        Some("pending") => hints.extend_from_slice(&[("a", "Approve"), ("d", "Deny")]),
+        Some("approved") => hints.push(("u", "Unlist")),
+        Some("rejected" | "removed") => hints.push(("a", "Approve")),
+        _ if g.discoverable => hints.push(("u", "Unlist")),
+        _ => {}
+    }
+}
+
+fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
+    if app.is_inline_search_active() {
+        return vec![
             ("Type", "Filter"),
             ("Enter", "Apply"),
             ("Ctrl+U", "Clear"),
             ("Esc", "Cancel"),
-        ]
-    } else {
-        match app.tab {
-            ActiveTab::Overview => &[
-                ("←/→", "Pane"),
+        ];
+    }
+
+    match app.tab {
+        ActiveTab::Overview => vec![
+            ("←/→", "Pane"),
+            ("↑/↓", "Select"),
+            ("Enter", "Act/Open"),
+            ("p", "Pending Guilds"),
+            ("u", "Users"),
+            ("s", "Settings"),
+            ("m", "Maintenance"),
+            ("r", "Refresh"),
+        ],
+        ActiveTab::Monitor => vec![
+            ("Space", "Pause/Resume"),
+            ("r", "Refresh"),
+            ("Tab", "Next Tab"),
+            ("1-6", "Switch Tab"),
+        ],
+        ActiveTab::Settings => match app.settings_focus {
+            SettingsFocus::Categories => vec![
+                ("↑/↓", "Category"),
+                ("→", "Settings"),
+                ("Enter", "Open"),
+                ("/", "Search"),
+                ("r", "Refresh"),
+            ],
+            SettingsFocus::Items => vec![
+                ("←", "Categories"),
                 ("↑/↓", "Select"),
-                ("Enter", "Act / Open"),
-                ("p", "Pending Guilds"),
-                ("u", "Users"),
-                ("s", "Settings"),
-                ("m", "Maint."),
-                ("r", "Refresh"),
+                ("Enter", "Edit"),
+                ("d", "Reset Default"),
+                ("/", "Search"),
+                ("Esc", "Back"),
             ],
-            ActiveTab::Monitor => &[
-                ("Space", "Pause/Resume"),
-                ("r", "Refresh"),
-                ("1-6/Tab", "Tabs"),
-                ("?", "Help"),
-                ("q", "Quit"),
+        },
+        ActiveTab::Users => match app.users_focus {
+            UsersFocus::List => vec![
+                ("→", "Inspect"),
+                ("/", "Search"),
+                ("t", "Filter Type"),
+                ("s", "Sort"),
+                ("PgUp/Dn", "Page"),
+                ("n", "New User"),
+                ("x", "Delete"),
             ],
-            ActiveTab::Settings => match app.settings_focus {
-                SettingsFocus::Categories => &[
-                    ("↑/↓", "Category"),
-                    ("→/Enter", "Settings"),
-                    ("/", "Search"),
-                    ("r", "Refresh"),
-                    ("?", "Help"),
-                ],
-                SettingsFocus::Items => &[
-                    ("←", "Categories"),
-                    ("↑/↓", "Select"),
-                    ("Enter/Space", "Edit"),
-                    ("d", "Reset Default"),
-                    ("/", "Search"),
-                    ("Esc", "Clear/Back"),
-                ],
-            },
-            ActiveTab::Users => match app.users_focus {
-                UsersFocus::List => &[
-                    ("→/Enter", "Inspect"),
-                    ("/", "Search"),
-                    ("t", "Filter"),
-                    ("s", "Sort"),
-                    ("PgUp/Dn", "Page"),
-                    ("n", "New User"),
-                    ("x", "Delete"),
-                ],
-                UsersFocus::Detail => &[
+            UsersFocus::Detail => match app.user_detail_tab {
+                UserDetailTab::Profile => vec![
                     ("←", "List"),
-                    ("[/]", "Sub-tab"),
-                    ("Enter", "Open/Edit"),
+                    ("< >", "Sub-tab"),
                     ("f", "Flags"),
-                    ("p", "Reset PW"),
+                    ("p", "Password"),
                     ("v", "Verify"),
-                    ("m", "Clear"),
-                    ("o", "Revoke All"),
-                    ("x", "Del/Revoke"),
-                ],
-            },
-            ActiveTab::Guilds => match app.guilds_focus {
-                GuildsFocus::List => &[
-                    ("→/Enter", "Inspect"),
-                    ("/", "Search"),
-                    ("t/p", "Filter"),
-                    ("s", "Sort"),
-                    ("a/d/u", "Discovery"),
-                    ("n", "NSFW"),
+                    ("c", "Clear Profile"),
+                    ("o", "Logout All"),
                     ("x", "Delete"),
                 ],
-                GuildsFocus::Detail => &[
+                UserDetailTab::Sessions => vec![
                     ("←", "List"),
-                    ("[/]", "Sub-tab"),
-                    ("Enter", "Open Member"),
-                    ("a/d/u", "Discovery"),
-                    ("n", "NSFW"),
-                    ("o", "Owner"),
-                    ("b", "Ban"),
-                    ("x", "Action/Del"),
+                    ("< >", "Sub-tab"),
+                    ("↑/↓", "Select"),
+                    ("x", "Revoke Session"),
+                    ("o", "Logout All"),
+                ],
+                UserDetailTab::Guilds => vec![
+                    ("←", "List"),
+                    ("< >", "Sub-tab"),
+                    ("↑/↓", "Select"),
+                    ("Enter", "Open Community"),
                 ],
             },
-            ActiveTab::System => match app.system_section {
-                SystemSection::Updates => &[
-                    ("←/→", "Pane"),
-                    ("[/]", "Section"),
-                    ("c", "Check Releases"),
-                    ("p", "Pre-releases"),
-                    ("u", "Install Update"),
-                    ("PgUp/Dn", "Scroll"),
-                ],
-                SystemSection::Database => &[
-                    ("←/→", "Pane"),
-                    ("[/]", "Table"),
-                    ("↑/↓", "Scroll"),
-                    ("m", "Purge Sess."),
-                    ("i", "Purge Invites"),
-                    ("e", "Reset Emoji"),
-                ],
-                SystemSection::Environment => &[
-                    ("←/→", "Pane"),
-                    ("[/]", "Section"),
-                    ("↑/↓", "Scroll"),
-                    ("r", "Refresh"),
-                    ("?", "Help"),
-                ],
-                SystemSection::Service => &[
-                    ("←/→", "Pane"),
-                    ("[/]", "Section"),
-                    ("c", "Status"),
-                    ("s", "Start"),
-                    ("t", "Stop"),
-                    ("x", "Restart"),
-                ],
-            },
+        },
+        ActiveTab::Guilds => {
+            let selected_guild = app.guilds.get(app.guilds_idx);
+            match app.guilds_focus {
+                GuildsFocus::List => {
+                    let mut hints = vec![
+                        ("→", "Inspect"),
+                        ("/", "Search"),
+                        ("t", "Filter Type"),
+                        ("p", "Pending"),
+                        ("s", "Sort"),
+                    ];
+                    append_guild_discovery_hints(&mut hints, selected_guild);
+                    hints.extend_from_slice(&[("n", "NSFW"), ("x", "Delete")]);
+                    hints
+                }
+                GuildsFocus::Detail => match app.guild_detail_tab {
+                    GuildDetailTab::Info => {
+                        let mut hints =
+                            vec![("←", "List"), ("< >", "Sub-tab"), ("n", "Toggle NSFW")];
+                        append_guild_discovery_hints(&mut hints, selected_guild);
+                        hints.push(("x", "Delete Guild"));
+                        hints
+                    }
+                    GuildDetailTab::Discovery => vec![
+                        ("←", "List"),
+                        ("< >", "Sub-tab"),
+                        ("a", "Approve"),
+                        ("d", "Deny"),
+                        ("u", "Unlist"),
+                    ],
+                    GuildDetailTab::Channels => vec![
+                        ("←", "List"),
+                        ("< >", "Sub-tab"),
+                        ("↑/↓", "Select"),
+                        ("x", "Delete Channel"),
+                    ],
+                    GuildDetailTab::Members => vec![
+                        ("←", "List"),
+                        ("< >", "Sub-tab"),
+                        ("↑/↓", "Select"),
+                        ("Enter", "Open User"),
+                        ("o", "Make Owner"),
+                        ("b", "Ban"),
+                        ("x", "Kick"),
+                    ],
+                    GuildDetailTab::Roles => {
+                        vec![("←", "List"), ("< >", "Sub-tab"), ("↑/↓", "Browse Roles")]
+                    }
+                    GuildDetailTab::Invites => vec![
+                        ("←", "List"),
+                        ("< >", "Sub-tab"),
+                        ("↑/↓", "Select"),
+                        ("x", "Revoke Invite"),
+                    ],
+                    GuildDetailTab::Bans => vec![
+                        ("←", "List"),
+                        ("< >", "Sub-tab"),
+                        ("↑/↓", "Select"),
+                        ("x", "Unban User"),
+                    ],
+                },
+            }
         }
-    };
+        ActiveTab::System => match app.system_section {
+            SystemSection::Updates => vec![
+                ("←/→", "Pane"),
+                ("< >", "Section"),
+                ("c", "Check Releases"),
+                ("p", "Pre-releases"),
+                ("u", "Install Update"),
+                ("PgUp/Dn", "Scroll"),
+            ],
+            SystemSection::Database => vec![
+                ("←/→", "Pane"),
+                ("< >", "Table"),
+                ("↑/↓", "Scroll"),
+                ("s", "Purge Sessions"),
+                ("i", "Purge Invites"),
+                ("e", "Reset Emoji"),
+            ],
+            SystemSection::Environment => vec![
+                ("←/→", "Pane"),
+                ("< >", "Section"),
+                ("↑/↓", "Scroll"),
+                ("r", "Refresh"),
+            ],
+            SystemSection::Service => vec![
+                ("←/→", "Pane"),
+                ("< >", "Section"),
+                ("c", "Check Status"),
+                ("s", "Start"),
+                ("t", "Stop"),
+                ("x", "Restart"),
+            ],
+        },
+    }
+}
+
+fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
+    let hints = footer_hints(app);
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -351,17 +429,14 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(inner);
 
-    let (status_prefix, status_text, status_color) = match &app.status {
-        Some(s) if s.is_error => ("✗ ", s.text.as_str(), theme::DANGER),
-        Some(s) => ("✓ ", s.text.as_str(), theme::OK),
-        None => ("• ", "Ready", theme::TEXT_MUTED),
+    let (status_text, status_color) = match &app.status {
+        Some(s) if s.is_error => (s.text.as_str(), theme::DANGER),
+        Some(s) => (s.text.as_str(), theme::OK),
+        None => ("Ready", theme::TEXT_MUTED),
     };
     let global_cue = " ? Help  │  q Quit";
     let cue_w = theme::display_width(global_cue) as u16;
-    let status_budget = rows[0]
-        .width
-        .saturating_sub(cue_w + theme::display_width(status_prefix) as u16)
-        as usize;
+    let status_budget = rows[0].width.saturating_sub(cue_w) as usize;
     let clipped_status: String = status_text.chars().take(status_budget).collect();
 
     let top_cols = Layout::default()
@@ -370,15 +445,10 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         .split(rows[0]);
 
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                status_prefix,
-                Style::default()
-                    .fg(status_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(clipped_status, Style::default().fg(status_color)),
-        ])),
+        Paragraph::new(Span::styled(
+            clipped_status,
+            Style::default().fg(status_color),
+        )),
         top_cols[0],
     );
     frame.render_widget(
@@ -403,7 +473,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     );
 
     frame.render_widget(
-        Paragraph::new(theme::build_keycap_line(hints, rows[1].width)),
+        Paragraph::new(theme::build_keycap_line(&hints, rows[1].width)),
         rows[1],
     );
 }

@@ -108,7 +108,7 @@ fn render_updates_section(frame: &mut Frame, area: Rect, app: &App) {
         .update_check
         .as_ref()
         .map(|c| c.release.tag_name.as_str())
-        .unwrap_or("(not checked — press [c])");
+        .unwrap_or("(not checked)");
     let (status_text, status_color) = if app.update_installing {
         ("Downloading & verifying...".to_string(), theme::ACCENT)
     } else if app.update_checking {
@@ -197,9 +197,11 @@ fn render_updates_section(frame: &mut Frame, area: Rect, app: &App) {
             out
         }
         None => vec![
-            Line::from("Press [c] to check GitHub Releases (rigelchat/server)."),
-            Line::from("Press [p] to toggle pre-release builds."),
-            Line::from("Press [u] to download, SHA-256 verify, and install."),
+            Line::from("No release metadata fetched yet."),
+            Line::from(Span::styled(
+                "Checks rigelchat/server on GitHub Releases and verifies SHA-256 before installing.",
+                Style::default().fg(theme::TEXT_MUTED),
+            )),
         ],
     };
 
@@ -207,7 +209,7 @@ fn render_updates_section(frame: &mut Frame, area: Rect, app: &App) {
     let notes_box = Paragraph::new(notes_lines)
         .wrap(Wrap { trim: false })
         .scroll((app.release_notes_scroll, 0))
-        .block(theme::panel_block(" Release Notes (PgUp/PgDn) ", focused));
+        .block(theme::panel_block(" Release Notes ", focused));
     frame.render_widget(notes_box, cols[1]);
     if notes_count > cols[1].height.saturating_sub(2) as usize {
         theme::render_scrollbar(
@@ -276,18 +278,19 @@ fn render_database_section(frame: &mut Frame, area: Rect, app: &mut App) {
     let st_selected = (!snap.tables.is_empty()).then(|| app.storage_idx.min(snap.tables.len() - 1));
     app.storage_table_state.select(st_selected);
 
-    let storage_table = Table::new(
+    let table = Table::new(
         table_rows,
         [
             Constraint::Percentage(52),
             Constraint::Percentage(24),
             Constraint::Percentage(24),
         ],
-    )
-    .header(Row::new(["Table", "Est. Rows", "Size"]).style(theme::table_header_style()))
-    .block(st_block)
-    .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
-    .row_highlight_style(theme::table_highlight_style(st_focused));
+    );
+    let storage_table = table
+        .header(Row::new(["Table", "Rows (est.)", "Size"]).style(theme::table_header_style()))
+        .block(st_block)
+        .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
+        .row_highlight_style(theme::table_highlight_style(st_focused));
     frame.render_stateful_widget(storage_table, cols[0], &mut app.storage_table_state);
     if snap.tables.len() > st_body.height as usize {
         theme::render_scrollbar(frame, cols[0], snap.tables.len(), st_selected.unwrap_or(0));
@@ -332,12 +335,12 @@ fn render_database_section(frame: &mut Frame, area: Rect, app: &mut App) {
     let mig_table = Table::new(
         mig_rows,
         [
-            Constraint::Length(6),
-            Constraint::Percentage(50),
+            Constraint::Length(8),
+            Constraint::Percentage(48),
             Constraint::Min(16),
         ],
     )
-    .header(Row::new(["Ver", "Migration", "Applied"]).style(theme::table_header_style()))
+    .header(Row::new(["Version", "Migration", "Applied"]).style(theme::table_header_style()))
     .block(mig_block)
     .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
     .row_highlight_style(theme::table_highlight_style(mig_focused));
@@ -362,11 +365,9 @@ fn render_database_section(frame: &mut Frame, area: Rect, app: &mut App) {
             19,
             Span::raw(app.stats.active_sessions.to_string()),
         ),
-        Line::from(vec![
-            Span::styled(
-                format!("{:<19}", "Expired Sessions"),
-                Style::default().fg(theme::TEXT_MUTED),
-            ),
+        theme::kv_line(
+            "Expired Sessions",
+            19,
             Span::styled(
                 app.stats.expired_sessions.to_string(),
                 Style::default().fg(if app.stats.expired_sessions > 0 {
@@ -375,13 +376,10 @@ fn render_database_section(frame: &mut Frame, area: Rect, app: &mut App) {
                     theme::OK
                 }),
             ),
-            Span::styled("   [m] Purge", Style::default().fg(theme::ACCENT)),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                format!("{:<19}", "Expired Invites"),
-                Style::default().fg(theme::TEXT_MUTED),
-            ),
+        ),
+        theme::kv_line(
+            "Expired Invites",
+            19,
             Span::styled(
                 snap.expired_invites.to_string(),
                 Style::default().fg(if snap.expired_invites > 0 {
@@ -390,19 +388,11 @@ fn render_database_section(frame: &mut Frame, area: Rect, app: &mut App) {
                     theme::OK
                 }),
             ),
-            Span::styled("   [i] Purge", Style::default().fg(theme::ACCENT)),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                format!("{:<19}", "Twemoji Cache"),
-                Style::default().fg(theme::TEXT_MUTED),
-            ),
-            Span::raw(emoji_status),
-            Span::styled("   [e] Reset", Style::default().fg(theme::ACCENT)),
-        ]),
+        ),
+        theme::kv_line("Twemoji Cache", 19, Span::raw(emoji_status)),
         Line::from(""),
         Line::from(Span::styled(
-            "Use [/] or click to focus Storage vs Migrations tables; ↑/↓ scrolls rows.",
+            "Click Storage or Schema Migrations to focus either table.",
             Style::default().fg(theme::TEXT_DIM),
         )),
     ];
@@ -511,10 +501,6 @@ fn render_environment_section(frame: &mut Frame, area: Rect, app: &mut App) {
 
 fn render_service_section(frame: &mut Frame, area: Rect, app: &App) {
     let focused = app.system_focus == SystemFocus::Content;
-    let layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(6), Constraint::Length(3)])
-        .split(area);
 
     let mut lines: Vec<Line> = Vec::new();
     if app.service_in_flight {
@@ -526,7 +512,7 @@ fn render_service_section(frame: &mut Frame, area: Rect, app: &App) {
         match &app.service_status {
             None => {
                 lines.push(Line::from(Span::styled(
-                    "Press [c] to inspect OS startup service status.",
+                    "No OS service status fetched yet.",
                     Style::default().fg(theme::TEXT_MUTED),
                 )));
             }
@@ -570,22 +556,7 @@ fn render_service_section(frame: &mut Frame, area: Rect, app: &App) {
     let status_panel = Paragraph::new(lines)
         .wrap(Wrap { trim: true })
         .block(theme::panel_block(" OS Service Control ", focused));
-    frame.render_widget(status_panel, layout[0]);
-
-    let controls = Paragraph::new(theme::build_keycap_line(
-        &[
-            ("c", "Refresh Status"),
-            ("s", "Start"),
-            ("t", "Stop"),
-            ("x", "Restart"),
-        ],
-        layout[1].width.saturating_sub(4),
-    ))
-    .block(theme::status_block(
-        " Service Actions ",
-        theme::BORDER_MUTED,
-    ));
-    frame.render_widget(controls, layout[1]);
+    frame.render_widget(status_panel, area);
 }
 
 #[cfg(test)]

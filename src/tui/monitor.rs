@@ -82,6 +82,7 @@ pub struct MonitorState {
     pub ws_eps: VecDeque<u64>,
     pub db_latency_us: VecDeque<u64>,
     pub cpu_peak_percent: f32,
+    pub memory_peak_bytes: u64,
     pub hourly_messages: [u64; 24],
     tick_counter: u64,
 }
@@ -111,6 +112,7 @@ impl MonitorState {
             ws_eps: VecDeque::with_capacity(HISTORY_LEN),
             db_latency_us: VecDeque::with_capacity(HISTORY_LEN),
             cpu_peak_percent: 0.0,
+            memory_peak_bytes: 0,
             hourly_messages: [0; 24],
             tick_counter: 0,
         }
@@ -164,6 +166,12 @@ impl MonitorState {
             Some(snap) => {
                 if let Some(cpu) = snap.cpu_percent {
                     self.cpu_peak_percent = self.cpu_peak_percent.max(cpu);
+                }
+                if let Some(rss) = snap.memory_rss_bytes {
+                    self.memory_peak_bytes = self.memory_peak_bytes.max(rss);
+                }
+                if let Some(hwm) = snap.memory_peak_bytes {
+                    self.memory_peak_bytes = self.memory_peak_bytes.max(hwm);
                 }
 
                 let restarted = self
@@ -307,7 +315,9 @@ mod tests {
             db_pool_size: 2,
             db_pool_idle: 2,
             db_pool_max: 16,
-            memory_rss_bytes: None,
+            memory_rss_bytes: Some(20 * 1024 * 1024),
+            memory_peak_bytes: Some(24 * 1024 * 1024),
+            process_threads: Some(4),
             cpu_percent: cpu,
         }
     }
@@ -362,6 +372,7 @@ mod tests {
         assert_eq!(m.http_rps.back().copied(), Some(10));
         assert_eq!(m.ws_eps.back().copied(), Some(5));
         assert_eq!(m.cpu_peak_percent, 25.0);
+        assert_eq!(m.memory_peak_bytes, 24 * 1024 * 1024);
 
         assert!(m.toggle_pause());
         assert!(!m.toggle_pause());

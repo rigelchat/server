@@ -36,7 +36,7 @@ fn render_guilds_list(frame: &mut Frame, area: Rect, app: &mut App) {
     theme::render_inline_search(
         frame,
         layout[0],
-        "Press [/] to search community name or exact ID",
+        "Press / to search community name or exact ID",
         shown_query,
         app.guilds_search_active,
     );
@@ -63,11 +63,7 @@ fn render_guilds_list(frame: &mut Frame, area: Rect, app: &mut App) {
         app.guilds_filter.label(),
         app.guilds_sort.label(),
     );
-    let bottom_title = format!(
-        " Page {}/{} (PgUp/PgDn) ",
-        u64::from(app.guilds_page) + 1,
-        total_pages
-    );
+    let bottom_title = format!(" Page {}/{} ", u64::from(app.guilds_page) + 1, total_pages);
 
     let focused = app.guilds_focus == GuildsFocus::List && !app.guilds_search_active;
     let block = theme::panel_block(title, focused).title_bottom(
@@ -123,13 +119,13 @@ fn render_guilds_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let table = Table::new(
         rows,
         [
-            Constraint::Percentage(42),
-            Constraint::Percentage(26),
-            Constraint::Length(6),
+            Constraint::Percentage(40),
+            Constraint::Percentage(24),
+            Constraint::Length(9),
             Constraint::Min(9),
         ],
     )
-    .header(Row::new(["Name", "Owner", "Mbrs", "Discovery"]).style(theme::table_header_style()))
+    .header(Row::new(["Name", "Owner", "Members", "Discovery"]).style(theme::table_header_style()))
     .block(block)
     .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
     .row_highlight_style(theme::table_highlight_style(focused));
@@ -169,11 +165,7 @@ fn render_guild_detail(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let layout = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(4),
-            Constraint::Length(2),
-        ])
+        .constraints([Constraint::Length(2), Constraint::Min(4)])
         .split(inner);
 
     let compact_tabs = layout[0].width < 68;
@@ -285,51 +277,6 @@ fn render_guild_detail(frame: &mut Frame, area: Rect, app: &mut App) {
         GuildDetailTab::Invites => render_invites_subtab(frame, layout[1], app, snap.as_ref()),
         GuildDetailTab::Bans => render_bans_subtab(frame, layout[1], app, snap.as_ref()),
     }
-
-    render_guild_action_bar(frame, layout[2], app.guild_detail_tab);
-}
-
-fn render_guild_action_bar(frame: &mut Frame, area: Rect, tab: GuildDetailTab) {
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1)])
-        .split(area);
-    let divider = "─".repeat(rows[0].width as usize);
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            divider,
-            Style::default().fg(theme::BORDER_MUTED),
-        )),
-        rows[0],
-    );
-    let actions: &[(&str, &str)] = match tab {
-        GuildDetailTab::Info => &[
-            ("n", "Toggle NSFW"),
-            ("a/d/u", "Discovery"),
-            ("x", "Delete Guild"),
-            ("[/]", "Sub-tab"),
-        ],
-        GuildDetailTab::Discovery => &[
-            ("a", "Approve"),
-            ("d", "Reject"),
-            ("u", "Unlist"),
-            ("[/]", "Sub-tab"),
-        ],
-        GuildDetailTab::Channels => &[("↑/↓", "Select"), ("x", "Delete Channel")],
-        GuildDetailTab::Members => &[
-            ("Enter", "Open User"),
-            ("o", "Make Owner"),
-            ("x", "Kick"),
-            ("b", "Ban"),
-        ],
-        GuildDetailTab::Roles => &[("↑/↓", "Browse Roles"), ("[/]", "Sub-tab")],
-        GuildDetailTab::Invites => &[("↑/↓", "Select"), ("x", "Revoke Invite")],
-        GuildDetailTab::Bans => &[("↑/↓", "Select"), ("x", "Unban User")],
-    };
-    frame.render_widget(
-        Paragraph::new(theme::build_keycap_line(actions, rows[1].width)),
-        rows[1],
-    );
 }
 
 fn render_info_subtab(
@@ -338,10 +285,11 @@ fn render_info_subtab(
     g: &AdminGuildItem,
     snap: Option<&GuildSnapshot>,
 ) {
+    let kw = 16usize;
     let mut lines = vec![
         Line::from(vec![
             Span::styled(
-                format!("{:<10}", "Owner"),
+                format!("{:<kw$}", "Owner"),
                 Style::default().fg(theme::TEXT_MUTED),
             ),
             Span::styled(
@@ -355,27 +303,24 @@ fn render_info_subtab(
                 Style::default().fg(theme::TEXT_DIM),
             ),
         ]),
-        Line::from(vec![
-            Span::styled(
-                format!("{:<10}", "Created"),
-                Style::default().fg(theme::TEXT_MUTED),
-            ),
-            Span::raw(theme::short_iso(g.created_at)),
-            Span::styled("  │  Vanity: ", Style::default().fg(theme::TEXT_MUTED)),
+        theme::kv_line("Created", kw, Span::raw(theme::short_iso(g.created_at))),
+        theme::kv_line(
+            "Vanity URL",
+            kw,
             Span::raw(g.vanity_url_code.as_deref().unwrap_or("-")),
-        ]),
+        ),
+        theme::kv_line("Verification", kw, Span::raw(g.verification_label())),
         Line::from(vec![
             Span::styled(
-                format!("{:<10}", "Verif"),
+                format!("{:<kw$}", "Visibility"),
                 Style::default().fg(theme::TEXT_MUTED),
             ),
-            Span::raw(g.verification_label()),
-            Span::styled("  │  NSFW: ", Style::default().fg(theme::TEXT_MUTED)),
+            Span::raw("NSFW: "),
             Span::styled(
                 if g.nsfw { "yes" } else { "no" },
                 Style::default().fg(if g.nsfw { theme::DANGER } else { theme::OK }),
             ),
-            Span::styled("  │  Listed: ", Style::default().fg(theme::TEXT_MUTED)),
+            Span::raw("  ·  Listed: "),
             Span::styled(
                 if g.discoverable { "yes" } else { "no" },
                 Style::default().fg(if g.discoverable {
@@ -388,44 +333,49 @@ fn render_info_subtab(
     ];
 
     if let Some(s) = snap {
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{:<10}", "Filter"),
-                Style::default().fg(theme::TEXT_MUTED),
-            ),
+        lines.push(theme::kv_line(
+            "Content Filter",
+            kw,
             Span::raw(s.explicit_filter_label()),
-            Span::styled("  │  Notifs: ", Style::default().fg(theme::TEXT_MUTED)),
+        ));
+        lines.push(theme::kv_line(
+            "Notifications",
+            kw,
             Span::raw(s.notifications_label()),
-            Span::styled("  │  AFK: ", Style::default().fg(theme::TEXT_MUTED)),
-            Span::raw(format!(
-                "{} ({}s)",
-                s.afk_channel_name.as_deref().unwrap_or("-"),
-                s.afk_timeout
-            )),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{:<10}", "System"),
-                Style::default().fg(theme::TEXT_MUTED),
-            ),
+        ));
+        lines.push(theme::kv_line(
+            "System Channel",
+            kw,
             Span::raw(
                 s.system_channel_name
                     .as_deref()
                     .map(|n| format!("#{n}"))
                     .unwrap_or_else(|| "-".to_string()),
             ),
-            Span::styled("  │  Rules: ", Style::default().fg(theme::TEXT_MUTED)),
+        ));
+        lines.push(theme::kv_line(
+            "Rules Channel",
+            kw,
             Span::raw(
                 s.rules_channel_name
                     .as_deref()
                     .map(|n| format!("#{n}"))
                     .unwrap_or_else(|| "-".to_string()),
             ),
-        ]));
+        ));
+        lines.push(theme::kv_line(
+            "AFK Channel",
+            kw,
+            Span::raw(format!(
+                "{} ({}s)",
+                s.afk_channel_name.as_deref().unwrap_or("-"),
+                s.afk_timeout
+            )),
+        ));
     }
 
     if let Some(ref desc) = g.guild_description {
-        lines.push(theme::kv_line("Desc", 10, Span::raw(desc.as_str())));
+        lines.push(theme::kv_line("Description", kw, Span::raw(desc.as_str())));
     }
 
     lines.push(Line::from(""));
@@ -434,14 +384,21 @@ fn render_info_subtab(
         .unwrap_or_else(|| "...".to_string());
     lines.push(Line::from(vec![
         Span::styled(
-            format!("{:<10}", "Totals"),
+            format!("{:<kw$}", "Totals"),
             Style::default()
                 .fg(theme::ACCENT_SOFT)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!(
-            "{} mbrs │ {} ch │ {} roles │ {} msgs │ {} inv │ {} bans",
-            g.member_count, g.channel_count, g.role_count, msg_text, g.invite_count, g.ban_count
+            "{} members · {} channels · {} roles",
+            g.member_count, g.channel_count, g.role_count
+        )),
+    ]));
+    lines.push(Line::from(vec![
+        Span::raw(" ".repeat(kw)),
+        Span::raw(format!(
+            "{msg_text} messages · {} invites · {} bans",
+            g.invite_count, g.ban_count
         )),
     ]));
 
@@ -604,13 +561,15 @@ fn render_channels_subtab(
     let table = Table::new(
         rows,
         [
-            Constraint::Percentage(62),
+            Constraint::Percentage(56),
             Constraint::Length(6),
-            Constraint::Length(7),
-            Constraint::Min(7),
+            Constraint::Length(9),
+            Constraint::Min(9),
         ],
     )
-    .header(Row::new(["Channel", "NSFW", "Slow", "Msgs"]).style(theme::table_header_style()))
+    .header(
+        Row::new(["Channel", "NSFW", "Slowmode", "Messages"]).style(theme::table_header_style()),
+    )
     .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
     .row_highlight_style(theme::table_highlight_style(focused));
 
@@ -696,7 +655,7 @@ fn render_members_subtab(
             Constraint::Min(16),
         ],
     )
-    .header(Row::new(["User", "Nick", "Roles", "Joined"]).style(theme::table_header_style()))
+    .header(Row::new(["User", "Nickname", "Roles", "Joined"]).style(theme::table_header_style()))
     .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
     .row_highlight_style(theme::table_highlight_style(focused));
 
@@ -783,13 +742,13 @@ fn render_roles_subtab(frame: &mut Frame, area: Rect, app: &mut App, snap: Optio
     let table = Table::new(
         rows,
         [
-            Constraint::Percentage(46),
-            Constraint::Length(6),
-            Constraint::Percentage(26),
-            Constraint::Min(6),
+            Constraint::Percentage(42),
+            Constraint::Length(9),
+            Constraint::Percentage(25),
+            Constraint::Min(8),
         ],
     )
-    .header(Row::new(["Role", "Pos", "Flags", "Mbrs"]).style(theme::table_header_style()))
+    .header(Row::new(["Role", "Position", "Flags", "Members"]).style(theme::table_header_style()))
     .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
     .row_highlight_style(theme::table_highlight_style(focused));
 

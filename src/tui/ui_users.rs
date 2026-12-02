@@ -34,7 +34,7 @@ fn render_users_list(frame: &mut Frame, area: Rect, app: &mut App) {
     theme::render_inline_search(
         frame,
         layout[0],
-        "Press [/] to search user, display name, email, or ID",
+        "Press / to search user, display name, email, or ID",
         shown_query,
         app.users_search_active,
     );
@@ -58,11 +58,7 @@ fn render_users_list(frame: &mut Frame, area: Rect, app: &mut App) {
         app.users_filter.label(),
         app.users_sort.label(),
     );
-    let bottom_title = format!(
-        " Page {}/{} (PgUp/PgDn) ",
-        u64::from(app.users_page) + 1,
-        total_pages
-    );
+    let bottom_title = format!(" Page {}/{} ", u64::from(app.users_page) + 1, total_pages);
 
     let focused = app.users_focus == UsersFocus::List && !app.users_search_active;
     let block = theme::panel_block(title, focused).title_bottom(
@@ -116,13 +112,13 @@ fn render_users_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let table = Table::new(
         rows,
         [
-            Constraint::Percentage(52),
+            Constraint::Percentage(48),
             Constraint::Length(7),
-            Constraint::Length(7),
-            Constraint::Min(5),
+            Constraint::Length(8),
+            Constraint::Min(8),
         ],
     )
-    .header(Row::new(["Username", "Role", "Guilds", "Sess"]).style(theme::table_header_style()))
+    .header(Row::new(["Username", "Role", "Guilds", "Sessions"]).style(theme::table_header_style()))
     .block(block)
     .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
     .row_highlight_style(theme::table_highlight_style(focused));
@@ -164,11 +160,7 @@ fn render_user_detail(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let layout = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(4),
-            Constraint::Length(2),
-        ])
+        .constraints([Constraint::Length(2), Constraint::Min(4)])
         .split(inner);
 
     let sess_cnt = snap
@@ -214,10 +206,6 @@ fn render_user_detail(frame: &mut Frame, area: Rect, app: &mut App) {
         };
         sub_spans.push(Span::styled(text, style));
     }
-    sub_spans.push(Span::styled(
-        "   ([ / ] switch)",
-        Style::default().fg(theme::TEXT_DIM),
-    ));
     frame.render_widget(Paragraph::new(Line::from(sub_spans)), layout[0]);
 
     match app.user_detail_tab {
@@ -230,43 +218,6 @@ fn render_user_detail(frame: &mut Frame, area: Rect, app: &mut App) {
         }
         UserDetailTab::Guilds => render_user_guilds_subtab(frame, layout[1], app, snap.as_ref()),
     }
-
-    render_user_action_bar(frame, layout[2], app.user_detail_tab);
-}
-
-fn render_user_action_bar(frame: &mut Frame, area: Rect, tab: UserDetailTab) {
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1)])
-        .split(area);
-    let divider = "─".repeat(rows[0].width as usize);
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            divider,
-            Style::default().fg(theme::BORDER_MUTED),
-        )),
-        rows[0],
-    );
-    let actions: &[(&str, &str)] = match tab {
-        UserDetailTab::Profile => &[
-            ("f", "Flags"),
-            ("p", "Reset PW"),
-            ("v", "Verify"),
-            ("m", "Clear"),
-            ("o", "Revoke All"),
-            ("x", "Delete"),
-        ],
-        UserDetailTab::Sessions => &[
-            ("↑/↓", "Select"),
-            ("x", "Revoke Session"),
-            ("o", "Revoke All"),
-        ],
-        UserDetailTab::Guilds => &[("↑/↓", "Select"), ("Enter", "Open Community")],
-    };
-    frame.render_widget(
-        Paragraph::new(theme::build_keycap_line(actions, rows[1].width)),
-        rows[1],
-    );
 }
 
 fn render_user_profile_subtab(

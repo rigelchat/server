@@ -5,7 +5,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Bar, BarChart, BarGroup, LineGauge, Paragraph, Sparkline},
+    widgets::{Bar, BarChart, BarGroup, Paragraph, Sparkline},
 };
 
 use crate::tui::app::App;
@@ -107,59 +107,31 @@ fn render_top_cards(frame: &mut Frame, area: Rect, app: &App) {
     let m = &app.monitor;
     let target_addr = format!("{}:{}", app.config.host, app.config.port);
 
-    let (status_badge, status_color) = if m.paused {
-        ("⏸ PAUSED", theme::WARN)
+    let (status_label, status_color) = if m.paused {
+        ("PAUSED", theme::WARN)
     } else if m.server_online {
-        ("● LIVE", theme::OK)
+        ("ONLINE", theme::OK)
     } else {
-        ("○ OFFLINE", theme::DANGER)
+        ("OFFLINE", theme::DANGER)
     };
 
-    // Card 1: Server & Process
-    let srv_block = theme::status_block(" Server & Process ", status_color);
-    let srv_inner = srv_block.inner(cols[0]);
-    frame.render_widget(srv_block, cols[0]);
-    let srv_rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(srv_inner);
-
-    match &m.live {
+    // Card 1: Server & Process (uniform 4-line KV grid matching sibling cards)
+    let srv_lines = match &m.live {
         Some(snap) => {
-            let rss_text = match snap.memory_rss_bytes {
-                Some(b) => format!("{:.1} MiB RSS", b as f64 / (1024.0 * 1024.0)),
+            let listen_val = match snap.process_threads {
+                Some(t) => format!("{target_addr}  ·  {t} threads"),
+                None => target_addr,
+            };
+            let mem_val = match snap.memory_rss_bytes {
+                Some(b) => {
+                    let rss_mib = b as f64 / (1024.0 * 1024.0);
+                    let peak_mib = m.memory_peak_bytes.max(b) as f64 / (1024.0 * 1024.0);
+                    format!("{rss_mib:.1} MiB RSS  (peak {peak_mib:.1} MiB)")
+                }
                 None => "n/a".to_string(),
             };
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        status_badge,
-                        Style::default()
-                            .fg(status_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("  │  ", Style::default().fg(theme::BORDER_MUTED)),
-                    Span::raw(format!("Up {}", format_uptime(snap.uptime_secs))),
-                ])),
-                srv_rows[0],
-            );
-            frame.render_widget(
-                Paragraph::new(theme::kv_line("Listen", 8, Span::raw(target_addr))),
-                srv_rows[1],
-            );
-            frame.render_widget(
-                Paragraph::new(theme::kv_line("Memory", 8, Span::raw(rss_text))),
-                srv_rows[2],
-            );
-
-            let (cpu_ratio, cpu_label, cpu_color) = match snap.cpu_percent {
+            let (cpu_val, cpu_color) = match snap.cpu_percent {
                 Some(pct) => {
-                    let ratio = (f64::from(pct) / 100.0).clamp(0.0, 1.0);
                     let color = if pct >= 85.0 {
                         theme::DANGER
                     } else if pct >= 60.0 {
@@ -168,59 +140,75 @@ fn render_top_cards(frame: &mut Frame, area: Rect, app: &App) {
                         theme::OK
                     };
                     (
-                        ratio,
-                        format!("CPU {pct:4.1}% (pk {:.0}%)", m.cpu_peak_percent),
+                        format!("{pct:.1}%  (peak {:.1}%)", m.cpu_peak_percent),
                         color,
                     )
                 }
-                None => (0.0, "CPU n/a".to_string(), theme::TEXT_DIM),
+                None => ("n/a".to_string(), theme::TEXT_DIM),
             };
-            frame.render_widget(
-                LineGauge::default()
-                    .ratio(cpu_ratio)
-                    .label(cpu_label)
-                    .filled_style(Style::default().fg(cpu_color))
-                    .unfilled_style(Style::default().fg(theme::GAUGE_TRACK)),
-                srv_rows[3],
-            );
+            vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{:<9}", "Status"),
+                        Style::default().fg(theme::TEXT_MUTED),
+                    ),
+                    Span::styled(
+                        status_label,
+                        Style::default()
+                            .fg(status_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("  ·  ", Style::default().fg(theme::BORDER_MUTED)),
+                    Span::raw(format!("Up {}", format_uptime(snap.uptime_secs))),
+                ]),
+                theme::kv_line("Listen", 9, Span::raw(listen_val)),
+                theme::kv_line("Memory", 9, Span::raw(mem_val)),
+                theme::kv_line(
+                    "CPU",
+                    9,
+                    Span::styled(cpu_val, Style::default().fg(cpu_color)),
+                ),
+            ]
         }
-        None => {
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    status_badge,
+        None => vec![
+            theme::kv_line(
+                "Status",
+                9,
+                Span::styled(
+                    status_label,
                     Style::default()
                         .fg(status_color)
                         .add_modifier(Modifier::BOLD),
-                )),
-                srv_rows[0],
-            );
-            frame.render_widget(
-                Paragraph::new(theme::kv_line("Target", 8, Span::raw(target_addr))),
-                srv_rows[1],
-            );
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "Live metrics endpoint offline",
-                    Style::default().fg(theme::DANGER),
-                )),
-                srv_rows[2],
-            );
-            frame.render_widget(
-                LineGauge::default()
-                    .ratio(0.0)
-                    .label("CPU offline")
-                    .filled_style(Style::default().fg(theme::TEXT_DIM))
-                    .unfilled_style(Style::default().fg(theme::GAUGE_TRACK)),
-                srv_rows[3],
-            );
-        }
-    }
+                ),
+            ),
+            theme::kv_line("Target", 9, Span::raw(target_addr)),
+            theme::kv_line(
+                "Memory",
+                9,
+                Span::styled("offline", Style::default().fg(theme::TEXT_DIM)),
+            ),
+            theme::kv_line(
+                "CPU",
+                9,
+                Span::styled("offline", Style::default().fg(theme::TEXT_DIM)),
+            ),
+        ],
+    };
+    frame.render_widget(
+        Paragraph::new(srv_lines).block(theme::status_block(" Server & Process ", status_color)),
+        cols[0],
+    );
 
     // Card 2: HTTP & Rate Limits
     let http_lines = match &m.live {
         Some(snap) => {
             let (c4xx, c5xx) = MonitorState::http_4xx_5xx(snap);
+            let c2xx_3xx = snap
+                .http_requests_total
+                .saturating_sub(c4xx)
+                .saturating_sub(c5xx);
             let total = snap.http_requests_total.max(1) as f64;
+            let p_ok = (c2xx_3xx as f64 / total) * 100.0;
             let p4 = (c4xx as f64 / total) * 100.0;
             let p5 = (c5xx as f64 / total) * 100.0;
             let c5_color = if c5xx > 0 { theme::DANGER } else { theme::OK };
@@ -232,21 +220,29 @@ fn render_top_cards(frame: &mut Frame, area: Rect, app: &App) {
             vec![
                 Line::from(vec![
                     Span::styled(
-                        format!("{:<8}", "Total"),
+                        format!("{:<9}", "Total"),
                         Style::default().fg(theme::TEXT_MUTED),
                     ),
                     Span::styled(
-                        format!("{} reqs", snap.http_requests_total),
+                        format!("{} requests", snap.http_requests_total),
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!("  ·  {} /s", MonitorState::last_u64(&m.http_rps)),
+                        format!("  ·  {} req/s", MonitorState::last_u64(&m.http_rps)),
                         Style::default().fg(theme::ACCENT),
                     ),
                 ]),
                 theme::kv_line(
+                    "2xx/3xx",
+                    9,
+                    Span::styled(
+                        format!("{c2xx_3xx} ({p_ok:.1}%)"),
+                        Style::default().fg(theme::OK),
+                    ),
+                ),
+                theme::kv_line(
                     "4xx",
-                    8,
+                    9,
                     Span::styled(
                         format!("{c4xx} ({p4:.1}%)"),
                         Style::default().fg(if c4xx > 0 {
@@ -256,9 +252,11 @@ fn render_top_cards(frame: &mut Frame, area: Rect, app: &App) {
                         }),
                     ),
                 ),
-                theme::kv_line(
-                    "5xx",
-                    8,
+                Line::from(vec![
+                    Span::styled(
+                        format!("{:<9}", "5xx"),
+                        Style::default().fg(theme::TEXT_MUTED),
+                    ),
                     Span::styled(
                         format!("{c5xx} ({p5:.1}%)"),
                         Style::default().fg(c5_color).add_modifier(if c5xx > 0 {
@@ -267,19 +265,10 @@ fn render_top_cards(frame: &mut Frame, area: Rect, app: &App) {
                             Modifier::empty()
                         }),
                     ),
-                ),
-                Line::from(vec![
-                    Span::styled(
-                        format!("{:<8}", "429"),
-                        Style::default().fg(theme::TEXT_MUTED),
-                    ),
+                    Span::styled("  ·  429: ", Style::default().fg(theme::TEXT_MUTED)),
                     Span::styled(
                         snap.http_rate_limited_total.to_string(),
                         Style::default().fg(rl_color),
-                    ),
-                    Span::styled(
-                        format!("  ·  avg {:.1}/s", MonitorState::avg_f64(&m.http_rps)),
-                        Style::default().fg(theme::TEXT_MUTED),
                     ),
                 ]),
             ]
@@ -287,22 +276,22 @@ fn render_top_cards(frame: &mut Frame, area: Rect, app: &App) {
         None => vec![
             theme::kv_line(
                 "Total",
-                8,
+                9,
+                Span::styled("-", Style::default().fg(theme::TEXT_DIM)),
+            ),
+            theme::kv_line(
+                "2xx/3xx",
+                9,
                 Span::styled("-", Style::default().fg(theme::TEXT_DIM)),
             ),
             theme::kv_line(
                 "4xx",
-                8,
+                9,
                 Span::styled("-", Style::default().fg(theme::TEXT_DIM)),
             ),
             theme::kv_line(
                 "5xx",
-                8,
-                Span::styled("-", Style::default().fg(theme::TEXT_DIM)),
-            ),
-            theme::kv_line(
-                "429",
-                8,
+                9,
                 Span::styled("-", Style::default().fg(theme::TEXT_DIM)),
             ),
         ],
@@ -315,25 +304,12 @@ fn render_top_cards(frame: &mut Frame, area: Rect, app: &App) {
         cols[1],
     );
 
-    // Card 3: Gateway & MySQL Pool
+    // Card 3: Gateway & MySQL
     let db_border = if m.db_online {
         theme::BORDER_MUTED
     } else {
         theme::DANGER
     };
-    let gw_block = theme::status_block(" Gateway & MySQL ", db_border);
-    let gw_inner = gw_block.inner(cols[2]);
-    frame.render_widget(gw_block, cols[2]);
-    let gw_rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(gw_inner);
-
     let lat_now_ms = MonitorState::last_u64(&m.db_latency_us) as f64 / 1000.0;
     let lat_avg_ms = MonitorState::avg_f64(&m.db_latency_us) / 1000.0;
     let lat_color = if !m.db_online || lat_now_ms >= 25.0 {
@@ -343,103 +319,87 @@ fn render_top_cards(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         theme::OK
     };
-
-    match &m.live {
-        Some(snap) => {
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        format!("{:<8}", "Users"),
-                        Style::default().fg(theme::TEXT_MUTED),
-                    ),
-                    Span::styled(
-                        format!("{} online", snap.ws_online_users),
-                        Style::default()
-                            .fg(theme::ACCENT)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(format!(" ({} WS)", snap.ws_sessions)),
-                ])),
-                gw_rows[0],
-            );
-            frame.render_widget(
-                Paragraph::new(theme::kv_line(
-                    "Events",
-                    8,
-                    Span::raw(format!(
-                        "{}/s  ·  avg {:.1}/s",
-                        MonitorState::last_u64(&m.ws_eps),
-                        MonitorState::avg_f64(&m.ws_eps)
-                    )),
-                )),
-                gw_rows[1],
-            );
-        }
-        None => {
-            frame.render_widget(
-                Paragraph::new(theme::kv_line(
-                    "Users",
-                    8,
-                    Span::styled("-", Style::default().fg(theme::TEXT_DIM)),
-                )),
-                gw_rows[0],
-            );
-            frame.render_widget(
-                Paragraph::new(theme::kv_line(
-                    "Events",
-                    8,
-                    Span::styled("-", Style::default().fg(theme::TEXT_DIM)),
-                )),
-                gw_rows[1],
-            );
-        }
-    }
-
-    frame.render_widget(
-        Paragraph::new(theme::kv_line(
-            "Ping",
-            8,
-            Span::styled(
-                if m.db_online {
-                    format!("{lat_now_ms:.2}ms (avg {lat_avg_ms:.2}ms)")
-                } else {
-                    "DB ERROR".to_string()
-                },
-                Style::default().fg(lat_color),
-            ),
-        )),
-        gw_rows[2],
+    let ping_span = Span::styled(
+        if m.db_online {
+            format!("{lat_now_ms:.2}ms  ·  avg {lat_avg_ms:.2}ms")
+        } else {
+            "DB ERROR".to_string()
+        },
+        Style::default().fg(lat_color),
     );
 
-    let (pool_ratio, pool_label, pool_color) = match &m.live {
+    let gw_lines = match &m.live {
         Some(snap) => {
             let active = snap.db_pool_size.saturating_sub(snap.db_pool_idle as u32);
-            let ratio = (f64::from(active) / f64::from(snap.db_pool_max.max(1))).clamp(0.0, 1.0);
-            let color = if ratio >= 0.85 {
+            let pool_ratio =
+                (f64::from(active) / f64::from(snap.db_pool_max.max(1))).clamp(0.0, 1.0);
+            let pool_color = if pool_ratio >= 0.85 {
                 theme::DANGER
-            } else if ratio >= 0.60 {
+            } else if pool_ratio >= 0.60 {
                 theme::WARN
             } else {
                 theme::ACCENT
             };
-            (
-                ratio,
-                format!(
-                    "Pool {active}/{} (idle {})",
-                    snap.db_pool_max, snap.db_pool_idle
+            vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{:<9}", "Gateway"),
+                        Style::default().fg(theme::TEXT_MUTED),
+                    ),
+                    Span::styled(
+                        format!("{} users", snap.ws_online_users),
+                        Style::default()
+                            .fg(theme::ACCENT)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(format!("  ({} connections)", snap.ws_sessions)),
+                ]),
+                theme::kv_line(
+                    "Events",
+                    9,
+                    Span::raw(format!(
+                        "{}/s  ·  avg {:.1}  ·  peak {}/s",
+                        MonitorState::last_u64(&m.ws_eps),
+                        MonitorState::avg_f64(&m.ws_eps),
+                        MonitorState::max_u64(&m.ws_eps),
+                    )),
                 ),
-                color,
-            )
+                theme::kv_line("Ping", 9, ping_span),
+                theme::kv_line(
+                    "DB Pool",
+                    9,
+                    Span::styled(
+                        format!(
+                            "{active} busy / {} idle  (open {} / max {})",
+                            snap.db_pool_idle, snap.db_pool_size, snap.db_pool_max
+                        ),
+                        Style::default().fg(pool_color),
+                    ),
+                ),
+            ]
         }
-        None => (0.0, "Pool offline".to_string(), theme::TEXT_DIM),
+        None => vec![
+            theme::kv_line(
+                "Gateway",
+                9,
+                Span::styled("-", Style::default().fg(theme::TEXT_DIM)),
+            ),
+            theme::kv_line(
+                "Events",
+                9,
+                Span::styled("-", Style::default().fg(theme::TEXT_DIM)),
+            ),
+            theme::kv_line("Ping", 9, ping_span),
+            theme::kv_line(
+                "DB Pool",
+                9,
+                Span::styled("offline", Style::default().fg(theme::TEXT_DIM)),
+            ),
+        ],
     };
     frame.render_widget(
-        LineGauge::default()
-            .ratio(pool_ratio)
-            .label(pool_label)
-            .filled_style(Style::default().fg(pool_color))
-            .unfilled_style(Style::default().fg(theme::GAUGE_TRACK)),
-        gw_rows[3],
+        Paragraph::new(gw_lines).block(theme::status_block(" Gateway & MySQL ", db_border)),
+        cols[2],
     );
 }
 
@@ -483,7 +443,7 @@ fn render_sparkline_row(frame: &mut Frame, area: Rect, app: &App) {
         frame,
         mid_cols[1],
         SparklineSpec {
-            title: " WS events/s ",
+            title: " Gateway events/s ",
             right_stats: format!(
                 " {} │ max {} │ avg {:.1} ",
                 MonitorState::last_u64(&m.ws_eps),
@@ -493,7 +453,7 @@ fn render_sparkline_row(frame: &mut Frame, area: Rect, app: &App) {
             series: &m.ws_eps,
             min_ceiling: 10,
             color: theme::OK,
-            unit: "ev/s",
+            unit: "events/s",
             scale_div: 1.0,
             idle_label: if m.server_online {
                 "idle (0 events/s)"
@@ -724,6 +684,7 @@ fn render_hourly_chart(frame: &mut Frame, area: Rect, app: &App) {
         geom.used_width.min(plot_area.width),
         plot_area.height,
     );
+    let bars_h = u128::from(chart_rect.height.saturating_sub(1));
 
     let bars: Vec<Bar> = app
         .monitor
@@ -755,11 +716,23 @@ fn render_hourly_chart(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 theme::VIOLET
             };
+            let fills_bottom_cell = u128::from(count) * bars_h >= u128::from(chart_max);
+            let value_style = if fills_bottom_cell {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(bar_color)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            };
 
             Bar::default()
                 .value(count)
                 .label(Line::from(label))
                 .style(Style::default().fg(bar_color))
+                .value_style(value_style)
                 .text_value(if count == 0 {
                     String::new()
                 } else {

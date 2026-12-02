@@ -41,13 +41,16 @@ fn render_kpi_strip(frame: &mut Frame, area: Rect, app: &App) {
 
     let (srv_badge, srv_color, srv_line2, srv_line3) = match &app.monitor.live {
         Some(m) => (
-            format!("● ONLINE  ({})", format_uptime(m.uptime_secs)),
+            format!("ONLINE  ({})", format_uptime(m.uptime_secs)),
             theme::OK,
-            format!("{} online · {} WS", m.ws_online_users, m.ws_sessions),
+            format!(
+                "Gateway: {} users ({} connections)",
+                m.ws_online_users, m.ws_sessions
+            ),
             format!("HTTP {}:{}", app.config.host, app.config.port),
         ),
         None => (
-            "○ OFFLINE".to_string(),
+            "OFFLINE".to_string(),
             theme::DANGER,
             format!("Target {}:{}", app.config.host, app.config.port),
             "DB-only admin mode".to_string(),
@@ -81,12 +84,12 @@ fn render_kpi_strip(frame: &mut Frame, area: Rect, app: &App) {
                 Span::raw(format!("humans · {} bots", app.stats.bot_users)),
             ]),
             Line::from(format!(
-                "Staff: {} · Active sess: {}",
+                "Staff: {} · Active sessions: {}",
                 app.stats.staff_users, app.stats.active_sessions
             )),
             Line::from(Span::styled(
                 format!(
-                    "Login: {} · Reg: {}",
+                    "Login: {} · Registration: {}",
                     app.settings.auth.login_mode.as_str(),
                     app.settings.auth.registration_mode.as_str()
                 ),
@@ -114,7 +117,7 @@ fn render_kpi_strip(frame: &mut Frame, area: Rect, app: &App) {
                 Span::raw(format!("guilds · {} listed", app.stats.discoverable_guilds)),
             ]),
             Line::from(vec![
-                Span::raw("Pending apps: "),
+                Span::raw("Pending: "),
                 Span::styled(
                     app.stats.pending_discovery_apps.to_string(),
                     Style::default()
@@ -141,14 +144,14 @@ fn render_kpi_strip(frame: &mut Frame, area: Rect, app: &App) {
                         .fg(theme::VIOLET)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(format!("msgs ({msg_24h} / 24h)")),
+                Span::raw(format!("messages ({msg_24h} / 24h)")),
             ]),
             Line::from(format!(
                 "Schema v{} · Settings v{}",
                 app.stats.schema_version, app.stats.settings_version
             )),
             Line::from(Span::styled(
-                format!("Expired sess: {}", app.stats.expired_sessions),
+                format!("Expired sessions: {}", app.stats.expired_sessions),
                 Style::default().fg(if app.stats.expired_sessions > 0 {
                     theme::WARN
                 } else {
@@ -179,7 +182,7 @@ fn render_action_center(frame: &mut Frame, area: Rect, app: &mut App) {
     let title = if alerts.is_empty() {
         " Action Center ".to_string()
     } else {
-        format!(" Action Center ({}) — [Enter] Act ", alerts.len())
+        format!(" Action Center ({}) ", alerts.len())
     };
     let block = theme::panel_block(title, focused);
     let inner = block.inner(area);
@@ -191,13 +194,10 @@ fn render_action_center(frame: &mut Frame, area: Rect, app: &mut App) {
     if alerts.is_empty() {
         let ok_msg = Paragraph::new(vec![
             Line::from(""),
-            Line::from(vec![
-                Span::styled(
-                    "✓ ",
-                    Style::default().fg(theme::OK).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("All instance checks look healthy. No pending actions."),
-            ]),
+            Line::from(Span::styled(
+                "All instance checks look healthy. No pending actions.",
+                Style::default().fg(theme::OK),
+            )),
         ])
         .wrap(Wrap { trim: true });
         frame.render_widget(ok_msg, inner);
@@ -221,9 +221,9 @@ fn render_action_center(frame: &mut Frame, area: Rect, app: &mut App) {
 
         let is_selected = idx == selected_idx;
         let (badge, badge_color) = match alert.severity {
-            AlertSeverity::Critical => ("! ", theme::DANGER),
-            AlertSeverity::Warning => ("▲ ", theme::WARN),
-            AlertSeverity::Info => ("ℹ ", theme::ACCENT),
+            AlertSeverity::Critical => ("[CRIT] ", theme::DANGER),
+            AlertSeverity::Warning => ("[WARN] ", theme::WARN),
+            AlertSeverity::Info => ("[INFO] ", theme::ACCENT),
         };
 
         let mut spans = vec![
@@ -284,13 +284,17 @@ fn render_runtime_summary(frame: &mut Frame, area: Rect, app: &App) {
     let lines = vec![
         theme::kv_line(
             "Public HTTP",
-            13,
+            16,
             Span::raw(app.config.public_http_url.clone()),
         ),
-        theme::kv_line("Public WS", 13, Span::raw(app.config.public_ws_url.clone())),
+        theme::kv_line(
+            "Public Gateway",
+            16,
+            Span::raw(app.config.public_ws_url.clone()),
+        ),
         Line::from(vec![
             Span::styled(
-                format!("{:<13}", "CORS Policy"),
+                format!("{:<16}", "CORS Policy"),
                 Style::default().fg(theme::TEXT_MUTED),
             ),
             Span::raw(cors_text),
@@ -299,11 +303,11 @@ fn render_runtime_summary(frame: &mut Frame, area: Rect, app: &App) {
         ]),
         Line::from(vec![
             Span::styled(
-                format!("{:<13}", "Auth Policy"),
+                format!("{:<16}", "Authentication"),
                 Style::default().fg(theme::TEXT_MUTED),
             ),
             Span::raw(format!(
-                "{} / {} tags / {} reg",
+                "{} / {} tags / {} registration",
                 app.settings.auth.login_mode.as_str(),
                 app.settings.auth.tag_style.as_str(),
                 app.settings.auth.registration_mode.as_str(),
@@ -322,7 +326,7 @@ fn render_recent_activity(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.overview_focus == OverviewFocus::Recent;
     app.hit_map.overview_recent_area = area;
 
-    let block = theme::panel_block(" Recent Activity — [Enter] Open ", focused);
+    let block = theme::panel_block(" Recent Activity ", focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.is_empty() {
@@ -458,7 +462,7 @@ fn render_recent_activity(frame: &mut Frame, area: Rect, app: &mut App) {
                         theme::TEXT_DIM
                     }),
                 ),
-                Span::raw(format!("{} ({} mbrs)", g.name, g.member_count)),
+                Span::raw(format!("{} ({} members)", g.name, g.member_count)),
             ];
             if g.discoverable {
                 spans.push(Span::styled(

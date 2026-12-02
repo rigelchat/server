@@ -80,12 +80,12 @@ impl App {
             KeyCode::Right | KeyCode::Char('l') => {
                 self.users_focus = UsersFocus::Detail;
             }
-            KeyCode::Char('[') => {
+            KeyCode::Char('[' | '<') => {
                 self.user_detail_tab = self.user_detail_tab.prev();
                 self.user_detail_idx = 0;
                 *self.users_detail_state.offset_mut() = 0;
             }
-            KeyCode::Char(']') => {
+            KeyCode::Char(']' | '>') => {
                 self.user_detail_tab = self.user_detail_tab.next();
                 self.user_detail_idx = 0;
                 *self.users_detail_state.offset_mut() = 0;
@@ -249,7 +249,7 @@ impl App {
                     Err(err) => self.set_err(format!("Failed to toggle verified: {err}")),
                 }
             }
-            KeyCode::Char('m') => {
+            KeyCode::Char('c' | 'm') => {
                 let Some(user) = self.users.get(self.users_idx).cloned() else {
                     return;
                 };
@@ -398,12 +398,12 @@ impl App {
             KeyCode::Right | KeyCode::Char('l') => {
                 self.guilds_focus = GuildsFocus::Detail;
             }
-            KeyCode::Char('[') => {
+            KeyCode::Char('[' | '<') => {
                 self.guild_detail_tab = self.guild_detail_tab.prev();
                 self.guild_detail_idx = 0;
                 *self.guilds_detail_state.offset_mut() = 0;
             }
-            KeyCode::Char(']') => {
+            KeyCode::Char(']' | '>') => {
                 self.guild_detail_tab = self.guild_detail_tab.next();
                 self.guild_detail_idx = 0;
                 *self.guilds_detail_state.offset_mut() = 0;

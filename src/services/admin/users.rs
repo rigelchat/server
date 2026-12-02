@@ -42,7 +42,7 @@ impl UserFilter {
             Self::Staff => "Staff",
             Self::Bots => "Bots",
             Self::Spammer => "Spammer",
-            Self::ActiveSessions => "Active Sess.",
+            Self::ActiveSessions => "Active Sessions",
         }
     }
 }

@@ -161,7 +161,7 @@ impl SystemSection {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Updates => "Updates",
-            Self::Database => "Database & Maint.",
+            Self::Database => "Database",
             Self::Environment => "Environment",
             Self::Service => "OS Service",
         }

@@ -16,7 +16,7 @@ use crate::tui::theme;
 pub fn render_settings(frame: &mut Frame, area: Rect, app: &mut App) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(26), Constraint::Min(34)])
+        .constraints([Constraint::Length(29), Constraint::Min(34)])
         .split(area);
 
     render_categories(frame, cols[0], app);
@@ -34,7 +34,7 @@ pub fn render_settings(frame: &mut Frame, area: Rect, app: &mut App) {
     theme::render_inline_search(
         frame,
         right[0],
-        "Press [/] to filter settings across all categories",
+        "Press / to filter settings across all categories",
         &app.settings_search,
         app.settings_search_active,
     );
@@ -57,7 +57,7 @@ fn render_categories(frame: &mut Frame, area: Rect, app: &mut App) {
                 })
                 .count();
             let label = if modified > 0 {
-                format!("{} ({modified}*)", cat.label())
+                format!("{} ({modified})", cat.label())
             } else {
                 cat.label().to_string()
             };
@@ -94,8 +94,6 @@ fn render_items_table(frame: &mut Frame, area: Rect, app: &mut App) {
             let is_modified = cur != def;
             let display_val = if is_locked {
                 format!("{cur} [LOCKED]")
-            } else if is_modified {
-                format!("● {cur}")
             } else {
                 cur
             };
