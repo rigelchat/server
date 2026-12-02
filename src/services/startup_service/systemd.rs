@@ -40,7 +40,8 @@ pub(super) fn render_systemd_unit(scope: ServiceScope, exe_path: &str, work_dir:
         ),
         ServiceScope::User => ("After=network-online.target", "default.target"),
     };
-    let wd = quote_systemd_arg(work_dir, false);
+    let wd = work_dir.replace('%', "%%");
+    let rw_paths = quote_systemd_arg(work_dir, false);
     let exec = quote_systemd_arg(exe_path, true);
     let hardening = match scope {
         ServiceScope::System => format!(
@@ -48,7 +49,7 @@ pub(super) fn render_systemd_unit(scope: ServiceScope, exe_path: &str, work_dir:
              PrivateTmp=yes\n\
              ProtectSystem=strict\n\
              ProtectHome=read-only\n\
-             ReadWritePaths={wd}\n"
+             ReadWritePaths={rw_paths}\n"
         ),
         ServiceScope::User => "NoNewPrivileges=yes\n".to_string(),
     };
@@ -332,7 +333,7 @@ mod tests {
         );
         assert!(sys_unit.contains("WantedBy=multi-user.target"));
         assert!(sys_unit.contains("mysql.service"));
-        assert!(sys_unit.contains(r#"WorkingDirectory="/opt/rigel/100%%data""#));
+        assert!(sys_unit.contains("WorkingDirectory=/opt/rigel/100%%data\n"));
         assert!(sys_unit.contains(r#"ExecStart="/opt/rigel/my server/rigel-server""#));
         assert!(sys_unit.contains("NoNewPrivileges=yes"));
         assert!(sys_unit.contains("PrivateTmp=yes"));
