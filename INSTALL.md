@@ -14,15 +14,11 @@ This guide covers deploying **Rigel Server** from pre-built binaries or source, 
 8. [First-Time Bootstrap](#8-first-time-bootstrap)
 9. [CLI & Endpoints Reference](#9-cli--endpoints-reference)
 
----
-
 ## 1. Prerequisites
 
 - **MySQL** `>= 8.0` (uses MySQL 8.0 `VIRTUAL` generated columns, window functions, and `INFORMATION_SCHEMA` migrations)
 - *(From source only)* **Rust** (latest stable, edition 2024)
 - *(Recommended for production)* A reverse proxy with TLS termination (**Caddy**, **Nginx**, etc.)
-
----
 
 ## 2. Database Setup
 
@@ -36,8 +32,6 @@ FLUSH PRIVILEGES;
 ```
 
 > Tables, generated columns, indexes, and versioned schema migrations are applied automatically on startup under a MySQL advisory lock.
-
----
 
 ## 3. Installing the Server
 
@@ -69,8 +63,6 @@ cp .env.example .env
 cargo build --release
 ./target/release/rigel-server
 ```
-
----
 
 ## 4. Environment Configuration
 
@@ -108,8 +100,6 @@ openssl rand -base64 32
 ### Runtime Instance Settings (Database)
 
 Mutable instance policy (login mode, tag style, registration mode, guild creation policy, discovery rules, and branding) is stored in the MySQL `instance_settings` table with built-in defaults (`username` login, open registration, `staff` guild creation, discovery enabled with a 1-member minimum and auto-approve). Settings hot-reload without restarting and can be edited live via `rigel-server admin`.
-
----
 
 ## 5. Reverse Proxy and Rate Limiting
 
@@ -152,8 +142,6 @@ server {
 }
 ```
 
----
-
 ## 6. Running as a Background Service
 
 Rigel includes a native OS service manager supporting **Linux (`systemd`)**, **macOS (`launchd`)**, **Android / Termux (`runit`)**, and **Windows (Task Scheduler)**:
@@ -174,8 +162,6 @@ sudo ./rigel-server service install --system --dir /opt/rigel --now
 ```
 
 On Linux, system-wide `systemd` units automatically apply sandboxing directives (`NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectSystem=strict`, `ReadWritePaths=<work_dir>`).
-
----
 
 ## 7. Administration and Updates
 
@@ -201,16 +187,12 @@ It provides live metrics, runtime instance settings editing, user/session manage
 
 Pass `--prerelease` to include pre-releases or `--force` to reinstall the current version, then restart the server (`./rigel-server service restart`).
 
----
-
 ## 8. First-Time Bootstrap
 
 1. Start the server and register your first account via your client (or `POST /api/auth/register`).
 2. The first non-bot account registered automatically receives the `STAFF` flag, allowing it to create initial communities under the default `staff` guild creation policy.
 3. Adjust instance policies, branding, and discovery rules anytime with `./rigel-server admin`.
 4. On first boot, Twemoji SVG assets (pinned tag `v15.1.0`) are downloaded automatically in the background into `static/emoji/` and served under `/static/emoji/`.
-
----
 
 ## 9. CLI & Endpoints Reference
 

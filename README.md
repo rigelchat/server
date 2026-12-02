@@ -18,8 +18,6 @@
   <a href="#license">License</a>
 </p>
 
----
-
 ## Why Rigel?
 
 Most self-hosted chat backends ask you to run a stack of containers (a message broker, a cache, workers, and a separate web admin panel) before you can send a single message.
