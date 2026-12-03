@@ -6,7 +6,9 @@ use sqlx::{FromRow, MySql, QueryBuilder, mysql::MySqlPool};
 
 use crate::constants::audit_log::AuditLogActionType;
 use crate::constants::channel::ChannelType;
-use crate::constants::guild::{DiscoveryApplicationStatus, DiscoveryCategory, VerificationLevel};
+use crate::constants::guild::{
+    DiscoveryApplicationStatus, DiscoveryCategory, GuildPerkFlags, VerificationLevel,
+};
 use crate::error::{AppError, ValidationCode};
 use crate::models::audit_log::{AuditLogChange, AuditLogOptions};
 use crate::services::{audit_log_service, ban_service};
@@ -21,6 +23,7 @@ pub enum GuildFilter {
     PendingDiscovery,
     Discoverable,
     Nsfw,
+    Perks,
 }
 
 impl GuildFilter {
@@ -29,7 +32,8 @@ impl GuildFilter {
             Self::All => Self::PendingDiscovery,
             Self::PendingDiscovery => Self::Discoverable,
             Self::Discoverable => Self::Nsfw,
-            Self::Nsfw => Self::All,
+            Self::Nsfw => Self::Perks,
+            Self::Perks => Self::All,
         }
     }
 
@@ -39,6 +43,7 @@ impl GuildFilter {
             Self::PendingDiscovery => "Pending",
             Self::Discoverable => "Listed",
             Self::Nsfw => "NSFW",
+            Self::Perks => "Perks",
         }
     }
 }
@@ -83,6 +88,7 @@ struct AdminGuildRow {
     verification_level: u8,
     nsfw: bool,
     discoverable: bool,
+    feature_flags: u32,
     created_at: u64,
     member_count: i64,
     channel_count: i64,
@@ -109,6 +115,7 @@ pub struct AdminGuildItem {
     pub verification_level: u8,
     pub nsfw: bool,
     pub discoverable: bool,
+    pub feature_flags: u32,
     pub created_at: u64,
     pub member_count: i64,
     pub channel_count: i64,
@@ -140,6 +147,26 @@ impl AdminGuildItem {
         self.discovery_category_type
             .map(|c| DiscoveryCategory::from(c).display_name())
     }
+
+    pub fn perk_flags(&self) -> GuildPerkFlags {
+        GuildPerkFlags::from_bits_truncate(self.feature_flags)
+    }
+
+    pub fn feature_summary(&self, premium_everyone: bool) -> String {
+        let mut effective = self.perk_flags();
+        if premium_everyone {
+            effective |= GuildPerkFlags::PREMIUM_MAX;
+        }
+        let mut names = Vec::new();
+        effective.push_feature_names(&mut names);
+        if names.is_empty() {
+            "Standard".to_string()
+        } else if premium_everyone {
+            format!("Global ({})", names.join(", "))
+        } else {
+            format!("Targeted ({})", names.join(", "))
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +193,9 @@ fn push_guild_filters<'a>(
         }
         GuildFilter::Nsfw => {
             qb.push(" AND g.nsfw = TRUE");
+        }
+        GuildFilter::Perks => {
+            qb.push(" AND g.feature_flags != 0");
         }
     }
 
@@ -215,7 +245,7 @@ pub async fn list_guilds_page(
             g.id, g.name, g.owner_id,
             COALESCE(u.username, '(unknown)') AS owner_username,
             g.description AS guild_description,
-            g.vanity_url_code, g.verification_level, g.nsfw, g.discoverable, g.created_at,
+            g.vanity_url_code, g.verification_level, g.nsfw, g.discoverable, g.feature_flags, g.created_at,
             (SELECT COUNT(*) FROM guild_members gm WHERE gm.guild_id = g.id) AS member_count,
             (SELECT COUNT(*) FROM channels c WHERE c.guild_id = g.id) AS channel_count,
             (SELECT COUNT(*) FROM roles r WHERE r.guild_id = g.id) AS role_count,
@@ -293,6 +323,7 @@ pub async fn list_guilds_page(
                 verification_level: r.verification_level,
                 nsfw: r.nsfw,
                 discoverable: r.discoverable,
+                feature_flags: r.feature_flags,
                 created_at: r.created_at,
                 member_count: r.member_count,
                 channel_count: r.channel_count,
@@ -862,4 +893,83 @@ pub async fn remove_discovery(
 
     tx.commit().await?;
     Ok(())
+}
+
+pub async fn update_guild_feature_flags(
+    db: &MySqlPool,
+    guild_id: &str,
+    flags: GuildPerkFlags,
+) -> Result<GuildPerkFlags, AppError> {
+    let mut tx = db.begin().await?;
+    let exists: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM guilds WHERE id = ? LIMIT 1 FOR UPDATE")
+            .bind(guild_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if exists.is_none() {
+        return Err(AppError::unknown_guild());
+    }
+
+    let sanitized = GuildPerkFlags::from_bits_truncate(flags.bits());
+    sqlx::query("UPDATE guilds SET feature_flags = ? WHERE id = ?")
+        .bind(sanitized.bits())
+        .bind(guild_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(sanitized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guild_filter_and_sort_cycle_back_to_default() {
+        let mut f = GuildFilter::All;
+        for _ in 0..5 {
+            f = f.next();
+        }
+        assert_eq!(f, GuildFilter::All);
+
+        let mut s = GuildSort::PendingFirst;
+        for _ in 0..4 {
+            s = s.next();
+        }
+        assert_eq!(s, GuildSort::PendingFirst);
+    }
+
+    #[test]
+    fn feature_summary_reflects_global_and_targeted_flags() {
+        let mut item = AdminGuildItem {
+            id: "1".into(),
+            name: "Rigel".into(),
+            owner_id: "2".into(),
+            owner_username: "owner".into(),
+            guild_description: None,
+            vanity_url_code: None,
+            verification_level: 0,
+            nsfw: false,
+            discoverable: false,
+            feature_flags: 0,
+            created_at: 0,
+            member_count: 1,
+            channel_count: 1,
+            role_count: 1,
+            invite_count: 0,
+            ban_count: 0,
+            discovery_status: None,
+            discovery_description: None,
+            discovery_category_type: None,
+            discovery_language: None,
+            discovery_applied_at: None,
+            discovery_review_reason: None,
+            discovery_removal_reason: None,
+            discovery_tags: Vec::new(),
+        };
+        assert_eq!(item.feature_summary(false), "Standard");
+        assert!(item.feature_summary(true).starts_with("Global ("));
+        item.feature_flags = GuildPerkFlags::MORE_EMOJI.bits();
+        assert_eq!(item.feature_summary(false), "Targeted (MORE_EMOJI)");
+    }
 }

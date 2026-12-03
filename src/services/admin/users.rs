@@ -4,7 +4,7 @@ use chrono::Utc;
 use sqlx::{FromRow, MySql, QueryBuilder, mysql::MySqlPool};
 use uuid::Uuid;
 
-use crate::constants::flags::UserFlags;
+use crate::constants::flags::{PremiumFlags, UserFlags};
 use crate::constants::limits::SESSION_TTL_MS;
 use crate::constants::user::DEFAULT_DISCRIMINATOR;
 use crate::error::{AppError, ValidationCode};
@@ -22,6 +22,7 @@ pub enum UserFilter {
     Staff,
     Bots,
     Spammer,
+    Premium,
     ActiveSessions,
 }
 
@@ -31,7 +32,8 @@ impl UserFilter {
             Self::All => Self::Staff,
             Self::Staff => Self::Bots,
             Self::Bots => Self::Spammer,
-            Self::Spammer => Self::ActiveSessions,
+            Self::Spammer => Self::Premium,
+            Self::Premium => Self::ActiveSessions,
             Self::ActiveSessions => Self::All,
         }
     }
@@ -42,6 +44,7 @@ impl UserFilter {
             Self::Staff => "Staff",
             Self::Bots => "Bots",
             Self::Spammer => "Spammer",
+            Self::Premium => "Premium",
             Self::ActiveSessions => "Active Sessions",
         }
     }
@@ -85,6 +88,8 @@ pub struct AdminUserItem {
     pub global_name: Option<String>,
     pub bot: bool,
     pub public_flags: u32,
+    pub premium_flags: u32,
+    pub premium_since: Option<u64>,
     pub created_at: u64,
     pub session_count: i64,
     pub guild_count: i64,
@@ -95,8 +100,52 @@ impl AdminUserItem {
         UserFlags::from_bits_truncate(self.public_flags)
     }
 
+    pub fn premium_flags(&self) -> PremiumFlags {
+        PremiumFlags::from_bits_truncate(self.premium_flags)
+    }
+
+    pub fn has_premium_override(&self) -> bool {
+        let pf = self.premium_flags();
+        pf.contains(PremiumFlags::ENABLED_OVERRIDE) && !pf.contains(PremiumFlags::PERKS_DISABLED)
+    }
+
     pub fn is_staff(&self) -> bool {
         self.flags().contains(UserFlags::STAFF)
+    }
+
+    pub fn premium_summary(&self, premium_everyone: bool) -> String {
+        let pf = self.premium_flags();
+        if pf.contains(PremiumFlags::PERKS_DISABLED) {
+            return "Disabled (PERKS_DISABLED)".to_string();
+        }
+        if self.bot {
+            return "Bot (perks unlocked)".to_string();
+        }
+        let mut details = Vec::new();
+        if pf.contains(PremiumFlags::ENABLED_OVERRIDE) {
+            details.push("override");
+        }
+        if pf.contains(PremiumFlags::DISCRIMINATOR) {
+            details.push("custom-tag");
+        }
+        if pf.contains(PremiumFlags::BADGE_MASKED) {
+            details.push("badge-hidden");
+        } else if pf.contains(PremiumFlags::BADGE_TIMESTAMP_HIDDEN) {
+            details.push("since-hidden");
+        }
+        if premium_everyone {
+            if details.is_empty() {
+                "Global (everyone)".to_string()
+            } else {
+                format!("Global (everyone; {})", details.join(", "))
+            }
+        } else if pf.contains(PremiumFlags::ENABLED_OVERRIDE) {
+            format!("Targeted ({})", details.join(", "))
+        } else if details.is_empty() {
+            "Standard".to_string()
+        } else {
+            format!("Standard ({})", details.join(", "))
+        }
     }
 
     pub fn flag_summary(&self) -> String {
@@ -209,6 +258,13 @@ fn push_user_filters<'a>(
             qb.push_bind(UserFlags::SPAMMER.bits());
             qb.push(") != 0");
         }
+        UserFilter::Premium => {
+            qb.push(" AND (u.premium_flags & ");
+            qb.push_bind(PremiumFlags::ENABLED_OVERRIDE.bits());
+            qb.push(") != 0 AND (u.premium_flags & ");
+            qb.push_bind(PremiumFlags::PERKS_DISABLED.bits());
+            qb.push(") = 0");
+        }
         UserFilter::ActiveSessions => {
             qb.push(
                 " AND EXISTS (SELECT 1 FROM user_sessions us WHERE us.user_id = u.id AND COALESCE(us.last_used_at, us.created_at) >= ",
@@ -266,7 +322,7 @@ pub async fn list_users_page(
         r#"
         SELECT
             u.id, u.username, u.email, u.verified, u.global_name,
-            u.bot, u.public_flags, u.created_at,
+            u.bot, u.public_flags, u.premium_flags, u.premium_since, u.created_at,
             (SELECT COUNT(*) FROM user_sessions us WHERE us.user_id = u.id AND COALESCE(us.last_used_at, us.created_at) >= 
         "#,
     );
@@ -536,6 +592,54 @@ pub async fn reset_user_password(
     Ok(pw)
 }
 
+pub async fn update_user_premium_override(
+    db: &MySqlPool,
+    user_id: &str,
+    enabled: Option<bool>,
+) -> Result<bool, AppError> {
+    let mut tx = db.begin().await?;
+    let row: Option<(bool, u32, Option<u64>)> = sqlx::query_as(
+        "SELECT bot, premium_flags, premium_since FROM users WHERE id = ? LIMIT 1 FOR UPDATE",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((is_bot, raw_flags, existing_since)) = row else {
+        return Err(AppError::unknown_user());
+    };
+    if is_bot {
+        return Err(AppError::validation(
+            "premium_flags",
+            ValidationCode::InvalidFormat,
+            "Bot accounts already unlock perks without user premium overrides.",
+        ));
+    }
+
+    let mut flags = PremiumFlags::from_bits_truncate(raw_flags);
+    let currently_enabled = flags.contains(PremiumFlags::ENABLED_OVERRIDE)
+        && !flags.contains(PremiumFlags::PERKS_DISABLED);
+    let next = enabled.unwrap_or(!currently_enabled);
+
+    let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+    let next_since = if next {
+        flags.insert(PremiumFlags::ENABLED_OVERRIDE);
+        flags.remove(PremiumFlags::PERKS_DISABLED);
+        Some(existing_since.unwrap_or(now_ms))
+    } else {
+        flags.remove(PremiumFlags::ENABLED_OVERRIDE);
+        existing_since
+    };
+
+    sqlx::query("UPDATE users SET premium_flags = ?, premium_since = ? WHERE id = ?")
+        .bind(flags.bits())
+        .bind(next_since)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(next)
+}
+
 pub async fn toggle_user_verified(db: &MySqlPool, user_id: &str) -> Result<bool, AppError> {
     let mut tx = db.begin().await?;
     let row: Option<(bool,)> =
@@ -679,7 +783,7 @@ mod tests {
     #[test]
     fn user_filter_and_sort_cycle_back_to_default() {
         let mut f = UserFilter::All;
-        for _ in 0..5 {
+        for _ in 0..6 {
             f = f.next();
         }
         assert_eq!(f, UserFilter::All);
@@ -689,5 +793,36 @@ mod tests {
             s = s.next();
         }
         assert_eq!(s, UserSort::Newest);
+    }
+
+    #[test]
+    fn premium_summary_reflects_global_and_overrides() {
+        let base = AdminUserItem {
+            id: "1".into(),
+            username: "alice".into(),
+            email: None,
+            verified: true,
+            global_name: None,
+            bot: false,
+            public_flags: 0,
+            premium_flags: 0,
+            premium_since: None,
+            created_at: 0,
+            session_count: 0,
+            guild_count: 0,
+        };
+        assert_eq!(base.premium_summary(false), "Standard");
+        assert_eq!(base.premium_summary(true), "Global (everyone)");
+
+        let mut targeted = base.clone();
+        targeted.premium_flags = PremiumFlags::ENABLED_OVERRIDE.bits();
+        assert!(targeted.has_premium_override());
+        assert_eq!(targeted.premium_summary(false), "Targeted (override)");
+
+        let mut disabled = base;
+        disabled.premium_flags =
+            (PremiumFlags::ENABLED_OVERRIDE | PremiumFlags::PERKS_DISABLED).bits();
+        assert!(!disabled.has_premium_override());
+        assert_eq!(disabled.premium_summary(true), "Disabled (PERKS_DISABLED)");
     }
 }

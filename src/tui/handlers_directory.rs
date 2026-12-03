@@ -8,7 +8,8 @@ use crate::tui::app::{
     App, GUILDS_PAGE_SIZE, GuildDetailTab, GuildsFocus, USERS_PAGE_SIZE, UserDetailTab, UsersFocus,
 };
 use crate::tui::modals::{
-    ConfirmAction, CreateUserModal, FlagsModal, InputPurpose, ModalState, TextInputModal,
+    ConfirmAction, CreateUserModal, FlagsModal, GuildFeaturesModal, InputPurpose, ModalState,
+    TextInputModal,
 };
 
 impl App {
@@ -236,6 +237,23 @@ impl App {
                     true,
                     String::new(),
                 )));
+            }
+            KeyCode::Char('P') => {
+                let Some(user) = self.users.get(self.users_idx).cloned() else {
+                    return;
+                };
+                let user_id = user.id.clone();
+                let username = user.username.clone();
+                match admin::users::update_user_premium_override(&self.db, &user_id, None).await {
+                    Ok(enabled) => {
+                        self.live_sync
+                            .notify(AdminSyncEvent::RefreshUser { user_id });
+                        self.reload_users().await;
+                        let verb = if enabled { "Enabled" } else { "Disabled" };
+                        self.set_ok(format!("{verb} premium override for '{username}'."));
+                    }
+                    Err(err) => self.set_err(format!("Failed to update premium override: {err}")),
+                }
             }
             KeyCode::Char('v') => {
                 let Some(user) = self.users.get(self.users_idx).cloned() else {
@@ -524,6 +542,15 @@ impl App {
                 }
                 GuildsFocus::Detail => {}
             },
+            KeyCode::Char('f' | 'P') => {
+                let Some(guild) = self.guilds.get(self.guilds_idx).cloned() else {
+                    return;
+                };
+                let flags = guild.perk_flags();
+                self.modal = Some(ModalState::GuildFeatures(GuildFeaturesModal::new(
+                    guild.id, guild.name, flags,
+                )));
+            }
             KeyCode::Char('n') => {
                 let Some(guild) = self.guilds.get(self.guilds_idx).cloned() else {
                     return;

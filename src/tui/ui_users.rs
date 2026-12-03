@@ -94,6 +94,13 @@ fn render_users_list(frame: &mut Frame, area: Rect, app: &mut App) {
                         .fg(theme::WARN)
                         .add_modifier(Modifier::BOLD),
                 )
+            } else if u.has_premium_override() {
+                (
+                    "PREM",
+                    Style::default()
+                        .fg(theme::ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                )
             } else {
                 ("USER", Style::default().fg(theme::TEXT_MUTED))
             };
@@ -205,10 +212,11 @@ fn render_user_detail(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     frame.render_widget(Paragraph::new(Line::from(sub_spans)), layout[0]);
 
+    let premium_everyone = app.settings.community.premium_everyone;
     match app.user_detail_tab {
         UserDetailTab::Profile => {
             app.hit_map.users_detail_rows = TableHitArea::default();
-            render_user_profile_subtab(frame, layout[1], &user, snap.as_ref());
+            render_user_profile_subtab(frame, layout[1], &user, snap.as_ref(), premium_everyone);
         }
         UserDetailTab::Sessions => {
             render_user_sessions_subtab(frame, layout[1], app, snap.as_ref())
@@ -222,6 +230,7 @@ fn render_user_profile_subtab(
     area: Rect,
     user: &crate::services::admin::users::AdminUserItem,
     snap: Option<&crate::services::admin::users::UserSnapshot>,
+    premium_everyone: bool,
 ) {
     let verif_span = if user.verified {
         Span::styled("verified", Style::default().fg(theme::OK))
@@ -261,6 +270,25 @@ fn render_user_profile_subtab(
                 user.flag_summary(),
                 Style::default().fg(if user.is_staff() {
                     theme::WARN
+                } else {
+                    Color::Reset
+                }),
+            ),
+        ),
+        theme::kv_line(
+            "Premium",
+            11,
+            Span::styled(
+                match user.premium_since {
+                    Some(ts) => format!(
+                        "{} · since {}",
+                        user.premium_summary(premium_everyone),
+                        theme::short_iso(ts)
+                    ),
+                    None => user.premium_summary(premium_everyone),
+                },
+                Style::default().fg(if user.has_premium_override() || premium_everyone {
+                    theme::ACCENT
                 } else {
                     Color::Reset
                 }),

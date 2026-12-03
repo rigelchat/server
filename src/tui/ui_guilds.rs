@@ -258,10 +258,11 @@ fn render_guild_detail(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     frame.render_widget(Paragraph::new(Line::from(sub_spans)), layout[0]);
 
+    let premium_everyone = app.settings.community.premium_everyone;
     match app.guild_detail_tab {
         GuildDetailTab::Info => {
             app.hit_map.guilds_detail_rows = TableHitArea::default();
-            render_info_subtab(frame, layout[1], &guild, snap.as_ref());
+            render_info_subtab(frame, layout[1], &guild, snap.as_ref(), premium_everyone);
         }
         GuildDetailTab::Discovery => {
             app.hit_map.guilds_detail_rows = TableHitArea::default();
@@ -284,6 +285,7 @@ fn render_info_subtab(
     area: Rect,
     g: &AdminGuildItem,
     snap: Option<&GuildSnapshot>,
+    premium_everyone: bool,
 ) {
     let kw = 16usize;
     let mut lines = vec![
@@ -330,6 +332,18 @@ fn render_info_subtab(
                 }),
             ),
         ]),
+        theme::kv_line(
+            "Perks",
+            kw,
+            Span::styled(
+                g.feature_summary(premium_everyone),
+                Style::default().fg(if g.feature_flags != 0 || premium_everyone {
+                    theme::ACCENT
+                } else {
+                    Color::Reset
+                }),
+            ),
+        ),
     ];
 
     if let Some(s) = snap {

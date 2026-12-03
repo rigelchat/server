@@ -1,4 +1,5 @@
 use crate::constants::flags::UserFlags;
+use crate::constants::guild::GuildPerkFlags;
 use crate::services::startup_service::ServiceAction;
 
 pub const USER_FLAG_ITEMS: &[(UserFlags, &str, &str)] = &[
@@ -20,6 +21,49 @@ pub const USER_FLAG_ITEMS: &[(UserFlags, &str, &str)] = &[
         UserFlags::PROFILE_HIDDEN,
         "PROFILE_HIDDEN",
         "Profile details hidden from other users",
+    ),
+];
+
+pub const GUILD_FEATURE_ITEMS: &[(GuildPerkFlags, &str, &str)] = &[
+    (
+        GuildPerkFlags::AUDIO_BITRATE_128_KBPS,
+        "AUDIO_BITRATE_128_KBPS",
+        "Voice channel bitrate up to 128 kbps",
+    ),
+    (
+        GuildPerkFlags::AUDIO_BITRATE_256_KBPS,
+        "AUDIO_BITRATE_256_KBPS",
+        "Voice channel bitrate up to 256 kbps",
+    ),
+    (
+        GuildPerkFlags::AUDIO_BITRATE_384_KBPS,
+        "AUDIO_BITRATE_384_KBPS",
+        "Voice channel bitrate up to 384 kbps",
+    ),
+    (
+        GuildPerkFlags::MORE_EMOJI,
+        "MORE_EMOJI",
+        "500 static + 500 animated emoji slots",
+    ),
+    (
+        GuildPerkFlags::UNLIMITED_EMOJI,
+        "UNLIMITED_EMOJI",
+        "Unlimited guild emoji slots",
+    ),
+    (
+        GuildPerkFlags::EXPRESSION_PURGE_ALLOWED,
+        "EXPRESSION_PURGE_ALLOWED",
+        "Allow bulk expression purge",
+    ),
+    (
+        GuildPerkFlags::VERY_LARGE_GUILD,
+        "VERY_LARGE_GUILD",
+        "Raise community member cap to 10M",
+    ),
+    (
+        GuildPerkFlags::VIP_VOICE,
+        "VIP_VOICE",
+        "VIP voice routing priority",
     ),
 ];
 
@@ -286,6 +330,43 @@ impl FlagsModal {
 }
 
 #[derive(Debug, Clone)]
+pub struct GuildFeaturesModal {
+    pub guild_id: String,
+    pub guild_name: String,
+    pub flags: GuildPerkFlags,
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+impl GuildFeaturesModal {
+    pub fn new(guild_id: String, guild_name: String, flags: GuildPerkFlags) -> Self {
+        Self {
+            guild_id,
+            guild_name,
+            flags,
+            selected: 0,
+            error: None,
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    pub fn move_down(&mut self) {
+        if self.selected + 1 < GUILD_FEATURE_ITEMS.len() {
+            self.selected += 1;
+        }
+    }
+
+    pub fn toggle_selected(&mut self) {
+        if let Some((flag, _, _)) = GUILD_FEATURE_ITEMS.get(self.selected) {
+            self.flags.toggle(*flag);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct TextInputModal {
     pub purpose: InputPurpose,
     pub title: String,
@@ -389,6 +470,7 @@ impl TextInputModal {
 pub enum ModalState {
     Input(TextInputModal),
     Flags(FlagsModal),
+    GuildFeatures(GuildFeaturesModal),
     EnumSelect(EnumSelectModal),
     CreateUser(CreateUserModal),
     Confirm {
@@ -443,5 +525,20 @@ mod tests {
         fm.move_down();
         fm.toggle_selected();
         assert!(fm.flags.contains(UserFlags::PARTNER));
+    }
+
+    #[test]
+    fn guild_features_modal_toggles_individual_bits() {
+        let mut gm = GuildFeaturesModal::new(
+            "1".into(),
+            "Rigel".into(),
+            GuildPerkFlags::AUDIO_BITRATE_128_KBPS,
+        );
+        assert!(gm.flags.contains(GuildPerkFlags::AUDIO_BITRATE_128_KBPS));
+        gm.toggle_selected();
+        assert!(!gm.flags.contains(GuildPerkFlags::AUDIO_BITRATE_128_KBPS));
+        gm.move_down();
+        gm.toggle_selected();
+        assert!(gm.flags.contains(GuildPerkFlags::AUDIO_BITRATE_256_KBPS));
     }
 }

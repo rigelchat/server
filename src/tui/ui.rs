@@ -291,6 +291,7 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                     ("←", "List"),
                     ("< >", "Sub-tab"),
                     ("f", "Flags"),
+                    ("P", "Premium"),
                     ("p", "Password"),
                     ("v", "Verify"),
                     ("c", "Clear Profile"),
@@ -324,13 +325,17 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                         ("s", "Sort"),
                     ];
                     append_guild_discovery_hints(&mut hints, selected_guild);
-                    hints.extend_from_slice(&[("n", "NSFW"), ("x", "Delete")]);
+                    hints.extend_from_slice(&[("f", "Features"), ("n", "NSFW"), ("x", "Delete")]);
                     hints
                 }
                 GuildsFocus::Detail => match app.guild_detail_tab {
                     GuildDetailTab::Info => {
-                        let mut hints =
-                            vec![("←", "List"), ("< >", "Sub-tab"), ("n", "Toggle NSFW")];
+                        let mut hints = vec![
+                            ("←", "List"),
+                            ("< >", "Sub-tab"),
+                            ("f", "Features"),
+                            ("n", "Toggle NSFW"),
+                        ];
                         append_guild_discovery_hints(&mut hints, selected_guild);
                         hints.push(("x", "Delete Guild"));
                         hints

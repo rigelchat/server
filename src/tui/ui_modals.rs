@@ -7,7 +7,8 @@ use ratatui::{
 };
 
 use crate::tui::modals::{
-    CreateUserModal, EnumSelectModal, FlagsModal, ModalState, TextInputModal, USER_FLAG_ITEMS,
+    CreateUserModal, EnumSelectModal, FlagsModal, GUILD_FEATURE_ITEMS, GuildFeaturesModal,
+    ModalState, TextInputModal, USER_FLAG_ITEMS,
 };
 use crate::tui::theme;
 
@@ -15,6 +16,9 @@ pub fn render_modal(frame: &mut Frame, full_area: Rect, modal: &ModalState) {
     match modal {
         ModalState::Input(input) => render_input_modal(frame, full_area, input),
         ModalState::Flags(flags) => render_flags_modal(frame, full_area, flags),
+        ModalState::GuildFeatures(features) => {
+            render_guild_features_modal(frame, full_area, features)
+        }
         ModalState::EnumSelect(select) => render_enum_select_modal(frame, full_area, select),
         ModalState::CreateUser(create) => render_create_user_modal(frame, full_area, create),
         ModalState::Confirm { title, message, .. } => {
@@ -110,18 +114,23 @@ fn render_input_modal(frame: &mut Frame, full_area: Rect, modal: &TextInputModal
     frame.render_widget(widget, popup);
 }
 
-fn render_flags_modal(frame: &mut Frame, full_area: Rect, modal: &FlagsModal) {
-    let err_rows = u16::from(modal.error.is_some()) * 2;
-    let height = (USER_FLAG_ITEMS.len() as u16 + err_rows + 7).clamp(11, 20);
-    let popup = theme::bounded_centered_rect(48, 76, 62, height, full_area);
+fn render_flag_checklist_modal<'a>(
+    frame: &mut Frame,
+    full_area: Rect,
+    title: String,
+    error: Option<&str>,
+    selected: usize,
+    items: impl ExactSizeIterator<Item = (bool, &'a str, &'a str)>,
+) {
+    let err_rows = u16::from(error.is_some()) * 2;
+    let height = (items.len() as u16 + err_rows + 7).clamp(11, 20);
+    let popup = theme::bounded_centered_rect(50, 76, 68, height, full_area);
     frame.render_widget(Clear, popup);
 
-    let mut lines: Vec<Line> = USER_FLAG_ITEMS
-        .iter()
+    let mut lines: Vec<Line> = items
         .enumerate()
-        .map(|(idx, (flag, name, desc))| {
-            let checked = modal.flags.contains(*flag);
-            let is_selected = idx == modal.selected;
+        .map(|(idx, (checked, name, desc))| {
+            let is_selected = idx == selected;
             let box_str = if checked { "[x] " } else { "[ ] " };
             let row_style = if is_selected {
                 theme::table_highlight_style(true)
@@ -137,10 +146,10 @@ fn render_flags_modal(frame: &mut Frame, full_area: Rect, modal: &FlagsModal) {
         })
         .collect();
 
-    if let Some(ref err) = modal.error {
+    if let Some(err) = error {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            err.as_str(),
+            err,
             Style::default()
                 .fg(theme::DANGER)
                 .add_modifier(Modifier::BOLD),
@@ -152,11 +161,34 @@ fn render_flags_modal(frame: &mut Frame, full_area: Rect, modal: &FlagsModal) {
         Style::default().fg(theme::TEXT_DIM),
     )));
 
-    let widget = Paragraph::new(lines).block(theme::modal_block(
-        format!(" Edit Flags: {} ({}) ", modal.username, modal.user_id),
-        theme::ACCENT,
-    ));
+    let widget = Paragraph::new(lines).block(theme::modal_block(title, theme::ACCENT));
     frame.render_widget(widget, popup);
+}
+
+fn render_flags_modal(frame: &mut Frame, full_area: Rect, modal: &FlagsModal) {
+    render_flag_checklist_modal(
+        frame,
+        full_area,
+        format!(" Edit Flags: {} ({}) ", modal.username, modal.user_id),
+        modal.error.as_deref(),
+        modal.selected,
+        USER_FLAG_ITEMS
+            .iter()
+            .map(|(flag, name, desc)| (modal.flags.contains(*flag), *name, *desc)),
+    );
+}
+
+fn render_guild_features_modal(frame: &mut Frame, full_area: Rect, modal: &GuildFeaturesModal) {
+    render_flag_checklist_modal(
+        frame,
+        full_area,
+        format!(" Edit Features: {} ({}) ", modal.guild_name, modal.guild_id),
+        modal.error.as_deref(),
+        modal.selected,
+        GUILD_FEATURE_ITEMS
+            .iter()
+            .map(|(flag, name, desc)| (modal.flags.contains(*flag), *name, *desc)),
+    );
 }
 
 fn render_confirm_modal(frame: &mut Frame, full_area: Rect, title: &str, message: &str) {
@@ -376,13 +408,17 @@ fn render_help_modal(frame: &mut Frame, full_area: Rect, scroll: u16) {
             "             s Sort  ·  PgUp/PgDn Page  ·  n New User  ·  f Flags  ·  p Password",
         ),
         Line::from(
-            "             v Verify  ·  c Clear Profile  ·  o Logout All  ·  x Delete / Revoke",
+            "             v Verify  ·  P Premium  ·  c Clear Profile  ·  o Logout All  ·  x Delete",
         ),
         Line::from(
             "  Guilds   : ←/→ Pane  ·  < > or [ ] Sub-tab  ·  / Search  ·  t Filter  ·  p Pending",
         ),
-        Line::from("             s Sort  ·  PgUp/PgDn Page  ·  a Approve  ·  d Deny  ·  u Unlist"),
-        Line::from("             n NSFW  ·  o Make Owner  ·  b Ban  ·  x Kick/Unban/Revoke/Delete"),
+        Line::from(
+            "             s Sort  ·  PgUp/PgDn Page  ·  f/P Features  ·  a Approve  ·  d Deny",
+        ),
+        Line::from(
+            "             u Unlist  ·  n NSFW  ·  o Make Owner  ·  b Ban  ·  x Kick/Unban/Delete",
+        ),
         Line::from(
             "  System   : ←/→ Pane  ·  < > or [ ] Section or Table  ·  ↑/↓/PgUp/PgDn Scroll",
         ),

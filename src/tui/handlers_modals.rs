@@ -49,6 +49,50 @@ impl App {
                     self.modal = Some(ModalState::Flags(flags_modal));
                 }
             },
+            Some(ModalState::GuildFeatures(mut gf_modal)) => match code {
+                KeyCode::Esc => self.set_ok("Guild features edit cancelled."),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    gf_modal.move_up();
+                    self.modal = Some(ModalState::GuildFeatures(gf_modal));
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    gf_modal.move_down();
+                    self.modal = Some(ModalState::GuildFeatures(gf_modal));
+                }
+                KeyCode::Char(' ') => {
+                    gf_modal.toggle_selected();
+                    self.modal = Some(ModalState::GuildFeatures(gf_modal));
+                }
+                KeyCode::Enter => {
+                    match admin::guilds::update_guild_feature_flags(
+                        &self.db,
+                        &gf_modal.guild_id,
+                        gf_modal.flags,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            self.live_sync.notify(AdminSyncEvent::GuildUpdated {
+                                guild_id: gf_modal.guild_id,
+                            });
+                            self.reload_guilds_and_discovery().await;
+                            self.set_ok(format!(
+                                "Updated perk features for '{}'.",
+                                gf_modal.guild_name
+                            ));
+                        }
+                        Err(err) => {
+                            let msg = format!("Failed to update features: {err}");
+                            self.set_err(&msg);
+                            gf_modal.error = Some(msg);
+                            self.modal = Some(ModalState::GuildFeatures(gf_modal));
+                        }
+                    }
+                }
+                _ => {
+                    self.modal = Some(ModalState::GuildFeatures(gf_modal));
+                }
+            },
             Some(ModalState::Notice { title, lines }) => {
                 if !matches!(code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' ')) {
                     self.modal = Some(ModalState::Notice { title, lines });
