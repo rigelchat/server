@@ -46,6 +46,8 @@ async fn run_server() {
         .init();
 
     let config = Arc::new(AppConfig::from_env());
+    rigel_server::services::media_service::ensure_media_dirs(&config.media_dir)
+        .expect("Failed to initialize media storage directories");
 
     utils::assets::spawn_emoji_sync();
 

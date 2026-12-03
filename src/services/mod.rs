@@ -6,6 +6,7 @@ pub mod channel;
 pub mod discovery_service;
 pub mod guild;
 pub mod invite_service;
+pub mod media_service;
 pub mod member_search_service;
 pub mod member_service;
 pub mod mention_service;

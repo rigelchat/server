@@ -81,6 +81,7 @@ pub struct AppConfig {
     pub trusted_proxies: Vec<TrustedProxyNet>,
     pub database_url: String,
     pub db_max_connections: u32,
+    pub media_dir: String,
     pub auth_secret: String,
 }
 
@@ -95,6 +96,7 @@ impl fmt::Debug for AppConfig {
             .field("trusted_proxies", &self.trusted_proxies)
             .field("database_url", &"[REDACTED]")
             .field("db_max_connections", &self.db_max_connections)
+            .field("media_dir", &self.media_dir)
             .field("auth_secret", &"[REDACTED]")
             .finish()
     }
@@ -153,6 +155,9 @@ impl AppConfig {
             trusted_proxies,
             database_url: require_env("DATABASE_URL"),
             db_max_connections: env_parse("DB_MAX_CONNECTIONS", 32),
+            media_dir: optional_env("MEDIA_DIR")
+                .map(|raw| raw.trim().to_string())
+                .unwrap_or_else(|| "static/media".to_string()),
             auth_secret,
         }
     }
@@ -204,6 +209,7 @@ mod tests {
             trusted_proxies: vec![],
             database_url: "mysql://user:supersecret@localhost/rigel".to_string(),
             db_max_connections: 32,
+            media_dir: "static/media".to_string(),
             auth_secret: "my_top_secret_key_that_must_not_leak_in_debug".to_string(),
         };
         let dbg = format!("{cfg:?}");

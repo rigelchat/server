@@ -1,4 +1,5 @@
 pub mod api;
+pub mod media;
 pub mod well_known_spacebar;
 
 use axum::{Router, response::Html, routing::get};

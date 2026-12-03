@@ -1093,6 +1093,7 @@ mod tests {
             trusted_proxies: vec![],
             database_url: "mysql://rigel:secret@127.0.0.1:3306/rigel".into(),
             db_max_connections: 8,
+            media_dir: "static/media".into(),
             auth_secret: "secret_key_for_testing_purposes_only_32b".into(),
         }
     }

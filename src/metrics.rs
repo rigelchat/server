@@ -359,6 +359,7 @@ mod tests {
             trusted_proxies: vec![],
             database_url: String::new(),
             db_max_connections: 1,
+            media_dir: String::new(),
             auth_secret: String::new(),
         };
         assert_eq!(

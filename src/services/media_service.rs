@@ -1,0 +1,1225 @@
+use std::collections::HashSet;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use base64::Engine as _;
+use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use image::codecs::webp::{WebPDecoder, WebPEncoder};
+use image::imageops::FilterType;
+use image::metadata::Orientation;
+use image::{
+    AnimationDecoder, DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, Limits,
+};
+use md5::{Digest, Md5};
+use tokio::sync::Semaphore;
+
+use crate::constants::limits::{
+    AVATAR_MAX_BYTES, EMOJI_MAX_BYTES, MAX_ANIMATED_GIF_RESIZE_FRAMES,
+    MAX_IMAGE_DECODE_ALLOC_BYTES, MAX_IMAGE_UPLOAD_DIMENSION, MEDIA_BANNER_MAX_DIMENSION,
+    MEDIA_EMOJI_MAX_DIMENSION, MEDIA_ICON_MAX_DIMENSION, MEDIA_MIN_LADDER_SIZE,
+};
+use crate::error::{AppError, ValidationCode};
+use crate::utils::snowflake::validate_snowflake;
+
+const MAX_DATA_URI_PREFIX_BYTES: usize = 128;
+const MAX_PNG_HEADER_CHUNKS: usize = 4_096;
+const MAX_GIF_RESIZE_SOURCE_PIXELS: u64 = 1024 * 1024;
+const GIF_RESIZE_FRAME_CAP: usize = 128;
+
+// Keep concurrent image decoding/resizing bounded so uploads and transforms cannot exhaust workers.
+static MEDIA_CPU_SEMAPHORE: Semaphore = Semaphore::const_new(4);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaUploadKind {
+    Avatar,
+    UserBanner,
+    GuildIcon,
+    GuildBanner,
+    Emoji,
+}
+
+impl MediaUploadKind {
+    pub const fn max_bytes(self) -> usize {
+        match self {
+            Self::Emoji => EMOJI_MAX_BYTES,
+            Self::Avatar | Self::UserBanner | Self::GuildIcon | Self::GuildBanner => {
+                AVATAR_MAX_BYTES
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaAssetKind {
+    Avatar,
+    Icon,
+    Banner,
+    Emoji,
+}
+
+impl MediaAssetKind {
+    pub const fn max_dimension(self) -> u32 {
+        match self {
+            Self::Avatar | Self::Icon => MEDIA_ICON_MAX_DIMENSION,
+            Self::Banner => MEDIA_BANNER_MAX_DIMENSION,
+            Self::Emoji => MEDIA_EMOJI_MAX_DIMENSION,
+        }
+    }
+
+    pub const fn download_prefix(self) -> &'static str {
+        match self {
+            Self::Avatar => "avatar",
+            Self::Icon => "icon",
+            Self::Banner => "banner",
+            Self::Emoji => "emoji",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaImageFormat {
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+}
+
+impl MediaImageFormat {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "png" => Some(Self::Png),
+            "jpg" | "jpeg" => Some(Self::Jpeg),
+            "gif" => Some(Self::Gif),
+            "webp" => Some(Self::Webp),
+            _ => None,
+        }
+    }
+
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Gif => "gif",
+            Self::Webp => "webp",
+        }
+    }
+
+    pub const fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Gif => "image/gif",
+            Self::Webp => "image/webp",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedMedia {
+    pub bytes: Arc<[u8]>,
+    pub format: MediaImageFormat,
+    pub animated: bool,
+    pub width: u32,
+    pub height: u32,
+    pub asset_hash: String,
+    pub storage_hash: String,
+    pub dominant_color: u32,
+}
+
+#[derive(Debug)]
+pub enum MediaPatch {
+    Unchanged,
+    Clear,
+    Upload(DecodedMedia),
+}
+
+impl MediaPatch {
+    pub async fn parse(
+        field: &'static str,
+        input: &Option<Option<String>>,
+        kind: MediaUploadKind,
+    ) -> Result<Self, AppError> {
+        match input {
+            None => Ok(Self::Unchanged),
+            Some(None) => Ok(Self::Clear),
+            Some(Some(raw)) if raw.trim().is_empty() => Ok(Self::Clear),
+            Some(Some(raw)) => Ok(Self::Upload(
+                decode_and_validate_upload(field, raw, kind).await?,
+            )),
+        }
+    }
+
+    pub async fn parse_optional(
+        field: &'static str,
+        input: Option<&str>,
+        kind: MediaUploadKind,
+    ) -> Result<Option<DecodedMedia>, AppError> {
+        match input.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(None),
+            Some(raw) => Ok(Some(decode_and_validate_upload(field, raw, kind).await?)),
+        }
+    }
+
+    pub fn new_hash(&self) -> Option<&str> {
+        match self {
+            Self::Unchanged | Self::Clear => None,
+            Self::Upload(d) => Some(d.asset_hash.as_str()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum MediaStorageTarget<'a> {
+    Avatar {
+        user_id: &'a str,
+        storage_hash: &'a str,
+    },
+    Banner {
+        owner_id: &'a str,
+        storage_hash: &'a str,
+    },
+    Icon {
+        guild_id: &'a str,
+        storage_hash: &'a str,
+    },
+    Emoji {
+        emoji_id: &'a str,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaTransformOptions {
+    pub size: Option<u32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub format: Option<MediaImageFormat>,
+    pub quality: Option<u8>,
+    pub animated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServedMedia {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+    pub extension: &'static str,
+    pub etag: String,
+}
+
+pub fn ensure_media_dirs(media_dir: &str) -> std::io::Result<()> {
+    let root = Path::new(media_dir);
+    for sub in ["avatars", "banners", "icons", "emojis"] {
+        std::fs::create_dir_all(root.join(sub))?;
+    }
+    Ok(())
+}
+
+pub fn strip_animation_prefix(hash: &str) -> &str {
+    hash.strip_prefix("a_").unwrap_or(hash)
+}
+
+pub fn is_valid_storage_hash(raw: &str) -> bool {
+    raw.len() == 8
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+pub fn is_valid_asset_hash(raw: &str) -> bool {
+    is_valid_storage_hash(strip_animation_prefix(raw))
+}
+
+pub async fn decode_and_validate_upload(
+    field: &'static str,
+    raw: &str,
+    kind: MediaUploadKind,
+) -> Result<DecodedMedia, AppError> {
+    let owned = raw.to_string();
+    let _permit = MEDIA_CPU_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|_| AppError::internal("Media processing semaphore closed"))?;
+
+    tokio::task::spawn_blocking(move || decode_and_validate_upload_sync(field, &owned, kind))
+        .await
+        .map_err(|err| AppError::internal(format!("Media validation task panicked: {err}")))?
+}
+
+fn decode_and_validate_upload_sync(
+    field: &str,
+    raw: &str,
+    kind: MediaUploadKind,
+) -> Result<DecodedMedia, AppError> {
+    let max_bytes = kind.max_bytes();
+    let bytes = decode_base64_image(field, raw, max_bytes)?;
+    let format = sniff_supported_format(field, &bytes)?;
+
+    let (first_frame, animated, width, height) = match format {
+        MediaImageFormat::Png | MediaImageFormat::Jpeg => {
+            let img = decode_static_image(field, &bytes, format)?;
+            let (w, h) = (img.width(), img.height());
+            (img, false, w, h)
+        }
+        MediaImageFormat::Gif => decode_gif_first_frame(field, &bytes)?,
+        MediaImageFormat::Webp => decode_webp_first_frame(field, &bytes)?,
+    };
+
+    let digest: [u8; 16] = Md5::digest(&bytes).into();
+    let storage_hash = format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    );
+    let asset_hash = if animated {
+        format!("a_{storage_hash}")
+    } else {
+        storage_hash.clone()
+    };
+    let dominant_color = extract_dominant_color(&first_frame);
+
+    Ok(DecodedMedia {
+        bytes: Arc::from(bytes),
+        format,
+        animated,
+        width,
+        height,
+        asset_hash,
+        storage_hash,
+        dominant_color,
+    })
+}
+
+fn decode_base64_image(field: &str, raw: &str, max_bytes: usize) -> Result<Vec<u8>, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::validation(
+            field,
+            ValidationCode::InvalidBase64Format,
+            "Image data cannot be empty.",
+        ));
+    }
+
+    let b64_payload = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        let search_len = trimmed.len().min(MAX_DATA_URI_PREFIX_BYTES);
+        let Some(comma_idx) = trimmed[..search_len].find(',') else {
+            return Err(AppError::validation(
+                field,
+                ValidationCode::InvalidBase64Format,
+                "Invalid image data URI format.",
+            ));
+        };
+        let header = &trimmed[5..comma_idx];
+        let header_lower = header.to_ascii_lowercase();
+        let Some(mime) = header_lower.strip_suffix(";base64") else {
+            return Err(AppError::validation(
+                field,
+                ValidationCode::InvalidBase64Format,
+                "Data URI must specify base64 encoding.",
+            ));
+        };
+        let mime = mime.trim();
+        if !matches!(
+            mime,
+            "" | "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+        ) {
+            return Err(AppError::validation(
+                field,
+                ValidationCode::InvalidImageFormat,
+                "Unsupported image format. Only PNG, JPEG, GIF, and WebP are supported.",
+            ));
+        }
+        trimmed[comma_idx + 1..].trim()
+    } else {
+        trimmed
+    };
+
+    if b64_payload.is_empty() {
+        return Err(AppError::validation(
+            field,
+            ValidationCode::InvalidBase64Format,
+            "Base64 image payload is empty.",
+        ));
+    }
+
+    let max_b64_len = max_bytes.div_ceil(3).saturating_mul(4).saturating_add(4);
+    if b64_payload.len() > max_b64_len {
+        return Err(AppError::validation(
+            field,
+            ValidationCode::ImageSizeExceedsLimit,
+            format!("Image exceeds the maximum size of {} bytes.", max_bytes),
+        ));
+    }
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64_payload)
+        .map_err(|_| {
+            AppError::validation(
+                field,
+                ValidationCode::InvalidBase64Format,
+                "Invalid base64 encoding in image payload.",
+            )
+        })?;
+
+    if bytes.is_empty() {
+        return Err(AppError::validation(
+            field,
+            ValidationCode::InvalidImageFormat,
+            "Decoded image is empty.",
+        ));
+    }
+    if bytes.len() > max_bytes {
+        return Err(AppError::validation(
+            field,
+            ValidationCode::ImageSizeExceedsLimit,
+            format!("Image exceeds the maximum size of {} bytes.", max_bytes),
+        ));
+    }
+
+    Ok(bytes)
+}
+
+fn sniff_supported_format(field: &str, bytes: &[u8]) -> Result<MediaImageFormat, AppError> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return match png_has_animation_chunk(bytes) {
+            Some(false) => Ok(MediaImageFormat::Png),
+            Some(true) => Err(AppError::validation(
+                field,
+                ValidationCode::InvalidImageFormat,
+                "Animated PNG (APNG) is not supported. Use PNG, JPEG, GIF, or WebP.",
+            )),
+            None => Err(AppError::validation(
+                field,
+                ValidationCode::InvalidImageFormat,
+                "Malformed PNG header.",
+            )),
+        };
+    }
+
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Ok(MediaImageFormat::Jpeg);
+    }
+
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Ok(MediaImageFormat::Gif);
+    }
+
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Ok(MediaImageFormat::Webp);
+    }
+
+    Err(AppError::validation(
+        field,
+        ValidationCode::InvalidImageFormat,
+        "Unsupported image format. Only PNG, JPEG, GIF, and WebP are supported.",
+    ))
+}
+
+fn png_has_animation_chunk(bytes: &[u8]) -> Option<bool> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut offset = 8usize;
+    let mut seen_ihdr = false;
+    let mut chunk_count = 0usize;
+    while offset.checked_add(12)? <= bytes.len() && chunk_count < MAX_PNG_HEADER_CHUNKS {
+        chunk_count += 1;
+        let len = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let chunk_type = &bytes[offset + 4..offset + 8];
+        let data_end = offset.checked_add(8)?.checked_add(len)?;
+        let next_offset = data_end.checked_add(4)?;
+        if next_offset > bytes.len() {
+            return None;
+        }
+        if !seen_ihdr {
+            if chunk_type != b"IHDR" || len < 13 {
+                return None;
+            }
+            seen_ihdr = true;
+        } else {
+            if chunk_type == b"acTL" {
+                return Some(true);
+            }
+            if chunk_type == b"IDAT" || chunk_type == b"IEND" {
+                return Some(false);
+            }
+        }
+        offset = next_offset;
+    }
+    None
+}
+
+fn strict_decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_UPLOAD_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_UPLOAD_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
+    limits
+}
+
+fn check_dimensions(field: &str, width: u32, height: u32) -> Result<(), AppError> {
+    if width == 0
+        || height == 0
+        || width > MAX_IMAGE_UPLOAD_DIMENSION
+        || height > MAX_IMAGE_UPLOAD_DIMENSION
+    {
+        return Err(AppError::validation(
+            field,
+            ValidationCode::ImageDimensionsOutOfRange,
+            format!(
+                "Image dimensions must be between 1x1 and {}x{} pixels.",
+                MAX_IMAGE_UPLOAD_DIMENSION, MAX_IMAGE_UPLOAD_DIMENSION
+            ),
+        ));
+    }
+    let rgba_bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4);
+    if rgba_bytes > MAX_IMAGE_DECODE_ALLOC_BYTES {
+        return Err(AppError::validation(
+            field,
+            ValidationCode::ImageDimensionsOutOfRange,
+            "Image pixel dimensions exceed safety limits.",
+        ));
+    }
+    Ok(())
+}
+
+fn decode_static_image(
+    field: &str,
+    bytes: &[u8],
+    format: MediaImageFormat,
+) -> Result<DynamicImage, AppError> {
+    let img_fmt = match format {
+        MediaImageFormat::Png => ImageFormat::Png,
+        MediaImageFormat::Jpeg => ImageFormat::Jpeg,
+        MediaImageFormat::Gif => ImageFormat::Gif,
+        MediaImageFormat::Webp => ImageFormat::WebP,
+    };
+
+    let mut dim_reader = ImageReader::with_format(Cursor::new(bytes), img_fmt);
+    dim_reader.limits(strict_decode_limits());
+    let (width, height) = dim_reader.into_dimensions().map_err(|_| {
+        AppError::validation(
+            field,
+            ValidationCode::InvalidImageFormat,
+            "Corrupt or unreadable image header.",
+        )
+    })?;
+    check_dimensions(field, width, height)?;
+
+    let mut decoder = ImageReader::with_format(Cursor::new(bytes), img_fmt)
+        .into_decoder()
+        .map_err(|_| {
+            AppError::validation(
+                field,
+                ValidationCode::InvalidImageFormat,
+                "Failed to initialize image decoder.",
+            )
+        })?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).map_err(|_| {
+        AppError::validation(
+            field,
+            ValidationCode::InvalidImageFormat,
+            "Corrupt or invalid image data.",
+        )
+    })?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
+fn decode_gif_first_frame(
+    field: &str,
+    bytes: &[u8],
+) -> Result<(DynamicImage, bool, u32, u32), AppError> {
+    let mut decoder = GifDecoder::new(Cursor::new(bytes)).map_err(|_| {
+        AppError::validation(
+            field,
+            ValidationCode::InvalidImageFormat,
+            "Invalid GIF image header.",
+        )
+    })?;
+    let (width, height) = decoder.dimensions();
+    check_dimensions(field, width, height)?;
+    decoder.set_limits(strict_decode_limits()).map_err(|_| {
+        AppError::validation(
+            field,
+            ValidationCode::ImageDimensionsOutOfRange,
+            "GIF image exceeds safety limits.",
+        )
+    })?;
+
+    let mut frames = decoder.into_frames();
+    let first = match frames.next() {
+        Some(Ok(frame)) => frame,
+        _ => {
+            return Err(AppError::validation(
+                field,
+                ValidationCode::InvalidImageFormat,
+                "GIF contains no readable frames.",
+            ));
+        }
+    };
+    let animated = match frames.next() {
+        Some(Ok(_)) => true,
+        Some(Err(_)) => {
+            return Err(AppError::validation(
+                field,
+                ValidationCode::InvalidImageFormat,
+                "GIF contains a corrupt animation frame.",
+            ));
+        }
+        None => false,
+    };
+
+    Ok((
+        DynamicImage::ImageRgba8(first.into_buffer()),
+        animated,
+        width,
+        height,
+    ))
+}
+
+fn decode_webp_first_frame(
+    field: &str,
+    bytes: &[u8],
+) -> Result<(DynamicImage, bool, u32, u32), AppError> {
+    let mut decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(|_| {
+        AppError::validation(
+            field,
+            ValidationCode::InvalidImageFormat,
+            "Invalid WebP image header.",
+        )
+    })?;
+    let (width, height) = decoder.dimensions();
+    check_dimensions(field, width, height)?;
+    let animated = decoder.has_animation();
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+
+    let mut img = if animated {
+        let mut frames = decoder.into_frames();
+        let first = match frames.next() {
+            Some(Ok(frame)) => frame,
+            _ => {
+                return Err(AppError::validation(
+                    field,
+                    ValidationCode::InvalidImageFormat,
+                    "Animated WebP contains no readable frames.",
+                ));
+            }
+        };
+        DynamicImage::ImageRgba8(first.into_buffer())
+    } else {
+        DynamicImage::from_decoder(decoder).map_err(|_| {
+            AppError::validation(
+                field,
+                ValidationCode::InvalidImageFormat,
+                "Corrupt or invalid WebP image data.",
+            )
+        })?
+    };
+    img.apply_orientation(orientation);
+    Ok((img, animated, width, height))
+}
+
+fn extract_dominant_color(img: &DynamicImage) -> u32 {
+    let thumb = img.thumbnail(16, 16).to_rgba8();
+    let mut r_sum: u64 = 0;
+    let mut g_sum: u64 = 0;
+    let mut b_sum: u64 = 0;
+    let mut weight_sum: u64 = 0;
+
+    for px in thumb.pixels() {
+        let [r, g, b, a] = px.0;
+        if a < 64 {
+            continue;
+        }
+        let max_c = r.max(g).max(b) as u64;
+        let min_c = r.min(g).min(b) as u64;
+        let saturation_boost = 1 + (max_c.saturating_sub(min_c)) / 32;
+        let w = (u64::from(a) / 64).saturating_mul(saturation_boost);
+        r_sum += u64::from(r) * w;
+        g_sum += u64::from(g) * w;
+        b_sum += u64::from(b) * w;
+        weight_sum += w;
+    }
+
+    if weight_sum == 0 {
+        return 0x5865F2;
+    }
+
+    let r = ((r_sum / weight_sum).min(255)) as u32;
+    let g = ((g_sum / weight_sum).min(255)) as u32;
+    let b = ((b_sum / weight_sum).min(255)) as u32;
+    (r << 16) | (g << 8) | b
+}
+
+pub fn storage_path(media_dir: &str, target: &MediaStorageTarget<'_>) -> Result<PathBuf, AppError> {
+    let root = Path::new(media_dir);
+    match target {
+        MediaStorageTarget::Avatar {
+            user_id,
+            storage_hash,
+        } => {
+            validate_snowflake("user_id", user_id)?;
+            if !is_valid_storage_hash(storage_hash) {
+                return Err(AppError::not_found());
+            }
+            Ok(root.join("avatars").join(user_id).join(storage_hash))
+        }
+        MediaStorageTarget::Banner {
+            owner_id,
+            storage_hash,
+        } => {
+            validate_snowflake("owner_id", owner_id)?;
+            if !is_valid_storage_hash(storage_hash) {
+                return Err(AppError::not_found());
+            }
+            Ok(root.join("banners").join(owner_id).join(storage_hash))
+        }
+        MediaStorageTarget::Icon {
+            guild_id,
+            storage_hash,
+        } => {
+            validate_snowflake("guild_id", guild_id)?;
+            if !is_valid_storage_hash(storage_hash) {
+                return Err(AppError::not_found());
+            }
+            Ok(root.join("icons").join(guild_id).join(storage_hash))
+        }
+        MediaStorageTarget::Emoji { emoji_id } => {
+            validate_snowflake("emoji_id", emoji_id)?;
+            Ok(root.join("emojis").join(emoji_id))
+        }
+    }
+}
+
+/// Atomically writes `bytes` for `target`. Returns `Ok(true)` if a new file was written, or
+/// `Ok(false)` if an identical content-addressed file already existed on disk.
+pub async fn write_media_file(
+    media_dir: &str,
+    target: &MediaStorageTarget<'_>,
+    bytes: Arc<[u8]>,
+) -> Result<bool, AppError> {
+    let path = storage_path(media_dir, target)?;
+    let _permit = MEDIA_CPU_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|_| AppError::internal("Media semaphore closed"))?;
+
+    tokio::task::spawn_blocking(move || write_file_atomic(&path, &bytes))
+        .await
+        .map_err(|err| AppError::internal(format!("Media write task panicked: {err}")))?
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<bool, AppError> {
+    if path.exists() {
+        return Ok(false);
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| AppError::internal("Invalid media path without parent directory"))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|err| AppError::internal(format!("Failed to create media dir: {err}")))?;
+
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("asset"),
+        uuid::Uuid::new_v4()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    if let Err(err) = std::fs::write(&tmp_path, bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(AppError::internal(format!(
+            "Failed to write temporary media file: {err}"
+        )));
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(AppError::internal(format!(
+            "Failed to finalize media file: {err}"
+        )));
+    }
+    Ok(true)
+}
+
+pub async fn remove_file_best_effort(media_dir: &str, target: &MediaStorageTarget<'_>) {
+    let Ok(path) = storage_path(media_dir, target) else {
+        return;
+    };
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::remove_file(&path);
+    })
+    .await;
+}
+
+pub async fn delete_asset_file_if_replaced(
+    media_dir: &str,
+    old_target: Option<MediaStorageTarget<'_>>,
+    old_hash: Option<&str>,
+    new_hash: Option<&str>,
+) {
+    let Some(old_h) = old_hash else {
+        return;
+    };
+    if let Some(new_h) = new_hash
+        && strip_animation_prefix(old_h) == strip_animation_prefix(new_h)
+    {
+        return;
+    }
+    if let Some(target) = old_target {
+        remove_file_best_effort(media_dir, &target).await;
+    }
+}
+
+pub async fn clone_emoji_file(
+    media_dir: &str,
+    src_emoji_id: &str,
+    dst_emoji_id: &str,
+) -> Result<(bool, Vec<u8>), AppError> {
+    let src_path = storage_path(
+        media_dir,
+        &MediaStorageTarget::Emoji {
+            emoji_id: src_emoji_id,
+        },
+    )?;
+    let dst_path = storage_path(
+        media_dir,
+        &MediaStorageTarget::Emoji {
+            emoji_id: dst_emoji_id,
+        },
+    )?;
+
+    let _permit = MEDIA_CPU_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|_| AppError::internal("Media semaphore closed"))?;
+
+    tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&src_path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                AppError::unknown_emoji()
+            } else {
+                AppError::internal(format!("Failed to read source emoji file: {err}"))
+            }
+        })?;
+        let animated = match sniff_supported_format("source_emoji_id", &bytes)? {
+            MediaImageFormat::Gif => decode_gif_first_frame("source_emoji_id", &bytes)?.1,
+            MediaImageFormat::Webp => decode_webp_first_frame("source_emoji_id", &bytes)?.1,
+            MediaImageFormat::Png | MediaImageFormat::Jpeg => false,
+        };
+        write_file_atomic(&dst_path, &bytes)?;
+        Ok((animated, bytes))
+    })
+    .await
+    .map_err(|err| AppError::internal(format!("Emoji clone task panicked: {err}")))?
+}
+
+pub async fn delete_user_media_dir(media_dir: &str, user_id: &str) {
+    if validate_snowflake("user_id", user_id).is_err() {
+        return;
+    }
+    let avatar_dir = Path::new(media_dir).join("avatars").join(user_id);
+    let banner_dir = Path::new(media_dir).join("banners").join(user_id);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::remove_dir_all(avatar_dir);
+        let _ = std::fs::remove_dir_all(banner_dir);
+    })
+    .await;
+}
+
+pub async fn delete_guild_media_assets(media_dir: &str, guild_id: &str, emoji_ids: Vec<String>) {
+    if validate_snowflake("guild_id", guild_id).is_err() {
+        return;
+    }
+    let icon_dir = Path::new(media_dir).join("icons").join(guild_id);
+    let banner_dir = Path::new(media_dir).join("banners").join(guild_id);
+    let emoji_root = Path::new(media_dir).join("emojis");
+    let valid_emoji_ids: HashSet<String> = emoji_ids
+        .into_iter()
+        .filter(|id| validate_snowflake("emoji_id", id).is_ok())
+        .collect();
+
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::remove_dir_all(icon_dir);
+        let _ = std::fs::remove_dir_all(banner_dir);
+        for emoji_id in valid_emoji_ids {
+            let _ = std::fs::remove_file(emoji_root.join(emoji_id));
+        }
+    })
+    .await;
+}
+
+pub async fn delete_emoji_file(media_dir: &str, emoji_id: &str) {
+    remove_file_best_effort(media_dir, &MediaStorageTarget::Emoji { emoji_id }).await;
+}
+
+pub async fn serve_media(
+    media_dir: &str,
+    kind: MediaAssetKind,
+    target: &MediaStorageTarget<'_>,
+    opts: MediaTransformOptions,
+) -> Result<ServedMedia, AppError> {
+    let path = storage_path(media_dir, target)?;
+    let _permit = MEDIA_CPU_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|_| AppError::internal("Media semaphore closed"))?;
+
+    tokio::task::spawn_blocking(move || serve_media_sync(&path, kind, opts))
+        .await
+        .map_err(|err| AppError::internal(format!("Media transform task panicked: {err}")))?
+}
+
+fn clamp_dim(kind: MediaAssetKind, raw: u32) -> u32 {
+    raw.clamp(MEDIA_MIN_LADDER_SIZE, kind.max_dimension())
+}
+
+fn resolve_target_bounds(
+    kind: MediaAssetKind,
+    src_w: u32,
+    src_h: u32,
+    opts: &MediaTransformOptions,
+) -> Option<(u32, u32)> {
+    let (req_w, req_h) = match (opts.size, opts.width, opts.height) {
+        (Some(s), _, _) => {
+            let clamped = clamp_dim(kind, s);
+            (clamped, clamped)
+        }
+        (None, Some(w), Some(h)) => (clamp_dim(kind, w), clamp_dim(kind, h)),
+        (None, Some(w), None) => {
+            let cw = clamp_dim(kind, w);
+            (cw, kind.max_dimension())
+        }
+        (None, None, Some(h)) => {
+            let ch = clamp_dim(kind, h);
+            (kind.max_dimension(), ch)
+        }
+        (None, None, None) => return None,
+    };
+
+    if src_w <= req_w && src_h <= req_h {
+        None
+    } else {
+        Some((req_w, req_h))
+    }
+}
+
+fn serve_media_sync(
+    path: &Path,
+    kind: MediaAssetKind,
+    opts: MediaTransformOptions,
+) -> Result<ServedMedia, AppError> {
+    let bytes = std::fs::read(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            AppError::not_found()
+        } else {
+            AppError::internal(format!("Failed to read media file: {err}"))
+        }
+    })?;
+
+    let src_format = sniff_supported_format("media", &bytes).map_err(|_| AppError::not_found())?;
+
+    let (first_frame, src_animated, src_w, src_h) = match src_format {
+        MediaImageFormat::Png | MediaImageFormat::Jpeg => {
+            let img = decode_static_image("media", &bytes, src_format)?;
+            let (w, h) = (img.width(), img.height());
+            (img, false, w, h)
+        }
+        MediaImageFormat::Gif => decode_gif_first_frame("media", &bytes)?,
+        MediaImageFormat::Webp => decode_webp_first_frame("media", &bytes)?,
+    };
+
+    let target_bounds = resolve_target_bounds(kind, src_w, src_h, &opts);
+    let out_format = opts.format.unwrap_or(src_format);
+
+    if src_animated && opts.animated {
+        if src_format == MediaImageFormat::Webp {
+            return Ok(ServedMedia {
+                etag: compute_etag(&bytes),
+                bytes,
+                mime: MediaImageFormat::Webp.mime_type(),
+                extension: MediaImageFormat::Webp.extension(),
+            });
+        }
+        if src_format == MediaImageFormat::Gif {
+            if let Some((max_w, max_h)) = target_bounds
+                && u64::from(src_w).saturating_mul(u64::from(src_h)) <= MAX_GIF_RESIZE_SOURCE_PIXELS
+                && let Some(resized_gif) = try_resize_animated_gif(&bytes, max_w, max_h)
+            {
+                return Ok(ServedMedia {
+                    etag: compute_etag(&resized_gif),
+                    bytes: resized_gif,
+                    mime: MediaImageFormat::Gif.mime_type(),
+                    extension: MediaImageFormat::Gif.extension(),
+                });
+            }
+            return Ok(ServedMedia {
+                etag: compute_etag(&bytes),
+                bytes,
+                mime: MediaImageFormat::Gif.mime_type(),
+                extension: MediaImageFormat::Gif.extension(),
+            });
+        }
+    }
+
+    if !src_animated && out_format == src_format && target_bounds.is_none() {
+        return Ok(ServedMedia {
+            etag: compute_etag(&bytes),
+            bytes,
+            mime: out_format.mime_type(),
+            extension: out_format.extension(),
+        });
+    }
+
+    let final_img = match target_bounds {
+        Some((max_w, max_h)) => first_frame.resize(max_w, max_h, FilterType::Lanczos3),
+        None => first_frame,
+    };
+
+    let out_bytes = encode_static_image(&final_img, out_format, opts.quality.unwrap_or(85))?;
+    Ok(ServedMedia {
+        etag: compute_etag(&out_bytes),
+        bytes: out_bytes,
+        mime: out_format.mime_type(),
+        extension: out_format.extension(),
+    })
+}
+
+fn try_resize_animated_gif(bytes: &[u8], max_w: u32, max_h: u32) -> Option<Vec<u8>> {
+    let mut decoder = GifDecoder::new(Cursor::new(bytes)).ok()?;
+    decoder.set_limits(strict_decode_limits()).ok()?;
+    let mut frames = Vec::new();
+    for frame_res in decoder.into_frames() {
+        if frames.len() >= GIF_RESIZE_FRAME_CAP.min(MAX_ANIMATED_GIF_RESIZE_FRAMES) {
+            return None;
+        }
+        let frame = frame_res.ok()?;
+        let delay = frame.delay();
+        let left = frame.left();
+        let top = frame.top();
+        let _ = (left, top);
+        let resized = DynamicImage::ImageRgba8(frame.into_buffer())
+            .resize(max_w, max_h, FilterType::Triangle)
+            .to_rgba8();
+        frames.push(Frame::from_parts(resized, 0, 0, delay));
+    }
+    if frames.is_empty() {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut encoder = GifEncoder::new_with_speed(&mut out, 10);
+        encoder.set_repeat(Repeat::Infinite).ok()?;
+        encoder.encode_frames(frames).ok()?;
+    }
+    Some(out)
+}
+
+fn encode_static_image(
+    img: &DynamicImage,
+    format: MediaImageFormat,
+    quality: u8,
+) -> Result<Vec<u8>, AppError> {
+    let mut out = Vec::new();
+    match format {
+        MediaImageFormat::Webp => {
+            let rgba = img.to_rgba8();
+            WebPEncoder::new_lossless(&mut out)
+                .encode(
+                    rgba.as_raw(),
+                    rgba.width(),
+                    rgba.height(),
+                    image::ExtendedColorType::Rgba8,
+                )
+                .map_err(|err| AppError::internal(format!("Failed to encode WebP: {err}")))?;
+        }
+        MediaImageFormat::Png => {
+            img.write_with_encoder(PngEncoder::new(&mut out))
+                .map_err(|err| AppError::internal(format!("Failed to encode PNG: {err}")))?;
+        }
+        MediaImageFormat::Jpeg => {
+            let rgb = img.to_rgb8();
+            let q = quality.clamp(10, 100);
+            JpegEncoder::new_with_quality(&mut out, q)
+                .encode(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    image::ExtendedColorType::Rgb8,
+                )
+                .map_err(|err| AppError::internal(format!("Failed to encode JPEG: {err}")))?;
+        }
+        MediaImageFormat::Gif => {
+            let rgba = img.to_rgba8();
+            GifEncoder::new_with_speed(&mut out, 10)
+                .encode_frame(Frame::new(rgba))
+                .map_err(|err| AppError::internal(format!("Failed to encode GIF: {err}")))?;
+        }
+    }
+    Ok(out)
+}
+
+fn compute_etag(bytes: &[u8]) -> String {
+    let digest: [u8; 16] = Md5::digest(bytes).into();
+    let mut hex = String::with_capacity(34);
+    hex.push('"');
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex.push('"');
+    hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let img = DynamicImage::new_rgba8(width, height);
+        let mut out = Vec::new();
+        img.write_with_encoder(PngEncoder::new(&mut out)).unwrap();
+        out
+    }
+
+    fn tiny_animated_gif_bytes() -> Vec<u8> {
+        let f1 = Frame::new(image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([255, 0, 0, 255]),
+        ));
+        let f2 = Frame::new(image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([0, 255, 0, 255]),
+        ));
+        let mut out = Vec::new();
+        {
+            let mut enc = GifEncoder::new_with_speed(&mut out, 10);
+            enc.set_repeat(Repeat::Infinite).unwrap();
+            enc.encode_frames([f1, f2]).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_valid_png_and_computes_hash() {
+        let png = tiny_png_bytes(16, 16);
+        let data_uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        );
+        let decoded =
+            decode_and_validate_upload_sync("avatar", &data_uri, MediaUploadKind::Avatar).unwrap();
+        assert_eq!(decoded.format, MediaImageFormat::Png);
+        assert!(!decoded.animated);
+        assert_eq!(decoded.width, 16);
+        assert_eq!(decoded.height, 16);
+        assert_eq!(decoded.asset_hash.len(), 8);
+        assert_eq!(decoded.asset_hash, decoded.storage_hash);
+        assert!(is_valid_asset_hash(&decoded.asset_hash));
+        assert!(!decoded.bytes.is_empty());
+    }
+
+    #[test]
+    fn detects_animated_gif_with_a_prefix() {
+        let gif = tiny_animated_gif_bytes();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&gif);
+        let decoded =
+            decode_and_validate_upload_sync("emoji", &b64, MediaUploadKind::Emoji).unwrap();
+        assert_eq!(decoded.format, MediaImageFormat::Gif);
+        assert!(decoded.animated);
+        assert!(decoded.asset_hash.starts_with("a_"));
+        assert_eq!(decoded.asset_hash.len(), 10);
+        assert_eq!(decoded.storage_hash.len(), 8);
+        assert!(is_valid_asset_hash(&decoded.asset_hash));
+        assert!(decoded.dominant_color <= 0x00FF_FFFF);
+    }
+
+    #[test]
+    fn rejects_svg_apng_and_oversized_dimensions() {
+        let svg_b64 = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD
+                .encode(b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+        );
+        assert!(
+            decode_and_validate_upload_sync("avatar", &svg_b64, MediaUploadKind::Avatar).is_err()
+        );
+
+        let mut apng = tiny_png_bytes(4, 4);
+        // Inject minimal valid acTL chunk right after IHDR (byte offset 33 = 8 sig + 25 IHDR).
+        let mut actl = Vec::new();
+        actl.extend_from_slice(&8u32.to_be_bytes());
+        actl.extend_from_slice(b"acTL");
+        actl.extend_from_slice(&2u32.to_be_bytes());
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        actl.extend_from_slice(&0u32.to_be_bytes()); // CRC dummy (chunk parser validates structure before decode)
+        apng.splice(33..33, actl);
+        assert!(png_has_animation_chunk(&apng) == Some(true));
+        let apng_b64 = base64::engine::general_purpose::STANDARD.encode(&apng);
+        assert!(
+            decode_and_validate_upload_sync("emoji", &apng_b64, MediaUploadKind::Emoji).is_err()
+        );
+
+        // Fake PNG claiming 20000x20000 dimensions in IHDR.
+        let mut bomb = tiny_png_bytes(4, 4);
+        bomb[16..20].copy_from_slice(&20_000u32.to_be_bytes());
+        bomb[20..24].copy_from_slice(&20_000u32.to_be_bytes());
+        let bomb_b64 = base64::engine::general_purpose::STANDARD.encode(&bomb);
+        assert!(
+            decode_and_validate_upload_sync("avatar", &bomb_b64, MediaUploadKind::Avatar).is_err()
+        );
+    }
+
+    #[test]
+    fn serve_media_flattens_animated_gif_when_animated_false() {
+        let gif = tiny_animated_gif_bytes();
+        let tmp = std::env::temp_dir().join(format!("rigel_media_test_{}", uuid::Uuid::new_v4()));
+        let file_path = tmp.join("avatars/12345678901234567/deadbeef");
+        write_file_atomic(&file_path, &gif).unwrap();
+
+        let served_static = serve_media_sync(
+            &file_path,
+            MediaAssetKind::Avatar,
+            MediaTransformOptions {
+                size: Some(64),
+                width: None,
+                height: None,
+                format: Some(MediaImageFormat::Webp),
+                quality: None,
+                animated: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(served_static.mime, "image/webp");
+        let dec = WebPDecoder::new(Cursor::new(&served_static.bytes)).unwrap();
+        assert!(!dec.has_animation());
+
+        let served_anim = serve_media_sync(
+            &file_path,
+            MediaAssetKind::Avatar,
+            MediaTransformOptions {
+                size: Some(64),
+                width: None,
+                height: None,
+                format: Some(MediaImageFormat::Webp),
+                quality: None,
+                animated: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(served_anim.mime, "image/gif");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

@@ -360,6 +360,7 @@ mod tests {
             trusted_proxies: vec![],
             database_url: String::new(),
             db_max_connections: 1,
+            media_dir: String::new(),
             auth_secret: "secret".into(),
         };
         let mut m = MonitorState::new(&cfg);

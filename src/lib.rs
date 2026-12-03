@@ -80,6 +80,7 @@ pub fn build_app(state: AppState) -> Router {
 
     let public_routes = Router::new()
         .merge(compressed_routes)
+        .nest("/media", routes::media::router())
         .route("/gateway", axum::routing::get(gateway::handler))
         .layer(cors);
 

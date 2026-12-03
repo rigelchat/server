@@ -1,6 +1,7 @@
 mod auth;
 mod core;
 mod discovery;
+mod media;
 mod moderation;
 
 use std::sync::Arc;
@@ -18,6 +19,13 @@ use rigel_server::{
 };
 
 pub(crate) fn test_config(cors_allowed_origins: Vec<String>) -> AppConfig {
+    test_config_with_media_dir(cors_allowed_origins, "static/media".to_string())
+}
+
+pub(crate) fn test_config_with_media_dir(
+    cors_allowed_origins: Vec<String>,
+    media_dir: String,
+) -> AppConfig {
     AppConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
@@ -27,6 +35,7 @@ pub(crate) fn test_config(cors_allowed_origins: Vec<String>) -> AppConfig {
         trusted_proxies: vec![],
         database_url: "mysql://rigel:rigel@127.0.0.1:3306/rigel".to_string(),
         db_max_connections: 1,
+        media_dir,
         auth_secret: "test_secret_with_at_least_32_characters_for_hmac".to_string(),
     }
 }
@@ -44,7 +53,13 @@ pub(crate) async fn spawn_test_server_with_settings(
     cors_allowed_origins: Vec<String>,
     settings: RuntimeSettings,
 ) -> (String, SettingsStore) {
-    let cfg = test_config(cors_allowed_origins);
+    spawn_test_server_with_config(test_config(cors_allowed_origins), settings).await
+}
+
+pub(crate) async fn spawn_test_server_with_config(
+    cfg: AppConfig,
+    settings: RuntimeSettings,
+) -> (String, SettingsStore) {
     let db = MySqlPoolOptions::new()
         .connect_lazy(&cfg.database_url)
         .expect("valid lazy mysql url");

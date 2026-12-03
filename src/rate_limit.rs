@@ -855,6 +855,7 @@ mod tests {
             trusted_proxies: proxies,
             database_url: String::new(),
             db_max_connections: 1,
+            media_dir: String::new(),
             auth_secret: String::new(),
         }
     }
@@ -992,6 +993,10 @@ mod tests {
         assert_eq!(
             classify_route(&Method::GET, "/api/guilds/333/bans/444"),
             Some((BucketKind::GuildMembersRead, Some("333")))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/media/avatars/333/0123abcd.webp"),
+            None
         );
         assert_eq!(
             classify_route(&Method::PUT, "/api/guilds/333/bans/444"),
