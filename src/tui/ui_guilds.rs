@@ -416,7 +416,7 @@ fn render_info_subtab(
         )),
     ]));
 
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
 fn render_discovery_subtab(frame: &mut Frame, area: Rect, g: &AdminGuildItem) {
@@ -503,7 +503,7 @@ fn render_discovery_subtab(frame: &mut Frame, area: Rect, g: &AdminGuildItem) {
         }
     }
 
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
 fn render_channels_subtab(

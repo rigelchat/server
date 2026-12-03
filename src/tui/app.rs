@@ -27,7 +27,7 @@ use crate::tui::settings_catalog::{
 
 pub const USERS_PAGE_SIZE: u32 = 50;
 pub const GUILDS_PAGE_SIZE: u32 = 50;
-pub const ENV_PARAM_COUNT: usize = 11;
+pub const ENV_PARAM_COUNT: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {

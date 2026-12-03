@@ -475,6 +475,10 @@ fn render_environment_section(frame: &mut Frame, area: Rect, app: &mut App) {
             Cell::from(app.config.db_max_connections.to_string()),
         ]),
         Row::new([
+            Cell::from("MEDIA_DIR"),
+            Cell::from(app.config.media_dir.clone()),
+        ]),
+        Row::new([
             Cell::from("AUTH_SECRET"),
             Cell::from(format!(
                 "Configured ({} chars, hidden)",
