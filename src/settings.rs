@@ -34,31 +34,6 @@ impl LoginMode {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum TagStyle {
-    #[default]
-    None,
-    Random,
-}
-
-impl TagStyle {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Random => "random",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Self {
-        if raw.trim().eq_ignore_ascii_case("random") {
-            Self::Random
-        } else {
-            Self::None
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum RegistrationMode {
     #[default]
     Open,
@@ -111,7 +86,6 @@ impl GuildCreationPolicy {
 #[serde(default)]
 pub struct RuntimeAuthSettings {
     pub login_mode: LoginMode,
-    pub tag_style: TagStyle,
     pub registration_mode: RegistrationMode,
 }
 
@@ -240,10 +214,6 @@ impl RuntimeSettings {
                 Some(self.auth.login_mode.as_str().to_string()),
             ),
             (
-                "auth.tag_style",
-                Some(self.auth.tag_style.as_str().to_string()),
-            ),
-            (
                 "auth.registration_mode",
                 Some(self.auth.registration_mode.as_str().to_string()),
             ),
@@ -295,11 +265,6 @@ impl RuntimeSettings {
                 "auth.login_mode" => {
                     if let Some(v) = val {
                         s.auth.login_mode = LoginMode::parse(v);
-                    }
-                }
-                "auth.tag_style" => {
-                    if let Some(v) = val {
-                        s.auth.tag_style = TagStyle::parse(v);
                     }
                 }
                 "auth.registration_mode" => {
@@ -442,7 +407,6 @@ mod tests {
     fn kv_pairs_roundtrip_preserves_all_fields() {
         let mut orig = RuntimeSettings::default();
         orig.auth.login_mode = LoginMode::Email;
-        orig.auth.tag_style = TagStyle::Random;
         orig.auth.registration_mode = RegistrationMode::Closed;
         orig.discovery.enabled = false;
         orig.discovery.min_member_count = 42;

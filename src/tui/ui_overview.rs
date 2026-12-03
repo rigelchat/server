@@ -307,9 +307,8 @@ fn render_runtime_summary(frame: &mut Frame, area: Rect, app: &App) {
                 Style::default().fg(theme::TEXT_MUTED),
             ),
             Span::raw(format!(
-                "{} / {} tags / {} registration",
+                "{} login / {} registration",
                 app.settings.auth.login_mode.as_str(),
-                app.settings.auth.tag_style.as_str(),
                 app.settings.auth.registration_mode.as_str(),
             )),
         ]),

@@ -98,7 +98,7 @@ fn render_users_list(frame: &mut Frame, area: Rect, app: &mut App) {
                 ("USER", Style::default().fg(theme::TEXT_MUTED))
             };
             Row::new([
-                Cell::from(format!("{}#{}", u.username, u.discriminator)),
+                Cell::from(u.username.clone()),
                 Cell::from(role_label).style(role_style),
                 Cell::from(u.guild_count.to_string()),
                 Cell::from(u.session_count.to_string()),
@@ -148,10 +148,7 @@ fn render_user_detail(frame: &mut Frame, area: Rect, app: &mut App) {
         .as_ref()
         .filter(|s| s.user_id == user.id)
         .cloned();
-    let outer = theme::panel_block(
-        format!(" {}#{} ({}) ", user.username, user.discriminator, user.id),
-        focused,
-    );
+    let outer = theme::panel_block(format!(" {} ({}) ", user.username, user.id), focused);
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
     if inner.is_empty() {

@@ -17,7 +17,7 @@ use crate::constants::user::{DEFAULT_DISCRIMINATOR, DEFAULT_THEME, VALID_THEMES}
 use crate::error::{AppError, ValidationCode};
 use crate::models::rest::auth::{LoginRequest, LoginResponse, RegisterRequest};
 use crate::models::user::{PartialUser, UserRow};
-use crate::settings::{LoginMode, RegistrationMode, TagStyle};
+use crate::settings::{LoginMode, RegistrationMode};
 use crate::utils::validation::{is_valid_email, reject_control_chars};
 use crate::utils::{snowflake::DISCORD_SNOWFLAKE, token};
 
@@ -595,19 +595,7 @@ pub async fn register(
 
     let user_id = DISCORD_SNOWFLAKE.generate(None).to_string();
     let created_at = Utc::now().timestamp_millis() as u64;
-    let discriminator = match settings.auth.tag_style {
-        TagStyle::None => DEFAULT_DISCRIMINATOR.to_string(),
-        TagStyle::Random => {
-            let bytes = Uuid::new_v4();
-            let raw = u32::from_le_bytes([
-                bytes.as_bytes()[0],
-                bytes.as_bytes()[1],
-                bytes.as_bytes()[2],
-                bytes.as_bytes()[3],
-            ]);
-            format!("{:04}", (raw % 9999) + 1)
-        }
-    };
+    let discriminator = DEFAULT_DISCRIMINATOR.to_string();
 
     let max_insert_attempts = if has_explicit_username { 1 } else { 4 };
     let base_for_retry: String = username.chars().take(27).collect();

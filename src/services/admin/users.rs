@@ -9,7 +9,7 @@ use crate::constants::limits::SESSION_TTL_MS;
 use crate::constants::user::DEFAULT_DISCRIMINATOR;
 use crate::error::{AppError, ValidationCode};
 use crate::services::auth_service;
-use crate::settings::{LoginMode, SettingsStore, TagStyle};
+use crate::settings::{LoginMode, SettingsStore};
 use crate::utils::snowflake::DISCORD_SNOWFLAKE;
 use crate::utils::validation::is_valid_email;
 
@@ -83,7 +83,6 @@ pub struct AdminUserItem {
     pub email: Option<String>,
     pub verified: bool,
     pub global_name: Option<String>,
-    pub discriminator: String,
     pub bot: bool,
     pub public_flags: u32,
     pub created_at: u64,
@@ -266,7 +265,7 @@ pub async fn list_users_page(
     let mut qb = QueryBuilder::<MySql>::new(
         r#"
         SELECT
-            u.id, u.username, u.email, u.verified, u.global_name, u.discriminator,
+            u.id, u.username, u.email, u.verified, u.global_name,
             u.bot, u.public_flags, u.created_at,
             (SELECT COUNT(*) FROM user_sessions us WHERE us.user_id = u.id AND COALESCE(us.last_used_at, us.created_at) >= 
         "#,
@@ -434,19 +433,7 @@ pub async fn create_user(
     } else {
         0
     };
-    let discriminator = match settings.auth.tag_style {
-        TagStyle::None => DEFAULT_DISCRIMINATOR.to_string(),
-        TagStyle::Random => {
-            let bytes = Uuid::new_v4();
-            let raw = u32::from_le_bytes([
-                bytes.as_bytes()[0],
-                bytes.as_bytes()[1],
-                bytes.as_bytes()[2],
-                bytes.as_bytes()[3],
-            ]);
-            format!("{:04}", (raw % 9999) + 1)
-        }
-    };
+    let discriminator = DEFAULT_DISCRIMINATOR;
 
     let user_id = DISCORD_SNOWFLAKE.generate(None).to_string();
     let created_at = Utc::now().timestamp_millis().max(0) as u64;
@@ -466,7 +453,7 @@ pub async fn create_user(
     .bind(username)
     .bind(&email_to_store)
     .bind(&password_hash)
-    .bind(&discriminator)
+    .bind(discriminator)
     .execute(&mut *tx)
     .await;
 

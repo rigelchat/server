@@ -9,7 +9,7 @@ use crate::constants::limits::{
     MAX_INVITES_PER_GUILD, MAX_MESSAGE_LENGTH,
 };
 use crate::models::rest::well_known::fluxer;
-use crate::settings::{GuildCreationPolicy, LoginMode, RegistrationMode, TagStyle};
+use crate::settings::{GuildCreationPolicy, LoginMode, RegistrationMode};
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/", get(get_config))
@@ -24,10 +24,7 @@ async fn get_config(State(state): State<AppState>) -> Json<fluxer::InstanceRespo
         LoginMode::Email => fluxer::AccountIdentity::Email,
     };
 
-    let tag_style = match settings.auth.tag_style {
-        TagStyle::None => fluxer::TagStyle::None,
-        TagStyle::Random => fluxer::TagStyle::Random,
-    };
+    let tag_style = fluxer::TagStyle::None;
 
     let email_delivery_state = match settings.auth.login_mode {
         LoginMode::Username => fluxer::EmailDeliveryState::OffUsernameMode,
