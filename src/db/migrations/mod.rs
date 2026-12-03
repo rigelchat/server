@@ -1,3 +1,6 @@
+mod helpers;
+mod registry;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::future::Future;
@@ -17,8 +20,9 @@ const CHECKSUM_DOMAIN: &[u8] = b"rigel-migration-checksum-v1\0";
 pub const STATUS_APPLIED: &str = "applied";
 pub const STATUS_FAILED: &str = "failed";
 
-type MigrationFuture<'a> = Pin<Box<dyn Future<Output = Result<(), sqlx::Error>> + Send + 'a>>;
-type MigrationRunner = for<'a> fn(&'a MySqlPool) -> MigrationFuture<'a>;
+pub(super) type MigrationFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(), sqlx::Error>> + Send + 'a>>;
+pub(super) type MigrationRunner = for<'a> fn(&'a MySqlPool) -> MigrationFuture<'a>;
 
 pub struct Migration {
     pub version: u32,
@@ -41,70 +45,6 @@ impl Migration {
         compute_migration_checksum(self.version, self.name, self.checksum_inputs)
     }
 }
-
-fn apply_initial_schema(pool: &MySqlPool) -> MigrationFuture<'_> {
-    Box::pin(super::schema::apply(pool))
-}
-
-const V1_CHECKSUM_INPUTS: &[&str] = &[
-    "ALTER TABLE users ADD INDEX idx_users_username (username)",
-    "ALTER TABLE users ADD UNIQUE INDEX uq_users_username_discriminator (username, discriminator)",
-    "DROP_SINGLE_COLUMN_UNIQUE_INDEX users.username",
-];
-
-fn apply_username_discriminator_unique(pool: &MySqlPool) -> MigrationFuture<'_> {
-    Box::pin(async move {
-        ensure_index(
-            pool,
-            "users",
-            "idx_users_username",
-            "ALTER TABLE users ADD INDEX idx_users_username (username)",
-        )
-        .await?;
-        ensure_index(
-            pool,
-            "users",
-            "uq_users_username_discriminator",
-            "ALTER TABLE users ADD UNIQUE INDEX uq_users_username_discriminator (username, discriminator)",
-        )
-        .await?;
-
-        let legacy_unique_indexes: Vec<(String,)> = sqlx::query_as(
-            r#"
-            SELECT INDEX_NAME
-            FROM INFORMATION_SCHEMA.STATISTICS
-            WHERE TABLE_SCHEMA = DATABASE()
-              AND TABLE_NAME = 'users'
-              AND NON_UNIQUE = 0
-              AND INDEX_NAME != 'PRIMARY'
-            GROUP BY INDEX_NAME
-            HAVING COUNT(*) = 1 AND MIN(COLUMN_NAME) = 'username'
-            "#,
-        )
-        .fetch_all(pool)
-        .await?;
-
-        for (index_name,) in legacy_unique_indexes {
-            drop_index_if_exists(pool, "users", &index_name).await?;
-        }
-        Ok(())
-    })
-}
-
-const MIGRATIONS: &[Migration] = &[
-    Migration {
-        version: 0,
-        name: "initial_schema",
-        checksum_inputs: super::schema::INITIAL_SCHEMA_STATEMENTS,
-        apply: apply_initial_schema,
-    },
-    Migration {
-        version: 1,
-        name: "username_discriminator_unique",
-        checksum_inputs: V1_CHECKSUM_INPUTS,
-        apply: apply_username_discriminator_unique,
-    },
-];
 
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]
 struct AppliedMigrationRow {
@@ -175,7 +115,8 @@ async fn run_unlocked(pool: &MySqlPool) -> Result<u32, sqlx::Error> {
     ensure_schema_migrations_table(pool).await?;
 
     let applied = fetch_applied_migrations(pool).await?;
-    let pending = validate_and_plan(MIGRATIONS, &applied).map_err(sqlx::Error::Protocol)?;
+    let pending =
+        validate_and_plan(registry::MIGRATIONS, &applied).map_err(sqlx::Error::Protocol)?;
 
     let mut latest = applied.keys().next_back().copied().unwrap_or(0);
     for migration in pending {
@@ -388,180 +329,6 @@ async fn upsert_migration_record(
     Ok(())
 }
 
-fn validate_sql_identifier(ident: &str) -> Result<&str, sqlx::Error> {
-    if ident.is_empty() || ident.len() > 64 {
-        return Err(sqlx::Error::Protocol(format!(
-            "Invalid SQL identifier length: '{ident}'"
-        )));
-    }
-    let mut bytes = ident.bytes();
-    let Some(first) = bytes.next() else {
-        return Err(sqlx::Error::Protocol("Empty SQL identifier".to_string()));
-    };
-    if !(first.is_ascii_alphabetic() || first == b'_')
-        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Err(sqlx::Error::Protocol(format!(
-            "Invalid SQL identifier '{ident}'"
-        )));
-    }
-    Ok(ident)
-}
-
-#[allow(dead_code)]
-async fn column_exists(
-    pool: &MySqlPool,
-    table: &str,
-    column_name: &str,
-) -> Result<bool, sqlx::Error> {
-    let exists: Option<(i32,)> = sqlx::query_as(
-        r#"
-        SELECT 1
-        FROM INFORMATION_SCHEMA.COLUMNS
-        WHERE TABLE_SCHEMA = DATABASE()
-          AND TABLE_NAME = ?
-          AND COLUMN_NAME = ?
-        LIMIT 1
-        "#,
-    )
-    .bind(table)
-    .bind(column_name)
-    .fetch_optional(pool)
-    .await?;
-    Ok(exists.is_some())
-}
-
-#[allow(dead_code)]
-async fn index_exists(
-    pool: &MySqlPool,
-    table: &str,
-    index_name: &str,
-) -> Result<bool, sqlx::Error> {
-    let exists: Option<(i32,)> = sqlx::query_as(
-        r#"
-        SELECT 1
-        FROM INFORMATION_SCHEMA.STATISTICS
-        WHERE TABLE_SCHEMA = DATABASE()
-          AND TABLE_NAME = ?
-          AND INDEX_NAME = ?
-        LIMIT 1
-        "#,
-    )
-    .bind(table)
-    .bind(index_name)
-    .fetch_optional(pool)
-    .await?;
-    Ok(exists.is_some())
-}
-
-#[allow(dead_code)]
-async fn foreign_key_exists(
-    pool: &MySqlPool,
-    table: &str,
-    constraint_name: &str,
-) -> Result<bool, sqlx::Error> {
-    let exists: Option<(i32,)> = sqlx::query_as(
-        r#"
-        SELECT 1
-        FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS
-        WHERE TABLE_SCHEMA = DATABASE()
-          AND TABLE_NAME = ?
-          AND CONSTRAINT_TYPE = 'FOREIGN KEY'
-          AND CONSTRAINT_NAME = ?
-        LIMIT 1
-        "#,
-    )
-    .bind(table)
-    .bind(constraint_name)
-    .fetch_optional(pool)
-    .await?;
-    Ok(exists.is_some())
-}
-
-#[allow(dead_code)]
-pub(super) async fn ensure_column(
-    pool: &MySqlPool,
-    table: &str,
-    column_name: &str,
-    alter_sql: &str,
-) -> Result<(), sqlx::Error> {
-    if !column_exists(pool, table, column_name).await? {
-        sqlx::query(alter_sql).execute(pool).await?;
-    }
-    Ok(())
-}
-
-#[allow(dead_code)]
-pub(super) async fn drop_column_if_exists(
-    pool: &MySqlPool,
-    table: &str,
-    column_name: &str,
-) -> Result<(), sqlx::Error> {
-    let table = validate_sql_identifier(table)?;
-    let column_name = validate_sql_identifier(column_name)?;
-    if column_exists(pool, table, column_name).await? {
-        let sql = format!("ALTER TABLE `{table}` DROP COLUMN `{column_name}`");
-        sqlx::query(&sql).execute(pool).await?;
-    }
-    Ok(())
-}
-
-#[allow(dead_code)]
-pub(super) async fn ensure_index(
-    pool: &MySqlPool,
-    table: &str,
-    index_name: &str,
-    alter_sql: &str,
-) -> Result<(), sqlx::Error> {
-    if !index_exists(pool, table, index_name).await? {
-        sqlx::query(alter_sql).execute(pool).await?;
-    }
-    Ok(())
-}
-
-#[allow(dead_code)]
-pub(super) async fn drop_index_if_exists(
-    pool: &MySqlPool,
-    table: &str,
-    index_name: &str,
-) -> Result<(), sqlx::Error> {
-    let table = validate_sql_identifier(table)?;
-    let index_name = validate_sql_identifier(index_name)?;
-    if index_exists(pool, table, index_name).await? {
-        let sql = format!("ALTER TABLE `{table}` DROP INDEX `{index_name}`");
-        sqlx::query(&sql).execute(pool).await?;
-    }
-    Ok(())
-}
-
-#[allow(dead_code)]
-pub(super) async fn ensure_foreign_key(
-    pool: &MySqlPool,
-    table: &str,
-    constraint_name: &str,
-    alter_sql: &str,
-) -> Result<(), sqlx::Error> {
-    if !foreign_key_exists(pool, table, constraint_name).await? {
-        sqlx::query(alter_sql).execute(pool).await?;
-    }
-    Ok(())
-}
-
-#[allow(dead_code)]
-pub(super) async fn drop_foreign_key_if_exists(
-    pool: &MySqlPool,
-    table: &str,
-    constraint_name: &str,
-) -> Result<(), sqlx::Error> {
-    let table = validate_sql_identifier(table)?;
-    let constraint_name = validate_sql_identifier(constraint_name)?;
-    if foreign_key_exists(pool, table, constraint_name).await? {
-        let sql = format!("ALTER TABLE `{table}` DROP FOREIGN KEY `{constraint_name}`");
-        sqlx::query(&sql).execute(pool).await?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,21 +347,6 @@ mod tests {
             checksum: m.checksum(),
             status: status.to_string(),
         }
-    }
-
-    #[test]
-    fn registry_starts_at_v0_with_valid_checksum_and_metadata() {
-        assert_eq!(MIGRATIONS.len(), 2);
-        assert_eq!(MIGRATIONS[0].version, 0);
-        assert_eq!(MIGRATIONS[0].name, "initial_schema");
-        assert_eq!(MIGRATIONS[1].version, 1);
-        assert_eq!(MIGRATIONS[1].name, "username_discriminator_unique");
-        let plan = validate_and_plan(MIGRATIONS, &BTreeMap::new()).unwrap();
-        assert_eq!(plan.len(), 2);
-        assert_eq!(plan[0].version, 0);
-        assert_eq!(plan[1].version, 1);
-        assert_eq!(plan[0].checksum().len(), 64);
-        assert_eq!(plan[1].checksum().len(), 64);
     }
 
     #[test]
@@ -686,16 +438,5 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown to this binary")
         );
-    }
-
-    #[test]
-    fn validate_sql_identifier_rejects_unsafe_inputs() {
-        assert!(validate_sql_identifier("users").is_ok());
-        assert!(validate_sql_identifier("_idx_audit_1").is_ok());
-        assert!(validate_sql_identifier("").is_err());
-        assert!(validate_sql_identifier("1abc").is_err());
-        assert!(validate_sql_identifier("users; DROP TABLE guilds").is_err());
-        assert!(validate_sql_identifier("bad`name").is_err());
-        assert!(validate_sql_identifier(&"a".repeat(65)).is_err());
     }
 }
