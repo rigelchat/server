@@ -136,6 +136,30 @@ pub enum MediaPatch {
     Upload(DecodedMedia),
 }
 
+/// Reject image uploads with a consistent validation error when disabled in runtime settings.
+pub fn ensure_uploads_enabled(uploads_enabled: bool, field: &'static str) -> Result<(), AppError> {
+    if !uploads_enabled {
+        return Err(AppError::validation(
+            field,
+            ValidationCode::MediaUploadsDisabled,
+            "Media uploads are disabled on this instance.",
+        ));
+    }
+    Ok(())
+}
+
+/// Reject optional `PATCH` string fields containing upload payloads when media uploads are disabled.
+pub fn ensure_patch_upload_allowed(
+    uploads_enabled: bool,
+    field: &'static str,
+    input: &Option<Option<String>>,
+) -> Result<(), AppError> {
+    if !uploads_enabled && matches!(input, Some(Some(raw)) if !raw.trim().is_empty()) {
+        return ensure_uploads_enabled(false, field);
+    }
+    Ok(())
+}
+
 impl MediaPatch {
     pub async fn parse(
         field: &'static str,
@@ -1221,5 +1245,21 @@ mod tests {
         assert_eq!(served_anim.mime, "image/gif");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn disabled_uploads_reject_new_payloads_while_allowing_clear() {
+        assert!(ensure_uploads_enabled(true, "image").is_ok());
+        assert!(ensure_uploads_enabled(false, "image").is_err());
+
+        let upload = Some(Some("data:image/png;base64,AAA".to_string()));
+        assert!(ensure_patch_upload_allowed(true, "avatar", &upload).is_ok());
+        assert!(ensure_patch_upload_allowed(false, "avatar", &upload).is_err());
+
+        assert!(ensure_patch_upload_allowed(false, "avatar", &None).is_ok());
+        assert!(ensure_patch_upload_allowed(false, "avatar", &Some(None)).is_ok());
+        assert!(
+            ensure_patch_upload_allowed(false, "avatar", &Some(Some("  ".to_string()))).is_ok()
+        );
     }
 }

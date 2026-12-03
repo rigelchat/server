@@ -47,7 +47,11 @@ async fn get_config(State(state): State<AppState>) -> Json<fluxer::InstanceRespo
         RegistrationMode::Closed => fluxer::RegistrationModes::Closed,
     };
 
-    let limits = build_limits(settings.community.premium_everyone, settings.auth.tag_style);
+    let limits = build_limits(
+        settings.community.premium_everyone,
+        settings.auth.tag_style,
+        settings.media.uploads_enabled,
+    );
 
     Json(fluxer::InstanceResponse {
         codename: None,
@@ -181,10 +185,30 @@ async fn get_config(State(state): State<AppState>) -> Json<fluxer::InstanceRespo
     })
 }
 
-/// Build Fluxer v2 client limit rules according to premium and tag style settings.
-pub fn build_limits(premium_everyone: bool, tag_style: TagStyle) -> fluxer::Limits {
+/// Build Fluxer v2 client limit rules according to premium, tag style, and media upload settings.
+pub fn build_limits(
+    premium_everyone: bool,
+    tag_style: TagStyle,
+    media_uploads_enabled: bool,
+) -> fluxer::Limits {
     let custom_disc_allowed = i64::from(tag_style == TagStyle::Random);
+    let avatar_max = if media_uploads_enabled {
+        AVATAR_MAX_BYTES as i64
+    } else {
+        0
+    };
+    let emoji_max = if media_uploads_enabled {
+        EMOJI_MAX_BYTES as i64
+    } else {
+        0
+    };
     let tag_suffix = tag_style.as_str();
+    let media_suffix = if media_uploads_enabled {
+        "media"
+    } else {
+        "nomedia"
+    };
+
     let mut default_overrides = BTreeMap::new();
     default_overrides.insert("max_bio_length".to_string(), MAX_BIO_LENGTH as i64);
     default_overrides.insert(
@@ -195,8 +219,8 @@ pub fn build_limits(premium_everyone: bool, tag_style: TagStyle) -> fluxer::Limi
         "max_guild_invites".to_string(),
         MAX_INVITES_PER_GUILD as i64,
     );
-    default_overrides.insert("avatar_max_size".to_string(), AVATAR_MAX_BYTES as i64);
-    default_overrides.insert("emoji_max_size".to_string(), EMOJI_MAX_BYTES as i64);
+    default_overrides.insert("avatar_max_size".to_string(), avatar_max);
+    default_overrides.insert("emoji_max_size".to_string(), emoji_max);
 
     let very_large_rule = fluxer::LimitRule {
         id: "very_large_guild".to_string(),
@@ -220,24 +244,26 @@ pub fn build_limits(premium_everyone: bool, tag_style: TagStyle) -> fluxer::Limi
             "max_attachment_file_size".to_string(),
             MAX_ATTACHMENT_SIZE_PREMIUM_BYTES as i64,
         );
-        default_overrides.insert("feature_animated_avatar".to_string(), 1);
-        default_overrides.insert("feature_animated_banner".to_string(), 1);
+        default_overrides.insert(
+            "feature_animated_avatar".to_string(),
+            i64::from(media_uploads_enabled),
+        );
+        default_overrides.insert(
+            "feature_animated_banner".to_string(),
+            i64::from(media_uploads_enabled),
+        );
         default_overrides.insert(
             "feature_custom_discriminator".to_string(),
             custom_disc_allowed,
         );
-        default_overrides.insert(
-            "max_guild_emojis".to_string(),
-            MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED,
-        );
-        default_overrides.insert(
-            "max_guild_emojis_static".to_string(),
-            MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED,
-        );
-        default_overrides.insert(
-            "max_guild_emojis_animated".to_string(),
-            MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED,
-        );
+        let emoji_slots = if media_uploads_enabled {
+            MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED
+        } else {
+            0
+        };
+        default_overrides.insert("max_guild_emojis".to_string(), emoji_slots);
+        default_overrides.insert("max_guild_emojis_static".to_string(), emoji_slots);
+        default_overrides.insert("max_guild_emojis_animated".to_string(), emoji_slots);
 
         return fluxer::Limits {
             version: 2,
@@ -250,7 +276,7 @@ pub fn build_limits(premium_everyone: bool, tag_style: TagStyle) -> fluxer::Limi
                 },
                 very_large_rule,
             ],
-            defaults_hash: format!("everyone_{tag_suffix}"),
+            defaults_hash: format!("everyone_{tag_suffix}_{media_suffix}"),
         };
     }
 
@@ -263,14 +289,29 @@ pub fn build_limits(premium_everyone: bool, tag_style: TagStyle) -> fluxer::Limi
     default_overrides.insert("feature_animated_avatar".to_string(), 0);
     default_overrides.insert("feature_animated_banner".to_string(), 0);
     default_overrides.insert("feature_custom_discriminator".to_string(), 0);
-    default_overrides.insert("max_guild_emojis".to_string(), MAX_GUILD_EMOJIS);
+    default_overrides.insert(
+        "max_guild_emojis".to_string(),
+        if media_uploads_enabled {
+            MAX_GUILD_EMOJIS
+        } else {
+            0
+        },
+    );
     default_overrides.insert(
         "max_guild_emojis_static".to_string(),
-        MAX_GUILD_EMOJIS_STATIC,
+        if media_uploads_enabled {
+            MAX_GUILD_EMOJIS_STATIC
+        } else {
+            0
+        },
     );
     default_overrides.insert(
         "max_guild_emojis_animated".to_string(),
-        MAX_GUILD_EMOJIS_ANIMATED,
+        if media_uploads_enabled {
+            MAX_GUILD_EMOJIS_ANIMATED
+        } else {
+            0
+        },
     );
 
     let mut premium_overrides = BTreeMap::new();
@@ -283,80 +324,92 @@ pub fn build_limits(premium_everyone: bool, tag_style: TagStyle) -> fluxer::Limi
         "max_attachment_file_size".to_string(),
         MAX_ATTACHMENT_SIZE_PREMIUM_BYTES as i64,
     );
-    premium_overrides.insert("feature_animated_avatar".to_string(), 1);
-    premium_overrides.insert("feature_animated_banner".to_string(), 1);
+    premium_overrides.insert(
+        "feature_animated_avatar".to_string(),
+        i64::from(media_uploads_enabled),
+    );
+    premium_overrides.insert(
+        "feature_animated_banner".to_string(),
+        i64::from(media_uploads_enabled),
+    );
     premium_overrides.insert(
         "feature_custom_discriminator".to_string(),
         custom_disc_allowed,
     );
 
-    let more_emoji_total = MAX_GUILD_EMOJIS_STATIC_MORE + MAX_GUILD_EMOJIS_ANIMATED_MORE;
-    let mut more_emoji_overrides = BTreeMap::new();
-    more_emoji_overrides.insert("max_guild_emojis".to_string(), more_emoji_total);
-    more_emoji_overrides.insert(
-        "max_guild_emojis_static".to_string(),
-        MAX_GUILD_EMOJIS_STATIC_MORE,
-    );
-    more_emoji_overrides.insert(
-        "max_guild_emojis_animated".to_string(),
-        MAX_GUILD_EMOJIS_ANIMATED_MORE,
-    );
-    more_emoji_overrides.insert(
-        "max_guild_emojis_static_more".to_string(),
-        MAX_GUILD_EMOJIS_STATIC_MORE,
-    );
-    more_emoji_overrides.insert(
-        "max_guild_emojis_animated_more".to_string(),
-        MAX_GUILD_EMOJIS_ANIMATED_MORE,
-    );
+    let mut rules = vec![
+        fluxer::LimitRule {
+            id: "default".to_string(),
+            filters: None,
+            overrides: default_overrides,
+        },
+        fluxer::LimitRule {
+            id: "premium".to_string(),
+            filters: Some(fluxer::LimitFilters {
+                traits: Some(vec![TRAIT_PREMIUM.to_string()]),
+                guild_features: None,
+            }),
+            overrides: premium_overrides,
+        },
+    ];
 
-    let mut unlimited_emoji_overrides = BTreeMap::new();
-    for key in [
-        "max_guild_emojis",
-        "max_guild_emojis_static",
-        "max_guild_emojis_animated",
-        "max_guild_emojis_static_more",
-        "max_guild_emojis_animated_more",
-    ] {
-        unlimited_emoji_overrides.insert(key.to_string(), MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED);
+    if media_uploads_enabled {
+        let more_emoji_total = MAX_GUILD_EMOJIS_STATIC_MORE + MAX_GUILD_EMOJIS_ANIMATED_MORE;
+        let mut more_emoji_overrides = BTreeMap::new();
+        more_emoji_overrides.insert("max_guild_emojis".to_string(), more_emoji_total);
+        more_emoji_overrides.insert(
+            "max_guild_emojis_static".to_string(),
+            MAX_GUILD_EMOJIS_STATIC_MORE,
+        );
+        more_emoji_overrides.insert(
+            "max_guild_emojis_animated".to_string(),
+            MAX_GUILD_EMOJIS_ANIMATED_MORE,
+        );
+        more_emoji_overrides.insert(
+            "max_guild_emojis_static_more".to_string(),
+            MAX_GUILD_EMOJIS_STATIC_MORE,
+        );
+        more_emoji_overrides.insert(
+            "max_guild_emojis_animated_more".to_string(),
+            MAX_GUILD_EMOJIS_ANIMATED_MORE,
+        );
+
+        let mut unlimited_emoji_overrides = BTreeMap::new();
+        for key in [
+            "max_guild_emojis",
+            "max_guild_emojis_static",
+            "max_guild_emojis_animated",
+            "max_guild_emojis_static_more",
+            "max_guild_emojis_animated_more",
+        ] {
+            unlimited_emoji_overrides.insert(key.to_string(), MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED);
+        }
+
+        rules.push(fluxer::LimitRule {
+            id: "more_emoji".to_string(),
+            filters: Some(fluxer::LimitFilters {
+                traits: None,
+                guild_features: Some(vec![FEATURE_MORE_EMOJI.to_string()]),
+            }),
+            overrides: more_emoji_overrides,
+        });
+        rules.push(fluxer::LimitRule {
+            id: "unlimited_emoji".to_string(),
+            filters: Some(fluxer::LimitFilters {
+                traits: None,
+                guild_features: Some(vec![FEATURE_UNLIMITED_EMOJI.to_string()]),
+            }),
+            overrides: unlimited_emoji_overrides,
+        });
     }
+
+    rules.push(very_large_rule);
 
     fluxer::Limits {
         version: 2,
         trait_definitions: vec![TRAIT_PREMIUM.to_string()],
-        rules: vec![
-            fluxer::LimitRule {
-                id: "default".to_string(),
-                filters: None,
-                overrides: default_overrides,
-            },
-            fluxer::LimitRule {
-                id: "premium".to_string(),
-                filters: Some(fluxer::LimitFilters {
-                    traits: Some(vec![TRAIT_PREMIUM.to_string()]),
-                    guild_features: None,
-                }),
-                overrides: premium_overrides,
-            },
-            fluxer::LimitRule {
-                id: "more_emoji".to_string(),
-                filters: Some(fluxer::LimitFilters {
-                    traits: None,
-                    guild_features: Some(vec![FEATURE_MORE_EMOJI.to_string()]),
-                }),
-                overrides: more_emoji_overrides,
-            },
-            fluxer::LimitRule {
-                id: "unlimited_emoji".to_string(),
-                filters: Some(fluxer::LimitFilters {
-                    traits: None,
-                    guild_features: Some(vec![FEATURE_UNLIMITED_EMOJI.to_string()]),
-                }),
-                overrides: unlimited_emoji_overrides,
-            },
-            very_large_rule,
-        ],
-        defaults_hash: format!("targeted_{tag_suffix}"),
+        rules,
+        defaults_hash: format!("targeted_{tag_suffix}_{media_suffix}"),
     }
 }
 
@@ -366,7 +419,7 @@ mod tests {
 
     #[test]
     fn well_known_limits_switch_between_targeted_and_global() {
-        let targeted = build_limits(false, TagStyle::None);
+        let targeted = build_limits(false, TagStyle::None, true);
         assert_eq!(targeted.trait_definitions, vec!["premium"]);
         assert_eq!(targeted.rules[0].id, "default");
         assert_eq!(targeted.rules[0].overrides["feature_animated_avatar"], 0);
@@ -376,6 +429,10 @@ mod tests {
             0
         );
         assert_eq!(targeted.rules[0].overrides["max_message_length"], 2000);
+        assert_eq!(
+            targeted.rules[0].overrides["avatar_max_size"],
+            AVATAR_MAX_BYTES as i64
+        );
         assert_eq!(targeted.rules[1].id, "premium");
         assert_eq!(
             targeted.rules[1]
@@ -391,7 +448,7 @@ mod tests {
             0
         );
 
-        let random_tags = build_limits(false, TagStyle::Random);
+        let random_tags = build_limits(false, TagStyle::Random, true);
         assert_eq!(
             random_tags.rules[0].overrides["feature_custom_discriminator"],
             0
@@ -401,7 +458,7 @@ mod tests {
             1
         );
 
-        let global = build_limits(true, TagStyle::Random);
+        let global = build_limits(true, TagStyle::Random, true);
         assert!(global.trait_definitions.is_empty());
         assert_eq!(global.rules[0].overrides["feature_animated_avatar"], 1);
         assert_eq!(global.rules[0].overrides["feature_animated_banner"], 1);
@@ -412,5 +469,14 @@ mod tests {
             global.rules[0].overrides["max_guild_emojis"],
             MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED
         );
+
+        let minimal = build_limits(true, TagStyle::None, false);
+        assert_eq!(minimal.rules[0].overrides["avatar_max_size"], 0);
+        assert_eq!(minimal.rules[0].overrides["emoji_max_size"], 0);
+        assert_eq!(minimal.rules[0].overrides["feature_animated_avatar"], 0);
+        assert_eq!(minimal.rules[0].overrides["feature_animated_banner"], 0);
+        assert_eq!(minimal.rules[0].overrides["max_guild_emojis"], 0);
+        assert_eq!(minimal.rules[0].overrides["max_guild_emojis_static"], 0);
+        assert_eq!(minimal.rules[0].overrides["max_guild_emojis_animated"], 0);
     }
 }

@@ -68,7 +68,7 @@ async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
     assert_eq!(json["features"]["stripe_enabled"], false);
     assert_eq!(json["features"]["account_identity"], "username");
     assert_eq!(json["features"]["tag_style"], "none");
-    assert_eq!(json["limits"]["defaultsHash"], "targeted_none");
+    assert_eq!(json["limits"]["defaultsHash"], "targeted_none_media");
     assert_eq!(
         json["limits"]["traitDefinitions"],
         serde_json::json!(["premium"])
@@ -128,7 +128,7 @@ async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
     assert_eq!(global_res.status(), StatusCode::OK);
     let global_json: Value = serde_json::from_slice(&global_res.bytes().await.unwrap()).unwrap();
     assert_eq!(global_json["features"]["premium_enabled"], false);
-    assert_eq!(global_json["limits"]["defaultsHash"], "everyone_none");
+    assert_eq!(global_json["limits"]["defaultsHash"], "everyone_none_media");
     assert_eq!(
         global_json["limits"]["traitDefinitions"],
         serde_json::json!([])
@@ -154,10 +154,37 @@ async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
     assert_eq!(tag_res.status(), StatusCode::OK);
     let tag_json: Value = serde_json::from_slice(&tag_res.bytes().await.unwrap()).unwrap();
     assert_eq!(tag_json["features"]["tag_style"], "random");
-    assert_eq!(tag_json["limits"]["defaultsHash"], "targeted_random");
+    assert_eq!(tag_json["limits"]["defaultsHash"], "targeted_random_media");
     let tag_rules = tag_json["limits"]["rules"].as_array().unwrap();
     assert_eq!(tag_rules[0]["overrides"]["feature_custom_discriminator"], 0);
     assert_eq!(tag_rules[1]["overrides"]["feature_custom_discriminator"], 1);
+
+    // 2c. Minimalist instance: `media.uploads_enabled = false` zeroes upload limits while keeping media CDN URL
+    let mut minimalist = test_settings(RegistrationMode::Open);
+    minimalist.community.premium_everyone = true;
+    minimalist.media.uploads_enabled = false;
+    store.replace(4, minimalist);
+
+    let min_res = client
+        .get(format!("{base}/.well-known/fluxer"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(min_res.status(), StatusCode::OK);
+    let min_json: Value = serde_json::from_slice(&min_res.bytes().await.unwrap()).unwrap();
+    assert_eq!(
+        min_json["endpoints"]["media"],
+        "http://127.0.0.1:3000/media"
+    );
+    assert_eq!(min_json["limits"]["defaultsHash"], "everyone_none_nomedia");
+    let min_defaults = &min_json["limits"]["rules"][0]["overrides"];
+    assert_eq!(min_defaults["avatar_max_size"], 0);
+    assert_eq!(min_defaults["emoji_max_size"], 0);
+    assert_eq!(min_defaults["feature_animated_avatar"], 0);
+    assert_eq!(min_defaults["feature_animated_banner"], 0);
+    assert_eq!(min_defaults["max_guild_emojis"], 0);
+    assert_eq!(min_defaults["max_guild_emojis_static"], 0);
+    assert_eq!(min_defaults["max_guild_emojis_animated"], 0);
 
     // 3. Built-in static badge icons are served from /static/badges/
     for badge_name in ["staff", "premium"] {

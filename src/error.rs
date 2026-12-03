@@ -200,6 +200,7 @@ pub enum ValidationCode {
     CustomDiscriminatorRequiresPremium,
     GuildBannerRequiresFeature,
     AnimatedGuildBannerRequiresFeature,
+    MediaUploadsDisabled,
 }
 
 impl ValidationCode {
@@ -265,6 +266,7 @@ impl ValidationCode {
             Self::CustomDiscriminatorRequiresPremium => "CUSTOM_DISCRIMINATOR_REQUIRES_PREMIUM",
             Self::GuildBannerRequiresFeature => "GUILD_BANNER_REQUIRES_FEATURE",
             Self::AnimatedGuildBannerRequiresFeature => "ANIMATED_GUILD_BANNER_REQUIRES_FEATURE",
+            Self::MediaUploadsDisabled => "MEDIA_UPLOADS_DISABLED",
         }
     }
 }

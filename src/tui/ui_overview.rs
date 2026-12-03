@@ -312,6 +312,19 @@ fn render_runtime_summary(frame: &mut Frame, area: Rect, app: &App) {
                 app.settings.auth.tag_style.as_str(),
                 app.settings.auth.registration_mode.as_str(),
             )),
+            Span::styled("  │  Media: ", Style::default().fg(theme::TEXT_MUTED)),
+            Span::styled(
+                if app.settings.media.uploads_enabled {
+                    "uploads on"
+                } else {
+                    "minimalist (off)"
+                },
+                Style::default().fg(if app.settings.media.uploads_enabled {
+                    theme::OK
+                } else {
+                    theme::WARN
+                }),
+            ),
         ]),
     ];
 

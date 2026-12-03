@@ -142,6 +142,20 @@ pub struct RuntimeCommunitySettings {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct RuntimeMediaSettings {
+    pub uploads_enabled: bool,
+}
+
+impl Default for RuntimeMediaSettings {
+    fn default() -> Self {
+        Self {
+            uploads_enabled: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RuntimeBrandingSettings {
     pub name: String,
     pub description: Option<String>,
@@ -182,6 +196,7 @@ pub struct RuntimeSettings {
     pub auth: RuntimeAuthSettings,
     pub discovery: RuntimeDiscoverySettings,
     pub community: RuntimeCommunitySettings,
+    pub media: RuntimeMediaSettings,
     pub branding: RuntimeBrandingSettings,
 }
 
@@ -268,6 +283,10 @@ impl RuntimeSettings {
                 "community.premium_everyone",
                 Some(self.community.premium_everyone.to_string()),
             ),
+            (
+                "media.uploads_enabled",
+                Some(self.media.uploads_enabled.to_string()),
+            ),
             ("branding.name", Some(self.branding.name.clone())),
             ("branding.description", self.branding.description.clone()),
             ("branding.image", self.branding.image.clone()),
@@ -335,6 +354,11 @@ impl RuntimeSettings {
                 "community.premium_everyone" => {
                     if let Some(b) = val.and_then(parse_bool_str) {
                         s.community.premium_everyone = b;
+                    }
+                }
+                "media.uploads_enabled" => {
+                    if let Some(b) = val.and_then(parse_bool_str) {
+                        s.media.uploads_enabled = b;
                     }
                 }
                 "branding.name" => {
@@ -437,6 +461,7 @@ mod tests {
             GuildCreationPolicy::Staff
         );
         assert!(!s.community.premium_everyone);
+        assert!(s.media.uploads_enabled);
 
         s.branding.name = "   ".to_string();
         s.branding.country_code = "invalid".to_string();
@@ -461,6 +486,7 @@ mod tests {
         orig.discovery.auto_approve = false;
         orig.community.guild_creation_policy = GuildCreationPolicy::Everyone;
         orig.community.premium_everyone = true;
+        orig.media.uploads_enabled = false;
         orig.branding.name = "Test Instance".to_string();
         orig.branding.description = Some("Hello".to_string());
         orig.branding.color = Some("#112233".to_string());

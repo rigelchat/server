@@ -5,17 +5,25 @@ pub enum SettingCategory {
     Auth,
     Discovery,
     Community,
+    Media,
     Branding,
 }
 
 impl SettingCategory {
-    pub const ALL: [Self; 4] = [Self::Auth, Self::Discovery, Self::Community, Self::Branding];
+    pub const ALL: [Self; 5] = [
+        Self::Auth,
+        Self::Discovery,
+        Self::Community,
+        Self::Media,
+        Self::Branding,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Auth => "Authentication",
             Self::Discovery => "Discovery",
             Self::Community => "Community",
+            Self::Media => "Media",
             Self::Branding => "Branding & Legal",
         }
     }
@@ -93,6 +101,13 @@ pub const SETTINGS_CATALOG: &[SettingSpec] = &[
         category: SettingCategory::Community,
         label: "Premium Perks For Everyone",
         description: "Grant all users and communities full premium perks globally (false allows targeted grants).",
+        kind: SettingKind::Bool,
+    },
+    SettingSpec {
+        key: "media.uploads_enabled",
+        category: SettingCategory::Media,
+        label: "Media Uploads",
+        description: "Allow uploading avatars, banners, guild icons, and custom emojis (false = minimalist mode; keeps existing media).",
         kind: SettingKind::Bool,
     },
     SettingSpec {

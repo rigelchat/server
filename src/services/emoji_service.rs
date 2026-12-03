@@ -283,6 +283,7 @@ pub async fn create_emoji(
 ) -> Result<GuildEmoji, AppError> {
     validate_snowflake("guild_id", guild_id).map_err(|_| AppError::unknown_guild())?;
     require_create_emoji_permission(state, guild_id, user_id).await?;
+    media_service::ensure_uploads_enabled(state.settings().media.uploads_enabled, "image")?;
 
     let name = validate_emoji_name(&payload.name)?;
     let decoded =
@@ -336,6 +337,7 @@ pub async fn bulk_create_emojis(
         ));
     }
     require_create_emoji_permission(state, guild_id, user_id).await?;
+    media_service::ensure_uploads_enabled(state.settings().media.uploads_enabled, "emojis")?;
 
     let mut success = Vec::new();
     let mut failed = Vec::new();
@@ -422,6 +424,7 @@ pub async fn clone_emoji(
     validate_snowflake("guild_id", guild_id).map_err(|_| AppError::unknown_guild())?;
     validate_snowflake("source_emoji_id", &payload.source_emoji_id)?;
     require_create_emoji_permission(state, guild_id, user_id).await?;
+    media_service::ensure_uploads_enabled(state.settings().media.uploads_enabled, "emoji_id")?;
 
     let src = load_accessible_emoji_source(state, &payload.source_emoji_id, user_id).await?;
     let new_emoji_id = DISCORD_SNOWFLAKE.generate(None).to_string();

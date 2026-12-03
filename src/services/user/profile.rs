@@ -245,6 +245,17 @@ pub async fn update_user(
     .ok_or_else(AppError::unknown_user)?;
     let pre_entitlement = UserEntitlement::resolve(&settings, pre.bot, pre.premium_flags);
 
+    media_service::ensure_patch_upload_allowed(
+        settings.media.uploads_enabled,
+        "avatar",
+        &payload.avatar,
+    )?;
+    media_service::ensure_patch_upload_allowed(
+        settings.media.uploads_enabled,
+        "banner",
+        &payload.banner,
+    )?;
+
     let validated_username = if let Some(raw_username) = &payload.username {
         let username = raw_username.trim();
         auth_service::validate_username(username)?;
@@ -458,7 +469,8 @@ pub async fn update_user(
             .await?;
 
             if taken_by_other.is_some() {
-                if validated_discriminator.is_none() && settings.auth.tag_style == TagStyle::Random
+                if validated_discriminator.is_none()
+                    && settings.auth.tag_style == TagStyle::Random
                 {
                     let rolled = auth_service::allocate_random_discriminator(&mut tx, username)
                         .await?

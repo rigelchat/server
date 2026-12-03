@@ -55,6 +55,13 @@ pub async fn create_guild(
     reject_control_chars("name", name)?;
 
     let settings = state.settings();
+    if payload
+        .icon
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        media_service::ensure_uploads_enabled(settings.media.uploads_enabled, "icon")?;
+    }
     let media_dir = &state.config.media_dir;
     let guild_id = DISCORD_SNOWFLAKE.generate(None).to_string();
     let base_features = effective_guild_features(false, 0, settings.community.premium_everyone);
@@ -463,6 +470,16 @@ pub async fn update_guild(
     };
 
     let settings = state.settings();
+    media_service::ensure_patch_upload_allowed(
+        settings.media.uploads_enabled,
+        "icon",
+        &payload.icon,
+    )?;
+    media_service::ensure_patch_upload_allowed(
+        settings.media.uploads_enabled,
+        "banner",
+        &payload.banner,
+    )?;
     let icon_patch = MediaPatch::parse("icon", &payload.icon, MediaUploadKind::GuildIcon).await?;
     let banner_patch =
         MediaPatch::parse("banner", &payload.banner, MediaUploadKind::GuildBanner).await?;
