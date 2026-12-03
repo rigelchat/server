@@ -17,7 +17,7 @@ use crate::constants::user::{DEFAULT_DISCRIMINATOR, DEFAULT_THEME, VALID_THEMES}
 use crate::error::{AppError, ValidationCode};
 use crate::models::rest::auth::{LoginRequest, LoginResponse, RegisterRequest};
 use crate::models::user::{PartialUser, UserRow};
-use crate::settings::{LoginMode, RegistrationMode};
+use crate::settings::{LoginMode, RegistrationMode, TagStyle};
 use crate::utils::validation::{is_valid_email, reject_control_chars};
 use crate::utils::{snowflake::DISCORD_SNOWFLAKE, token};
 
@@ -52,21 +52,66 @@ async fn acquire_argon2_permit() -> Result<OwnedSemaphorePermit, AppError> {
     }
 }
 
-fn normalize_login_identifier(raw: &str, login_mode: LoginMode) -> String {
+fn parse_login_identifier(raw: &str, login_mode: LoginMode) -> (String, Option<String>) {
     let trimmed = raw.trim();
     if let Some((name, tag)) = trimmed.rsplit_once('#')
         && !name.is_empty()
-        && tag.chars().all(|c| c.is_ascii_digit())
+        && (1..=4).contains(&tag.len())
+        && tag.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(num) = tag.parse::<u16>()
+        && num <= 9999
     {
-        return name.to_string();
+        return (name.to_string(), Some(format!("{num:04}")));
     }
     if login_mode == LoginMode::Username
         && let Some((local, _host)) = trimmed.split_once('@')
         && !local.is_empty()
     {
-        return local.to_string();
+        return (local.to_string(), None);
     }
-    trimmed.to_string()
+    (trimmed.to_string(), None)
+}
+
+/// Pick an unused 4-digit discriminator (`"0001".."=9999"`) for `username` inside `tx`.
+pub(crate) async fn allocate_random_discriminator(
+    tx: &mut sqlx::MySqlConnection,
+    username: &str,
+) -> Result<Option<String>, AppError> {
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT discriminator FROM users WHERE username = ?")
+        .bind(username)
+        .fetch_all(&mut *tx)
+        .await?;
+
+    let mut used = [false; 10_000];
+    let mut non_zero_taken = 0usize;
+    for (disc,) in rows {
+        if let Ok(num) = disc.parse::<usize>()
+            && (1..=9999).contains(&num)
+            && !used[num]
+        {
+            used[num] = true;
+            non_zero_taken += 1;
+        }
+    }
+    if non_zero_taken >= 9999 {
+        return Ok(None);
+    }
+
+    let bytes = Uuid::new_v4();
+    let seed = u32::from_le_bytes([
+        bytes.as_bytes()[0],
+        bytes.as_bytes()[1],
+        bytes.as_bytes()[2],
+        bytes.as_bytes()[3],
+    ]) as usize;
+    let start = (seed % 9999) + 1;
+    for offset in 0..9999 {
+        let candidate = ((start - 1 + offset) % 9999) + 1;
+        if !used[candidate] {
+            return Ok(Some(format!("{candidate:04}")));
+        }
+    }
+    Ok(None)
 }
 
 pub fn validate_password(password: &str) -> Result<(), AppError> {
@@ -262,14 +307,30 @@ pub async fn is_session_active_fresh(
 pub async fn is_username_available(state: &AppState, username: &str) -> Result<bool, AppError> {
     let trimmed = username.trim();
     validate_username(trimmed)?;
+    let settings = state.settings();
 
-    let existing: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM users WHERE username = ? LIMIT 1")
+    match settings.auth.tag_style {
+        TagStyle::None => {
+            let existing: Option<(String,)> = sqlx::query_as(
+                "SELECT id FROM users WHERE username = ? AND discriminator = ? LIMIT 1",
+            )
             .bind(trimmed)
+            .bind(DEFAULT_DISCRIMINATOR)
             .fetch_optional(&state.db)
             .await?;
-
-    Ok(existing.is_none())
+            Ok(existing.is_none())
+        }
+        TagStyle::Random => {
+            let taken_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM users WHERE username = ? AND discriminator != ?",
+            )
+            .bind(trimmed)
+            .bind(DEFAULT_DISCRIMINATOR)
+            .fetch_one(&state.db)
+            .await?;
+            Ok(taken_count < 9999)
+        }
+    }
 }
 
 pub async fn logout(state: &AppState, user_id: &str, session_id: &str) -> Result<(), AppError> {
@@ -303,29 +364,60 @@ pub async fn login(state: &AppState, payload: LoginRequest) -> Result<LoginRespo
         )
     })?;
     let settings = state.settings();
-    let normalized = normalize_login_identifier(raw_identifier, settings.auth.login_mode);
+    let (normalized, explicit_tag) =
+        parse_login_identifier(raw_identifier, settings.auth.login_mode);
 
-    let user = match settings.auth.login_mode {
-        LoginMode::Email => {
-            sqlx::query_as::<_, UserRow>(&format!(
-                "SELECT {} FROM users WHERE email = ? OR username = ? ORDER BY (email = ?) DESC LIMIT 1",
-                UserRow::SELECT_COLS
-            ))
-            .bind(raw_identifier)
-            .bind(&normalized)
-            .bind(raw_identifier)
-            .fetch_optional(&state.db)
-            .await?
-        }
-        LoginMode::Username => {
-            sqlx::query_as::<_, UserRow>(&format!(
-                "SELECT {} FROM users WHERE username = ? OR username = ? LIMIT 1",
-                UserRow::SELECT_COLS
-            ))
-            .bind(raw_identifier)
-            .bind(&normalized)
-            .fetch_optional(&state.db)
-            .await?
+    let user = if let Some(ref tag) = explicit_tag {
+        sqlx::query_as::<_, UserRow>(&format!(
+            "SELECT {} FROM users WHERE username = ? AND discriminator = ? LIMIT 1",
+            UserRow::SELECT_COLS
+        ))
+        .bind(&normalized)
+        .bind(tag)
+        .fetch_optional(&state.db)
+        .await?
+    } else {
+        match settings.auth.login_mode {
+            LoginMode::Email => {
+                let by_email = sqlx::query_as::<_, UserRow>(&format!(
+                    "SELECT {} FROM users WHERE email = ? LIMIT 1",
+                    UserRow::SELECT_COLS
+                ))
+                .bind(raw_identifier)
+                .fetch_optional(&state.db)
+                .await?;
+                if by_email.is_some() {
+                    by_email
+                } else {
+                    let rows = sqlx::query_as::<_, UserRow>(&format!(
+                        "SELECT {} FROM users WHERE username = ? LIMIT 2",
+                        UserRow::SELECT_COLS
+                    ))
+                    .bind(&normalized)
+                    .fetch_all(&state.db)
+                    .await?;
+                    if rows.len() == 1 {
+                        rows.into_iter().next()
+                    } else {
+                        None
+                    }
+                }
+            }
+            LoginMode::Username => {
+                let rows = sqlx::query_as::<_, UserRow>(&format!(
+                    "SELECT {} FROM users WHERE username = ? OR username = ? LIMIT 2",
+                    UserRow::SELECT_COLS
+                ))
+                .bind(raw_identifier)
+                .bind(&normalized)
+                .fetch_all(&state.db)
+                .await?;
+                if rows.len() == 1 {
+                    rows.into_iter().next()
+                } else {
+                    None
+                }
+            }
         }
     };
 
@@ -527,35 +619,74 @@ pub async fn register(
 
     let mut tx = state.db.begin().await?;
 
-    let existing: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM users WHERE username = ? LIMIT 1")
+    let mut discriminator = match settings.auth.tag_style {
+        TagStyle::None => {
+            let existing: Option<(String,)> = sqlx::query_as(
+                "SELECT id FROM users WHERE username = ? AND discriminator = ? LIMIT 1",
+            )
             .bind(&username)
+            .bind(DEFAULT_DISCRIMINATOR)
             .fetch_optional(&mut *tx)
             .await?;
 
-    if existing.is_some() {
-        if has_explicit_username {
-            return Err(AppError::validation(
-                "username",
-                ValidationCode::UsernameAlreadyTaken,
-                "This username is already taken.",
-            ));
-        }
-        let base: String = username.chars().take(27).collect();
-        for _ in 0..5 {
-            let suffix = &Uuid::new_v4().simple().to_string()[..4];
-            let candidate = format!("{base}_{suffix}");
-            let taken: Option<(String,)> =
-                sqlx::query_as("SELECT id FROM users WHERE username = ? LIMIT 1")
+            if existing.is_some() {
+                if has_explicit_username {
+                    return Err(AppError::validation(
+                        "username",
+                        ValidationCode::UsernameAlreadyTaken,
+                        "This username is already taken.",
+                    ));
+                }
+                let base: String = username.chars().take(27).collect();
+                for _ in 0..5 {
+                    let suffix = &Uuid::new_v4().simple().to_string()[..4];
+                    let candidate = format!("{base}_{suffix}");
+                    let taken: Option<(String,)> = sqlx::query_as(
+                        "SELECT id FROM users WHERE username = ? AND discriminator = ? LIMIT 1",
+                    )
                     .bind(&candidate)
+                    .bind(DEFAULT_DISCRIMINATOR)
                     .fetch_optional(&mut *tx)
                     .await?;
-            username = candidate;
-            if taken.is_none() {
-                break;
+                    username = candidate;
+                    if taken.is_none() {
+                        break;
+                    }
+                }
+            }
+            DEFAULT_DISCRIMINATOR.to_string()
+        }
+        TagStyle::Random => {
+            if let Some(disc) = allocate_random_discriminator(&mut tx, &username).await? {
+                disc
+            } else if has_explicit_username {
+                return Err(AppError::validation(
+                    "username",
+                    ValidationCode::TooManyUsersWithUsername,
+                    "Too many users have this username. Please try another.",
+                ));
+            } else {
+                let base: String = username.chars().take(27).collect();
+                let mut assigned = None;
+                for _ in 0..5 {
+                    let suffix = &Uuid::new_v4().simple().to_string()[..4];
+                    let candidate = format!("{base}_{suffix}");
+                    if let Some(disc) = allocate_random_discriminator(&mut tx, &candidate).await? {
+                        username = candidate;
+                        assigned = Some(disc);
+                        break;
+                    }
+                }
+                assigned.ok_or_else(|| {
+                    AppError::validation(
+                        "username",
+                        ValidationCode::TooManyUsersWithUsername,
+                        "Too many users have this username. Please try another.",
+                    )
+                })?
             }
         }
-    }
+    };
 
     let any_human: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM users WHERE bot = FALSE LIMIT 1")
         .fetch_optional(&mut *tx)
@@ -595,9 +726,13 @@ pub async fn register(
 
     let user_id = DISCORD_SNOWFLAKE.generate(None).to_string();
     let created_at = Utc::now().timestamp_millis() as u64;
-    let discriminator = DEFAULT_DISCRIMINATOR.to_string();
 
-    let max_insert_attempts = if has_explicit_username { 1 } else { 4 };
+    let max_insert_attempts = if has_explicit_username && settings.auth.tag_style == TagStyle::None
+    {
+        1
+    } else {
+        4
+    };
     let base_for_retry: String = username.chars().take(27).collect();
     for attempt in 0..max_insert_attempts {
         let insert_res = sqlx::query(
@@ -632,15 +767,32 @@ pub async fn register(
                             "Email is already in use.",
                         ));
                     }
-                    if !has_explicit_username && attempt + 1 < max_insert_attempts {
-                        let suffix = &Uuid::new_v4().simple().to_string()[..4];
-                        username = format!("{base_for_retry}_{suffix}");
-                        continue;
+                    if attempt + 1 < max_insert_attempts {
+                        if settings.auth.tag_style == TagStyle::Random
+                            && let Some(next_disc) =
+                                allocate_random_discriminator(&mut tx, &username).await?
+                        {
+                            discriminator = next_disc;
+                            continue;
+                        }
+                        if !has_explicit_username {
+                            let suffix = &Uuid::new_v4().simple().to_string()[..4];
+                            username = format!("{base_for_retry}_{suffix}");
+                            continue;
+                        }
                     }
                     return Err(AppError::validation(
                         "username",
-                        ValidationCode::UsernameAlreadyTaken,
-                        "This username is already taken.",
+                        if settings.auth.tag_style == TagStyle::Random {
+                            ValidationCode::TooManyUsersWithUsername
+                        } else {
+                            ValidationCode::UsernameAlreadyTaken
+                        },
+                        if settings.auth.tag_style == TagStyle::Random {
+                            "Too many users have this username. Please try another."
+                        } else {
+                            "This username is already taken."
+                        },
                     ));
                 }
                 return Err(err.into());
@@ -720,18 +872,22 @@ mod tests {
     }
 
     #[test]
-    fn normalize_login_identifier_respects_mode() {
+    fn parse_login_identifier_respects_mode_and_tag() {
         assert_eq!(
-            normalize_login_identifier("alice#0000", LoginMode::Username),
-            "alice"
+            parse_login_identifier("alice#0000", LoginMode::Username),
+            ("alice".to_string(), Some("0000".to_string()))
         );
         assert_eq!(
-            normalize_login_identifier("alice@inst.local", LoginMode::Username),
-            "alice"
+            parse_login_identifier("alice#7", LoginMode::Username),
+            ("alice".to_string(), Some("0007".to_string()))
         );
         assert_eq!(
-            normalize_login_identifier("alice@example.com", LoginMode::Email),
-            "alice@example.com"
+            parse_login_identifier("alice@inst.local", LoginMode::Username),
+            ("alice".to_string(), None)
+        );
+        assert_eq!(
+            parse_login_identifier("alice@example.com", LoginMode::Email),
+            ("alice@example.com".to_string(), None)
         );
     }
 

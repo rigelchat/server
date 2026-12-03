@@ -17,7 +17,7 @@ use crate::constants::limits::{
 };
 use crate::models::rest::well_known::fluxer;
 use crate::services::entitlement_service::{DEFAULT_PREMIUM_PRODUCT_NAME, TRAIT_PREMIUM};
-use crate::settings::{GuildCreationPolicy, LoginMode, RegistrationMode};
+use crate::settings::{GuildCreationPolicy, LoginMode, RegistrationMode, TagStyle};
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/", get(get_config))
@@ -32,7 +32,10 @@ async fn get_config(State(state): State<AppState>) -> Json<fluxer::InstanceRespo
         LoginMode::Email => fluxer::AccountIdentity::Email,
     };
 
-    let tag_style = fluxer::TagStyle::None;
+    let tag_style = match settings.auth.tag_style {
+        TagStyle::None => fluxer::TagStyle::None,
+        TagStyle::Random => fluxer::TagStyle::Random,
+    };
 
     let email_delivery_state = match settings.auth.login_mode {
         LoginMode::Username => fluxer::EmailDeliveryState::OffUsernameMode,
@@ -44,7 +47,7 @@ async fn get_config(State(state): State<AppState>) -> Json<fluxer::InstanceRespo
         RegistrationMode::Closed => fluxer::RegistrationModes::Closed,
     };
 
-    let limits = build_limits(settings.community.premium_everyone);
+    let limits = build_limits(settings.community.premium_everyone, settings.auth.tag_style);
 
     Json(fluxer::InstanceResponse {
         codename: None,
@@ -178,8 +181,10 @@ async fn get_config(State(state): State<AppState>) -> Json<fluxer::InstanceRespo
     })
 }
 
-/// Build Fluxer v2 client limit rules according to `community.premium_everyone`.
-pub fn build_limits(premium_everyone: bool) -> fluxer::Limits {
+/// Build Fluxer v2 client limit rules according to premium and tag style settings.
+pub fn build_limits(premium_everyone: bool, tag_style: TagStyle) -> fluxer::Limits {
+    let custom_disc_allowed = i64::from(tag_style == TagStyle::Random);
+    let tag_suffix = tag_style.as_str();
     let mut default_overrides = BTreeMap::new();
     default_overrides.insert("max_bio_length".to_string(), MAX_BIO_LENGTH as i64);
     default_overrides.insert(
@@ -217,7 +222,10 @@ pub fn build_limits(premium_everyone: bool) -> fluxer::Limits {
         );
         default_overrides.insert("feature_animated_avatar".to_string(), 1);
         default_overrides.insert("feature_animated_banner".to_string(), 1);
-        default_overrides.insert("feature_custom_discriminator".to_string(), 0);
+        default_overrides.insert(
+            "feature_custom_discriminator".to_string(),
+            custom_disc_allowed,
+        );
         default_overrides.insert(
             "max_guild_emojis".to_string(),
             MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED,
@@ -242,7 +250,7 @@ pub fn build_limits(premium_everyone: bool) -> fluxer::Limits {
                 },
                 very_large_rule,
             ],
-            defaults_hash: "everyone".to_string(),
+            defaults_hash: format!("everyone_{tag_suffix}"),
         };
     }
 
@@ -277,7 +285,10 @@ pub fn build_limits(premium_everyone: bool) -> fluxer::Limits {
     );
     premium_overrides.insert("feature_animated_avatar".to_string(), 1);
     premium_overrides.insert("feature_animated_banner".to_string(), 1);
-    premium_overrides.insert("feature_custom_discriminator".to_string(), 0);
+    premium_overrides.insert(
+        "feature_custom_discriminator".to_string(),
+        custom_disc_allowed,
+    );
 
     let more_emoji_total = MAX_GUILD_EMOJIS_STATIC_MORE + MAX_GUILD_EMOJIS_ANIMATED_MORE;
     let mut more_emoji_overrides = BTreeMap::new();
@@ -345,7 +356,7 @@ pub fn build_limits(premium_everyone: bool) -> fluxer::Limits {
             },
             very_large_rule,
         ],
-        defaults_hash: "targeted".to_string(),
+        defaults_hash: format!("targeted_{tag_suffix}"),
     }
 }
 
@@ -355,11 +366,15 @@ mod tests {
 
     #[test]
     fn well_known_limits_switch_between_targeted_and_global() {
-        let targeted = build_limits(false);
+        let targeted = build_limits(false, TagStyle::None);
         assert_eq!(targeted.trait_definitions, vec!["premium"]);
         assert_eq!(targeted.rules[0].id, "default");
         assert_eq!(targeted.rules[0].overrides["feature_animated_avatar"], 0);
         assert_eq!(targeted.rules[0].overrides["feature_animated_banner"], 0);
+        assert_eq!(
+            targeted.rules[0].overrides["feature_custom_discriminator"],
+            0
+        );
         assert_eq!(targeted.rules[0].overrides["max_message_length"], 2000);
         assert_eq!(targeted.rules[1].id, "premium");
         assert_eq!(
@@ -371,17 +386,26 @@ mod tests {
         );
         assert_eq!(targeted.rules[1].overrides["feature_animated_avatar"], 1);
         assert_eq!(targeted.rules[1].overrides["max_message_length"], 4000);
-
         assert_eq!(
             targeted.rules[1].overrides["feature_custom_discriminator"],
             0
         );
 
-        let global = build_limits(true);
+        let random_tags = build_limits(false, TagStyle::Random);
+        assert_eq!(
+            random_tags.rules[0].overrides["feature_custom_discriminator"],
+            0
+        );
+        assert_eq!(
+            random_tags.rules[1].overrides["feature_custom_discriminator"],
+            1
+        );
+
+        let global = build_limits(true, TagStyle::Random);
         assert!(global.trait_definitions.is_empty());
         assert_eq!(global.rules[0].overrides["feature_animated_avatar"], 1);
         assert_eq!(global.rules[0].overrides["feature_animated_banner"], 1);
-        assert_eq!(global.rules[0].overrides["feature_custom_discriminator"], 0);
+        assert_eq!(global.rules[0].overrides["feature_custom_discriminator"], 1);
         assert_eq!(global.rules[0].overrides["max_message_length"], 4000);
         assert_eq!(global.rules[0].overrides["max_guilds"], 200);
         assert_eq!(

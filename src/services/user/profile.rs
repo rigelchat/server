@@ -27,6 +27,7 @@ use crate::services::entitlement_service::{
 use crate::services::media_service::{
     self, MediaPatch, MediaStorageTarget, MediaUploadKind, strip_animation_prefix,
 };
+use crate::settings::TagStyle;
 use crate::utils::snowflake::validate_snowflake;
 use crate::utils::validation::{
     normalize_optional_text, reject_control_chars, reject_multiline_control_chars,
@@ -42,6 +43,7 @@ struct MutualGuildRow {
 #[derive(FromRow)]
 struct UserUpdateStateRow {
     bot: bool,
+    username: String,
     discriminator: String,
     avatar: Option<String>,
     banner: Option<String>,
@@ -49,16 +51,56 @@ struct UserUpdateStateRow {
     hidden_profile_badges: Option<String>,
 }
 
-fn validate_discriminator(field: &'static str, raw: &str) -> Result<String, AppError> {
+fn validate_discriminator_change(
+    tag_style: TagStyle,
+    custom_discriminator_unlocked: bool,
+    current: &str,
+    candidate: &str,
+) -> Result<(), AppError> {
+    if candidate == current {
+        return Ok(());
+    }
+    if tag_style == TagStyle::None {
+        return Err(AppError::validation(
+            "discriminator",
+            ValidationCode::DiscriminatorNotSupportedOnInstance,
+            "Discriminators cannot be changed when tag style is 'none'.",
+        ));
+    }
+    if candidate == DEFAULT_DISCRIMINATOR {
+        return Err(AppError::validation(
+            "discriminator",
+            ValidationCode::InvalidFormat,
+            "Discriminator must be between 0001 and 9999.",
+        ));
+    }
+    if !custom_discriminator_unlocked {
+        return Err(AppError::validation(
+            "discriminator",
+            ValidationCode::CustomDiscriminatorRequiresPremium,
+            "Custom discriminators require premium.",
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_discriminator_input(field: &'static str, raw: &str) -> Result<String, AppError> {
     let trimmed = raw.trim();
-    if trimmed.len() != 4 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+    if trimmed.is_empty() || trimmed.len() > 4 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return Err(AppError::validation(
             field,
             ValidationCode::InvalidFormat,
-            "Discriminator must be exactly 4 digits (0000-9999).",
+            "Discriminator must be a number between 0000 and 9999.",
         ));
     }
-    Ok(trimmed.to_string())
+    let num: u16 = trimmed.parse().map_err(|_| {
+        AppError::validation(
+            field,
+            ValidationCode::InvalidFormat,
+            "Discriminator must be a number between 0000 and 9999.",
+        )
+    })?;
+    Ok(format!("{num:04}"))
 }
 
 pub async fn get_current_user(state: &AppState, user_id: &str) -> Result<CurrentUser, AppError> {
@@ -108,16 +150,30 @@ pub async fn check_tag(
 ) -> Result<CheckTagResponse, AppError> {
     let username = query.username.trim();
     auth_service::validate_username(username)?;
-    if let Some(ref disc) = query.discriminator {
-        validate_discriminator("discriminator", disc)?;
-    }
+    let settings = state.settings();
 
-    let existing: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM users WHERE username = ? AND id != ? LIMIT 1")
-            .bind(username)
+    let target_discriminator = match query.discriminator {
+        Some(ref disc) => normalize_discriminator_input("discriminator", disc)?,
+        None => match settings.auth.tag_style {
+            TagStyle::None => DEFAULT_DISCRIMINATOR.to_string(),
+            TagStyle::Random => sqlx::query_scalar::<_, String>(
+                "SELECT discriminator FROM users WHERE id = ? LIMIT 1",
+            )
             .bind(viewer_id)
             .fetch_optional(&state.db)
-            .await?;
+            .await?
+            .unwrap_or_else(|| DEFAULT_DISCRIMINATOR.to_string()),
+        },
+    };
+
+    let existing: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM users WHERE username = ? AND discriminator = ? AND id != ? LIMIT 1",
+    )
+    .bind(username)
+    .bind(&target_discriminator)
+    .bind(viewer_id)
+    .fetch_optional(&state.db)
+    .await?;
 
     Ok(CheckTagResponse {
         taken: existing.is_some(),
@@ -181,7 +237,7 @@ pub async fn update_user(
     let settings = state.settings();
 
     let pre = sqlx::query_as::<_, UserUpdateStateRow>(
-        "SELECT bot, discriminator, avatar, banner, premium_flags, hidden_profile_badges FROM users WHERE id = ? LIMIT 1",
+        "SELECT bot, username, discriminator, avatar, banner, premium_flags, hidden_profile_badges FROM users WHERE id = ? LIMIT 1",
     )
     .bind(user_id)
     .fetch_optional(&state.db)
@@ -198,14 +254,13 @@ pub async fn update_user(
     };
 
     let validated_discriminator = if let Some(raw_disc) = &payload.discriminator {
-        let disc = validate_discriminator("discriminator", raw_disc)?;
-        if disc != pre.discriminator && disc != DEFAULT_DISCRIMINATOR {
-            return Err(AppError::validation(
-                "discriminator",
-                ValidationCode::DiscriminatorNotSupportedOnInstance,
-                "Discriminators cannot be changed on this instance.",
-            ));
-        }
+        let disc = normalize_discriminator_input("discriminator", raw_disc)?;
+        validate_discriminator_change(
+            settings.auth.tag_style,
+            pre_entitlement.custom_discriminator,
+            &pre.discriminator,
+            &disc,
+        )?;
         Some(disc)
     } else {
         None
@@ -326,7 +381,7 @@ pub async fn update_user(
         let mut tx = state.db.begin().await?;
 
         let current = sqlx::query_as::<_, UserUpdateStateRow>(
-            "SELECT bot, discriminator, avatar, banner, premium_flags, hidden_profile_badges FROM users WHERE id = ? FOR UPDATE",
+            "SELECT bot, username, discriminator, avatar, banner, premium_flags, hidden_profile_badges FROM users WHERE id = ? FOR UPDATE",
         )
         .bind(user_id)
         .fetch_optional(&mut *tx)
@@ -357,35 +412,81 @@ pub async fn update_user(
         let mut user_sep = user_query.separated(", ");
         let mut has_user_updates = false;
 
+        let target_username = validated_username
+            .as_deref()
+            .unwrap_or(current.username.as_str());
+        let mut next_discriminator: Option<String> = None;
+
+        if let Some(ref disc) = validated_discriminator
+            && disc != &current.discriminator
+        {
+            validate_discriminator_change(
+                settings.auth.tag_style,
+                tx_entitlement.custom_discriminator,
+                &current.discriminator,
+                disc,
+            )?;
+            let taken: Option<(String,)> = sqlx::query_as(
+                "SELECT id FROM users WHERE username = ? AND discriminator = ? AND id != ? LIMIT 1",
+            )
+            .bind(target_username)
+            .bind(disc)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if taken.is_some() {
+                return Err(AppError::validation(
+                    "discriminator",
+                    ValidationCode::UsernameAlreadyTaken,
+                    "This username and discriminator combination is already taken.",
+                ));
+            }
+            next_discriminator = Some(disc.clone());
+        }
+
         if let Some(ref username) = validated_username {
-            let taken_by_other: Option<(String,)> =
-                sqlx::query_as("SELECT id FROM users WHERE username = ? AND id != ? LIMIT 1")
-                    .bind(username)
-                    .bind(user_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
+            let check_disc = next_discriminator
+                .as_deref()
+                .unwrap_or(current.discriminator.as_str());
+            let taken_by_other: Option<(String,)> = sqlx::query_as(
+                "SELECT id FROM users WHERE username = ? AND discriminator = ? AND id != ? LIMIT 1",
+            )
+            .bind(username)
+            .bind(check_disc)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
 
             if taken_by_other.is_some() {
-                return Err(AppError::validation(
-                    "username",
-                    ValidationCode::UsernameAlreadyTaken,
-                    "This username is already taken.",
-                ));
+                if validated_discriminator.is_none() && settings.auth.tag_style == TagStyle::Random
+                {
+                    let rolled = auth_service::allocate_random_discriminator(&mut tx, username)
+                        .await?
+                        .ok_or_else(|| {
+                            AppError::validation(
+                                "username",
+                                ValidationCode::TooManyUsersWithUsername,
+                                "Too many users have this username. Please try another.",
+                            )
+                        })?;
+                    next_discriminator = Some(rolled);
+                } else {
+                    return Err(AppError::validation(
+                        "username",
+                        ValidationCode::UsernameAlreadyTaken,
+                        "This username is already taken.",
+                    ));
+                }
             }
             user_sep.push("username = ");
             user_sep.push_bind_unseparated(username);
             has_user_updates = true;
         }
 
-        if let Some(ref disc) = validated_discriminator
-            && disc != &current.discriminator
-            && disc != DEFAULT_DISCRIMINATOR
-        {
-            return Err(AppError::validation(
-                "discriminator",
-                ValidationCode::DiscriminatorNotSupportedOnInstance,
-                "Discriminators cannot be changed on this instance.",
-            ));
+        if let Some(ref next_disc) = next_discriminator {
+            user_sep.push("discriminator = ");
+            user_sep.push_bind_unseparated(next_disc.as_str());
+            has_user_updates = true;
         }
 
         let next_flags = apply_badge_flag_settings(
@@ -463,10 +564,15 @@ pub async fn update_user(
                 if let sqlx::Error::Database(db_err) = &err
                     && db_err.is_unique_violation()
                 {
+                    let field = if next_discriminator.is_some() && validated_username.is_none() {
+                        "discriminator"
+                    } else {
+                        "username"
+                    };
                     return Err(AppError::validation(
-                        "username",
+                        field,
                         ValidationCode::UsernameAlreadyTaken,
-                        "This username is already taken.",
+                        "This username and discriminator combination is already taken.",
                     ));
                 }
                 return Err(err.into());
@@ -854,4 +960,33 @@ pub async fn update_profile(
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_numeric_discriminator_inputs() {
+        assert_eq!(
+            normalize_discriminator_input("discriminator", "7").unwrap(),
+            "0007"
+        );
+        assert_eq!(
+            normalize_discriminator_input("discriminator", " 0042 ").unwrap(),
+            "0042"
+        );
+        assert!(normalize_discriminator_input("discriminator", "").is_err());
+        assert!(normalize_discriminator_input("discriminator", "10000").is_err());
+        assert!(normalize_discriminator_input("discriminator", "abcd").is_err());
+    }
+
+    #[test]
+    fn enforces_tag_style_and_entitlement_on_discriminator_change() {
+        assert!(validate_discriminator_change(TagStyle::None, false, "0000", "0000").is_ok());
+        assert!(validate_discriminator_change(TagStyle::None, true, "0000", "1337").is_err());
+        assert!(validate_discriminator_change(TagStyle::Random, false, "0042", "1337").is_err());
+        assert!(validate_discriminator_change(TagStyle::Random, true, "0042", "0000").is_err());
+        assert!(validate_discriminator_change(TagStyle::Random, true, "0042", "1337").is_ok());
+    }
 }

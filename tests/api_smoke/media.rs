@@ -5,7 +5,7 @@ use reqwest::StatusCode;
 use rigel_server::services::media_service::{
     self, MediaStorageTarget, MediaUploadKind, decode_and_validate_upload,
 };
-use rigel_server::settings::RegistrationMode;
+use rigel_server::settings::{RegistrationMode, TagStyle};
 use serde_json::Value;
 
 use crate::{spawn_test_server_with_config, test_config_with_media_dir, test_settings};
@@ -68,7 +68,7 @@ async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
     assert_eq!(json["features"]["stripe_enabled"], false);
     assert_eq!(json["features"]["account_identity"], "username");
     assert_eq!(json["features"]["tag_style"], "none");
-    assert_eq!(json["limits"]["defaultsHash"], "targeted");
+    assert_eq!(json["limits"]["defaultsHash"], "targeted_none");
     assert_eq!(
         json["limits"]["traitDefinitions"],
         serde_json::json!(["premium"])
@@ -128,7 +128,7 @@ async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
     assert_eq!(global_res.status(), StatusCode::OK);
     let global_json: Value = serde_json::from_slice(&global_res.bytes().await.unwrap()).unwrap();
     assert_eq!(global_json["features"]["premium_enabled"], false);
-    assert_eq!(global_json["limits"]["defaultsHash"], "everyone");
+    assert_eq!(global_json["limits"]["defaultsHash"], "everyone_none");
     assert_eq!(
         global_json["limits"]["traitDefinitions"],
         serde_json::json!([])
@@ -140,6 +140,24 @@ async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
     assert_eq!(global_defaults["max_message_length"], 4000);
     assert_eq!(global_defaults["max_guilds"], 200);
     assert_eq!(global_defaults["max_guild_emojis"], 999_999);
+
+    // 2b. Flip `auth.tag_style = random` with targeted perks -> custom discriminator gated by premium
+    let mut random_tags = test_settings(RegistrationMode::Open);
+    random_tags.auth.tag_style = TagStyle::Random;
+    store.replace(3, random_tags);
+
+    let tag_res = client
+        .get(format!("{base}/.well-known/fluxer"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tag_res.status(), StatusCode::OK);
+    let tag_json: Value = serde_json::from_slice(&tag_res.bytes().await.unwrap()).unwrap();
+    assert_eq!(tag_json["features"]["tag_style"], "random");
+    assert_eq!(tag_json["limits"]["defaultsHash"], "targeted_random");
+    let tag_rules = tag_json["limits"]["rules"].as_array().unwrap();
+    assert_eq!(tag_rules[0]["overrides"]["feature_custom_discriminator"], 0);
+    assert_eq!(tag_rules[1]["overrides"]["feature_custom_discriminator"], 1);
 
     // 3. Built-in static badge icons are served from /static/badges/
     for badge_name in ["staff", "premium"] {

@@ -47,6 +47,13 @@ pub const SETTINGS_CATALOG: &[SettingSpec] = &[
         kind: SettingKind::Enum(&["username", "email"]),
     },
     SettingSpec {
+        key: "auth.tag_style",
+        category: SettingCategory::Auth,
+        label: "Tag Style",
+        description: "Username discriminator style: 'none' (0000) or 'random' (4-digit tag).",
+        kind: SettingKind::Enum(&["none", "random"]),
+    },
+    SettingSpec {
         key: "auth.registration_mode",
         category: SettingCategory::Auth,
         label: "Registration Mode",

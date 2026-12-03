@@ -91,7 +91,7 @@ fn render_kpi_strip(frame: &mut Frame, area: Rect, app: &App) {
                 format!(
                     "Login: {} · Registration: {}",
                     app.settings.auth.login_mode.as_str(),
-                    app.settings.auth.registration_mode.as_str()
+                    app.settings.auth.registration_mode.as_str(),
                 ),
                 Style::default().fg(theme::TEXT_MUTED),
             )),
@@ -307,8 +307,9 @@ fn render_runtime_summary(frame: &mut Frame, area: Rect, app: &App) {
                 Style::default().fg(theme::TEXT_MUTED),
             ),
             Span::raw(format!(
-                "{} login / {} registration",
+                "{} / {} tags / {} registration",
                 app.settings.auth.login_mode.as_str(),
+                app.settings.auth.tag_style.as_str(),
                 app.settings.auth.registration_mode.as_str(),
             )),
         ]),

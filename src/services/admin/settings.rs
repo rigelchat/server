@@ -4,7 +4,7 @@ use crate::error::{AppError, ValidationCode};
 use crate::services::settings_service;
 use crate::settings::{
     GuildCreationPolicy, LoginMode, MAX_RUNTIME_DISCOVERY_MIN_MEMBERS, RegistrationMode,
-    RuntimeSettings, SettingsStore,
+    RuntimeSettings, SettingsStore, TagStyle,
 };
 use crate::utils::snowflake::validate_snowflake;
 use crate::utils::validation::{is_valid_email, reject_control_chars};
@@ -113,6 +113,23 @@ pub fn apply_setting_to_struct(
                         key,
                         ValidationCode::InvalidFormat,
                         "Expected 'username' or 'email'.",
+                    ));
+                }
+            };
+        }
+        "auth.tag_style" => {
+            settings.auth.tag_style = match raw_value
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("none") => TagStyle::None,
+                Some("random") => TagStyle::Random,
+                _ => {
+                    return Err(AppError::validation(
+                        key,
+                        ValidationCode::InvalidFormat,
+                        "Expected 'none' or 'random'.",
                     ));
                 }
             };

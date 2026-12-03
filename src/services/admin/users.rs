@@ -9,7 +9,7 @@ use crate::constants::limits::SESSION_TTL_MS;
 use crate::constants::user::DEFAULT_DISCRIMINATOR;
 use crate::error::{AppError, ValidationCode};
 use crate::services::auth_service;
-use crate::settings::{LoginMode, SettingsStore};
+use crate::settings::{LoginMode, SettingsStore, TagStyle};
 use crate::utils::snowflake::DISCORD_SNOWFLAKE;
 use crate::utils::validation::is_valid_email;
 
@@ -86,6 +86,7 @@ pub struct AdminUserItem {
     pub email: Option<String>,
     pub verified: bool,
     pub global_name: Option<String>,
+    pub discriminator: String,
     pub bot: bool,
     pub public_flags: u32,
     pub premium_flags: u32,
@@ -277,6 +278,8 @@ fn push_user_filters<'a>(
     if let (Some(pat), Some(raw)) = (pattern, exact) {
         qb.push(" AND (LOWER(u.username) LIKE ");
         qb.push_bind(pat);
+        qb.push(" ESCAPE '!' OR u.discriminator LIKE ");
+        qb.push_bind(pat);
         qb.push(" ESCAPE '!' OR LOWER(COALESCE(u.global_name, '')) LIKE ");
         qb.push_bind(pat);
         qb.push(" ESCAPE '!' OR LOWER(COALESCE(u.email, '')) LIKE ");
@@ -321,7 +324,7 @@ pub async fn list_users_page(
     let mut qb = QueryBuilder::<MySql>::new(
         r#"
         SELECT
-            u.id, u.username, u.email, u.verified, u.global_name,
+            u.id, u.username, u.email, u.verified, u.global_name, u.discriminator,
             u.bot, u.public_flags, u.premium_flags, u.premium_since, u.created_at,
             (SELECT COUNT(*) FROM user_sessions us WHERE us.user_id = u.id AND COALESCE(us.last_used_at, us.created_at) >= 
         "#,
@@ -489,49 +492,86 @@ pub async fn create_user(
     } else {
         0
     };
-    let discriminator = DEFAULT_DISCRIMINATOR;
-
     let user_id = DISCORD_SNOWFLAKE.generate(None).to_string();
     let created_at = Utc::now().timestamp_millis().max(0) as u64;
 
     let mut tx = db.begin().await?;
-    let insert_res = sqlx::query(
-        r#"
-        INSERT INTO users
-            (id, created_at, bot, public_flags, username, email, verified, password_hash, discriminator)
-        VALUES (?, ?, ?, ?, ?, ?, TRUE, ?, ?)
-        "#,
-    )
-    .bind(&user_id)
-    .bind(created_at)
-    .bind(is_bot)
-    .bind(public_flags)
-    .bind(username)
-    .bind(&email_to_store)
-    .bind(&password_hash)
-    .bind(discriminator)
-    .execute(&mut *tx)
-    .await;
+    let mut discriminator = match settings.auth.tag_style {
+        TagStyle::None => DEFAULT_DISCRIMINATOR.to_string(),
+        TagStyle::Random => auth_service::allocate_random_discriminator(&mut tx, username)
+            .await?
+            .ok_or_else(|| {
+                AppError::validation(
+                    "username",
+                    ValidationCode::TooManyUsersWithUsername,
+                    "Too many users have this username.",
+                )
+            })?,
+    };
 
-    if let Err(err) = insert_res {
-        if let sqlx::Error::Database(db_err) = &err
-            && db_err.is_unique_violation()
-        {
-            let msg = db_err.message();
-            if msg.contains("'email'") || msg.contains(".email'") {
-                return Err(AppError::validation(
-                    "email",
-                    ValidationCode::EmailAlreadyInUse,
-                    "Email is already in use.",
-                ));
+    let max_attempts = if settings.auth.tag_style == TagStyle::Random {
+        4
+    } else {
+        1
+    };
+    for attempt in 0..max_attempts {
+        let insert_res = sqlx::query(
+            r#"
+            INSERT INTO users
+                (id, created_at, bot, public_flags, username, email, verified, password_hash, discriminator)
+            VALUES (?, ?, ?, ?, ?, ?, TRUE, ?, ?)
+            "#,
+        )
+        .bind(&user_id)
+        .bind(created_at)
+        .bind(is_bot)
+        .bind(public_flags)
+        .bind(username)
+        .bind(&email_to_store)
+        .bind(&password_hash)
+        .bind(&discriminator)
+        .execute(&mut *tx)
+        .await;
+
+        match insert_res {
+            Ok(_) => break,
+            Err(err) => {
+                if let sqlx::Error::Database(db_err) = &err
+                    && db_err.is_unique_violation()
+                {
+                    let msg = db_err.message();
+                    if msg.contains("'email'") || msg.contains(".email'") {
+                        return Err(AppError::validation(
+                            "email",
+                            ValidationCode::EmailAlreadyInUse,
+                            "Email is already in use.",
+                        ));
+                    }
+                    if settings.auth.tag_style == TagStyle::Random
+                        && attempt + 1 < max_attempts
+                        && let Some(next_disc) =
+                            auth_service::allocate_random_discriminator(&mut tx, username).await?
+                    {
+                        discriminator = next_disc;
+                        continue;
+                    }
+                    return Err(AppError::validation(
+                        "username",
+                        if settings.auth.tag_style == TagStyle::Random {
+                            ValidationCode::TooManyUsersWithUsername
+                        } else {
+                            ValidationCode::UsernameAlreadyTaken
+                        },
+                        if settings.auth.tag_style == TagStyle::Random {
+                            "Too many users have this username."
+                        } else {
+                            "This username is already taken."
+                        },
+                    ));
+                }
+                return Err(err.into());
             }
-            return Err(AppError::validation(
-                "username",
-                ValidationCode::UsernameAlreadyTaken,
-                "This username is already taken.",
-            ));
         }
-        return Err(err.into());
     }
 
     sqlx::query("INSERT INTO user_settings (id) VALUES (?)")
@@ -803,6 +843,7 @@ mod tests {
             email: None,
             verified: true,
             global_name: None,
+            discriminator: "0001".into(),
             bot: false,
             public_flags: 0,
             premium_flags: 0,

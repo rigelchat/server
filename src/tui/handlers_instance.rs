@@ -1115,6 +1115,7 @@ mod tests {
             auth: RuntimeAuthSettings {
                 registration_mode: RegistrationMode::Closed,
                 login_mode: LoginMode::Username,
+                ..Default::default()
             },
             ..Default::default()
         };

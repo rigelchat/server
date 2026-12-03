@@ -251,7 +251,7 @@ impl CurrentUser {
             premium_badge_hidden,
             premium_badge_sequence_hidden: false,
             premium_badge_timestamp_hidden: pflags.contains(PremiumFlags::BADGE_TIMESTAMP_HIDDEN),
-            premium_discriminator: false,
+            premium_discriminator: ent.custom_discriminator,
             premium_enabled_override: pflags.contains(PremiumFlags::ENABLED_OVERRIDE),
             premium_perks_disabled: pflags.contains(PremiumFlags::PERKS_DISABLED),
             premium_purchase_disabled: true,

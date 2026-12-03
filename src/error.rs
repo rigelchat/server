@@ -150,6 +150,7 @@ pub enum ValidationCode {
     UsernameReservedValue,
     UsernameCannotContainReservedTerms,
     UsernameAlreadyTaken,
+    TooManyUsersWithUsername,
     GlobalNameLengthInvalid,
     PasswordLengthInvalid,
     EmailIsRequired,
@@ -196,6 +197,7 @@ pub enum ValidationCode {
     AnimatedAvatarsRequirePremium,
     BannersRequirePremium,
     DiscriminatorNotSupportedOnInstance,
+    CustomDiscriminatorRequiresPremium,
     GuildBannerRequiresFeature,
     AnimatedGuildBannerRequiresFeature,
 }
@@ -209,6 +211,7 @@ impl ValidationCode {
             Self::UsernameReservedValue => "USERNAME_RESERVED_VALUE",
             Self::UsernameCannotContainReservedTerms => "USERNAME_CANNOT_CONTAIN_RESERVED_TERMS",
             Self::UsernameAlreadyTaken => "USERNAME_ALREADY_TAKEN",
+            Self::TooManyUsersWithUsername => "TOO_MANY_USERS_WITH_USERNAME_TRY_DIFFERENT",
             Self::GlobalNameLengthInvalid => "GLOBAL_NAME_LENGTH_INVALID",
             Self::PasswordLengthInvalid => "PASSWORD_LENGTH_INVALID",
             Self::EmailIsRequired => "EMAIL_IS_REQUIRED",
@@ -259,6 +262,7 @@ impl ValidationCode {
             Self::AnimatedAvatarsRequirePremium => "ANIMATED_AVATARS_REQUIRE_PREMIUM",
             Self::BannersRequirePremium => "BANNERS_REQUIRE_PREMIUM",
             Self::DiscriminatorNotSupportedOnInstance => "DISCRIMINATOR_NOT_SUPPORTED_ON_INSTANCE",
+            Self::CustomDiscriminatorRequiresPremium => "CUSTOM_DISCRIMINATOR_REQUIRES_PREMIUM",
             Self::GuildBannerRequiresFeature => "GUILD_BANNER_REQUIRES_FEATURE",
             Self::AnimatedGuildBannerRequiresFeature => "ANIMATED_GUILD_BANNER_REQUIRES_FEATURE",
         }

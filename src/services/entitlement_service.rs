@@ -19,7 +19,7 @@ use crate::constants::limits::{
 use crate::error::{AppError, ValidationCode};
 use crate::models::rest::users::{OwnProfileBadge, ProfileBadge};
 use crate::services::media_service::strip_animation_prefix;
-use crate::settings::RuntimeSettings;
+use crate::settings::{RuntimeSettings, TagStyle};
 
 pub const TRAIT_PREMIUM: &str = "premium";
 pub const BADGE_KEY_STAFF: &str = "staff";
@@ -50,6 +50,7 @@ pub struct UserEntitlement {
     pub is_bot: bool,
     pub animated_avatar: bool,
     pub animated_banner: bool,
+    pub custom_discriminator: bool,
     pub max_message_length: usize,
     pub max_guilds: i64,
     pub max_attachment_bytes: u64,
@@ -61,11 +62,16 @@ impl UserEntitlement {
     pub fn resolve(settings: &RuntimeSettings, is_bot: bool, premium_flags: u32) -> Self {
         let is_premium =
             has_user_premium(settings.community.premium_everyone, is_bot, premium_flags);
+        let flags = PremiumFlags::from_bits_truncate(premium_flags);
+        let has_tag_grant = is_premium
+            || (!flags.contains(PremiumFlags::PERKS_DISABLED)
+                && flags.contains(PremiumFlags::DISCRIMINATOR));
         Self {
             is_premium,
             is_bot,
             animated_avatar: is_premium,
             animated_banner: is_premium,
+            custom_discriminator: settings.auth.tag_style == TagStyle::Random && has_tag_grant,
             max_message_length: if is_premium {
                 MAX_MESSAGE_LENGTH_PREMIUM
             } else {
@@ -464,6 +470,17 @@ mod tests {
         let global = UserEntitlement::resolve(&settings, false, 0);
         assert!(global.is_premium);
         assert_eq!(global.effective_premium_type(), UserPremiumType::Lifetime);
+        assert!(!global.custom_discriminator);
+
+        settings.auth.tag_style = TagStyle::Random;
+        assert!(UserEntitlement::resolve(&settings, false, 0).custom_discriminator);
+
+        settings.community.premium_everyone = false;
+        assert!(
+            UserEntitlement::resolve(&settings, false, PremiumFlags::DISCRIMINATOR.bits())
+                .custom_discriminator
+        );
+        assert!(!UserEntitlement::resolve(&settings, false, 0).custom_discriminator);
     }
 
     #[test]

@@ -200,6 +200,8 @@ fn push_member_search_filters(
         let pattern = format!("%{}%", escape_like(&params.query.to_lowercase()));
         qb.push(" AND (LOWER(u.username) LIKE ");
         qb.push_bind(pattern.clone());
+        qb.push(" ESCAPE '!' OR u.discriminator LIKE ");
+        qb.push_bind(pattern.clone());
         qb.push(" ESCAPE '!' OR LOWER(COALESCE(u.global_name, '')) LIKE ");
         qb.push_bind(pattern.clone());
         qb.push(" ESCAPE '!' OR LOWER(COALESCE(gm.nick, '')) LIKE ");
