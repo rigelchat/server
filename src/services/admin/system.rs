@@ -13,6 +13,9 @@ const EMOJI_READY_MARKER: &str = "static/emoji/.ready";
 pub struct MigrationRecord {
     pub version: u32,
     pub name: String,
+    pub checksum: String,
+    pub status: String,
+    pub execution_ms: u64,
     pub applied_at: u64,
 }
 
@@ -34,7 +37,7 @@ pub struct SystemSnapshot {
 
 pub async fn fetch_system_snapshot(db: &MySqlPool) -> Result<SystemSnapshot, AppError> {
     let migrations = sqlx::query_as::<_, MigrationRecord>(
-        "SELECT version, name, applied_at FROM schema_migrations ORDER BY version DESC LIMIT 30",
+        "SELECT version, name, checksum, status, execution_ms, applied_at FROM schema_migrations ORDER BY version DESC LIMIT 30",
     )
     .fetch_all(db)
     .await?;

@@ -307,9 +307,20 @@ fn render_database_section(frame: &mut Frame, area: Rect, app: &mut App) {
         .migrations
         .iter()
         .map(|m| {
+            let status_cell = if m.status == "applied" {
+                Cell::from(format!("ok ({}ms)", m.execution_ms))
+                    .style(Style::default().fg(theme::OK))
+            } else {
+                Cell::from(m.status.clone()).style(
+                    Style::default()
+                        .fg(theme::DANGER)
+                        .add_modifier(Modifier::BOLD),
+                )
+            };
             Row::new([
                 Cell::from(format!("v{}", m.version)),
                 Cell::from(m.name.clone()),
+                status_cell,
                 Cell::from(theme::short_iso(m.applied_at)),
             ])
         })
@@ -335,12 +346,13 @@ fn render_database_section(frame: &mut Frame, area: Rect, app: &mut App) {
     let mig_table = Table::new(
         mig_rows,
         [
-            Constraint::Length(8),
-            Constraint::Percentage(48),
-            Constraint::Min(16),
+            Constraint::Length(6),
+            Constraint::Percentage(40),
+            Constraint::Length(13),
+            Constraint::Min(14),
         ],
     )
-    .header(Row::new(["Version", "Migration", "Applied"]).style(theme::table_header_style()))
+    .header(Row::new(["Ver", "Migration", "Status", "Applied"]).style(theme::table_header_style()))
     .block(mig_block)
     .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
     .row_highlight_style(theme::table_highlight_style(mig_focused));
