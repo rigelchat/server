@@ -1,9 +1,11 @@
 pub mod bans;
 pub mod channels;
+pub mod emojis;
 pub mod members;
 pub mod roles;
 
 use crate::AppState;
+use crate::constants::limits::{MAX_ASSET_BODY_DUAL_BYTES, MAX_ASSET_BODY_SINGLE_BYTES};
 use crate::error::AppError;
 use crate::extractors::{AppJson, AuditReason, AuthUser, FluxerFeatures};
 use crate::models::audit_log::GuildAuditLogResponse;
@@ -25,20 +27,27 @@ use crate::services::{
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     routing::{get, post},
 };
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/", post(create_guild))
+        .route(
+            "/",
+            post(create_guild).layer(DefaultBodyLimit::max(MAX_ASSET_BODY_SINGLE_BYTES)),
+        )
         .route(
             "/{guild_id}",
-            get(get_guild).patch(update_guild).delete(delete_guild),
+            get(get_guild)
+                .patch(update_guild)
+                .delete(delete_guild)
+                .layer(DefaultBodyLimit::max(MAX_ASSET_BODY_DUAL_BYTES)),
         )
         .route("/{guild_id}/delete", post(delete_guild))
         .nest("/{guild_id}/roles", roles::router())
+        .nest("/{guild_id}/emojis", emojis::router())
         .nest("/{guild_id}/members", members::router())
         .route("/{guild_id}/members-search", post(search_guild_members))
         .route("/{guild_id}/audit-logs", get(list_guild_audit_logs))

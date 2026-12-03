@@ -9,15 +9,27 @@ use axum::{
 use crate::AppState;
 use crate::error::AppError;
 use crate::extractors::AuthUser;
-use crate::models::rest::users::{GetProfileQuery, UserProfileResponse};
+use crate::models::rest::users::{
+    CheckTagQuery, CheckTagResponse, GetProfileQuery, UserProfileResponse,
+};
 use crate::models::user::PartialUser;
 use crate::services::user;
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .nest("/@me", me::router())
+        .route("/check-tag", get(check_tag))
         .route("/{id}", get(get_user))
         .route("/{id}/profile", get(get_user_profile))
+}
+
+async fn check_tag(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<CheckTagQuery>,
+) -> Result<Json<CheckTagResponse>, AppError> {
+    let resp = user::check_tag(&state, &auth.user_id, query).await?;
+    Ok(Json(resp))
 }
 
 async fn get_user(

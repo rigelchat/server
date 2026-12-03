@@ -1,3 +1,4 @@
+use bitflags::bitflags;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -149,4 +150,86 @@ pub const DEFAULT_VOICE_BITRATE: u32 = 64_000;
 pub const DEFAULT_VOICE_CONNECTION_LIMIT: u32 = 5;
 pub const DEFAULT_PRIMARY_LANGUAGE: &str = "en-US";
 pub const FEATURE_DISCOVERABLE: &str = "DISCOVERABLE";
+pub const FEATURE_BANNER: &str = "BANNER";
+pub const FEATURE_ANIMATED_ICON: &str = "ANIMATED_ICON";
+pub const FEATURE_ANIMATED_BANNER: &str = "ANIMATED_BANNER";
+pub const FEATURE_AUDIO_BITRATE_128_KBPS: &str = "AUDIO_BITRATE_128_KBPS";
+pub const FEATURE_AUDIO_BITRATE_256_KBPS: &str = "AUDIO_BITRATE_256_KBPS";
+pub const FEATURE_AUDIO_BITRATE_384_KBPS: &str = "AUDIO_BITRATE_384_KBPS";
+pub const FEATURE_MORE_EMOJI: &str = "MORE_EMOJI";
+pub const FEATURE_UNLIMITED_EMOJI: &str = "UNLIMITED_EMOJI";
+pub const FEATURE_EXPRESSION_PURGE_ALLOWED: &str = "EXPRESSION_PURGE_ALLOWED";
+pub const FEATURE_VERY_LARGE_GUILD: &str = "VERY_LARGE_GUILD";
+pub const FEATURE_VIP_VOICE: &str = "VIP_VOICE";
+pub const FEATURE_VERIFIED: &str = "VERIFIED";
+pub const FEATURE_PARTNERED: &str = "PARTNERED";
 pub const SYSTEM_CHANNEL_FLAGS_MASK: u32 = 1 << 0;
+
+bitflags! {
+    /// Operator-managed perk features persisted on `guilds.feature_flags`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct GuildPerkFlags: u32 {
+        const AUDIO_BITRATE_128_KBPS = 1 << 0;
+        const AUDIO_BITRATE_256_KBPS = 1 << 1;
+        const AUDIO_BITRATE_384_KBPS = 1 << 2;
+        const MORE_EMOJI = 1 << 3;
+        const UNLIMITED_EMOJI = 1 << 4;
+        const EXPRESSION_PURGE_ALLOWED = 1 << 5;
+        const VERY_LARGE_GUILD = 1 << 6;
+        const VIP_VOICE = 1 << 7;
+    }
+}
+
+impl GuildPerkFlags {
+    pub const PREMIUM_MAX: Self = Self::AUDIO_BITRATE_384_KBPS
+        .union(Self::MORE_EMOJI)
+        .union(Self::UNLIMITED_EMOJI);
+
+    const FEATURE_MAP: &[(Self, &str)] = &[
+        (Self::AUDIO_BITRATE_128_KBPS, FEATURE_AUDIO_BITRATE_128_KBPS),
+        (Self::AUDIO_BITRATE_256_KBPS, FEATURE_AUDIO_BITRATE_256_KBPS),
+        (Self::AUDIO_BITRATE_384_KBPS, FEATURE_AUDIO_BITRATE_384_KBPS),
+        (Self::MORE_EMOJI, FEATURE_MORE_EMOJI),
+        (Self::UNLIMITED_EMOJI, FEATURE_UNLIMITED_EMOJI),
+        (
+            Self::EXPRESSION_PURGE_ALLOWED,
+            FEATURE_EXPRESSION_PURGE_ALLOWED,
+        ),
+        (Self::VERY_LARGE_GUILD, FEATURE_VERY_LARGE_GUILD),
+        (Self::VIP_VOICE, FEATURE_VIP_VOICE),
+    ];
+
+    pub fn push_feature_names(self, out: &mut Vec<String>) {
+        for &(flag, name) in Self::FEATURE_MAP {
+            if self.contains(flag) {
+                out.push(name.to_string());
+            }
+        }
+    }
+}
+
+pub fn effective_guild_features(
+    discoverable: bool,
+    feature_flags: u32,
+    premium_everyone: bool,
+) -> Vec<String> {
+    let mut features = default_guild_features(discoverable);
+    let mut perks = GuildPerkFlags::from_bits_truncate(feature_flags);
+    if premium_everyone {
+        perks |= GuildPerkFlags::PREMIUM_MAX;
+    }
+    perks.push_feature_names(&mut features);
+    features
+}
+
+pub fn default_guild_features(discoverable: bool) -> Vec<String> {
+    let mut features = vec![
+        FEATURE_BANNER.to_string(),
+        FEATURE_ANIMATED_ICON.to_string(),
+        FEATURE_ANIMATED_BANNER.to_string(),
+    ];
+    if discoverable {
+        features.push(FEATURE_DISCOVERABLE.to_string());
+    }
+    features
+}

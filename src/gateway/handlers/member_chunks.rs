@@ -227,11 +227,12 @@ async fn fetch_matching_members(
     let mut roles_by_user =
         queries::fetch_member_roles_for_users(&state.db, guild_id, &user_ids).await?;
 
+    let settings = state.settings();
     Ok(rows
         .into_iter()
         .map(|row| {
             let roles = roles_by_user.remove(&row.user_id).unwrap_or_default();
-            row.into_member_response(roles)
+            row.into_member_response_with_settings(&settings, roles)
         })
         .collect())
 }

@@ -1,26 +1,34 @@
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     routing::{delete, get, patch, post},
 };
 
 use crate::AppState;
+use crate::constants::limits::MAX_ASSET_BODY_DUAL_BYTES;
 use crate::error::AppError;
 use crate::extractors::{AppJson, AuthUser, FluxerFeatures};
 use crate::models::guild::Guild;
 use crate::models::guild_member::GuildMemberResponse;
 use crate::models::rest::guilds::ListGuildsQuery;
 use crate::models::rest::users::{
-    UpdateProfileRequest, UpdateSettingsRequest, UpdateUserRequest, UserProfileResponse,
+    ProfileBadgePreviewRequest, ProfileBadgePreviewResponse, UpdateProfileRequest,
+    UpdateSettingsRequest, UpdateUserRequest, UserProfileResponse,
 };
 use crate::models::user::{CurrentUser, UserSettings};
 use crate::services::{guild, member_service, user};
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/", get(get_current_user).patch(update_user))
+        .route(
+            "/",
+            get(get_current_user)
+                .patch(update_user)
+                .layer(DefaultBodyLimit::max(MAX_ASSET_BODY_DUAL_BYTES)),
+        )
         .route("/profile", patch(update_profile))
+        .route("/profile-badges/preview", post(preview_profile_badges))
         .route("/settings", get(get_settings).patch(update_settings))
         .route("/guilds", get(get_guilds))
         .route("/guilds/{guild_id}", delete(leave_guild))
@@ -53,6 +61,15 @@ async fn update_profile(
 ) -> Result<Json<UserProfileResponse>, AppError> {
     let profile = user::update_profile(&state, &auth.user_id, payload).await?;
     Ok(Json(profile))
+}
+
+async fn preview_profile_badges(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    AppJson(payload): AppJson<ProfileBadgePreviewRequest>,
+) -> Result<Json<ProfileBadgePreviewResponse>, AppError> {
+    let preview = user::preview_profile_badges(&state, &auth.user_id, payload).await?;
+    Ok(Json(preview))
 }
 
 async fn get_settings(

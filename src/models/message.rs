@@ -5,6 +5,7 @@ use crate::constants::message::MessageType;
 use crate::models::serde_helpers::{serialize_millis_iso, serialize_millis_iso_opt};
 use crate::models::thread::ThreadResponse;
 use crate::models::user::PartialUser;
+use crate::settings::RuntimeSettings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "u8")]
@@ -49,8 +50,10 @@ pub struct MessageRow {
     pub discriminator: String,
     pub global_name: Option<String>,
     pub avatar: Option<String>,
+    pub avatar_color: Option<u32>,
     pub bot: bool,
     pub public_flags: u32,
+    pub premium_flags: u32,
 }
 
 impl MessageRow {
@@ -60,8 +63,8 @@ impl MessageRow {
             m.type AS kind, m.flags, m.mention_everyone,
             m.referenced_message_id, m.referenced_channel_id,
             m.referenced_guild_id, m.reference_type,
-            u.id AS author_id, u.username, u.discriminator, u.global_name, u.avatar,
-            u.bot, u.public_flags
+            u.id AS author_id, u.username, u.discriminator, u.global_name, u.avatar, u.avatar_color,
+            u.bot, u.public_flags, u.premium_flags
         FROM messages m
         INNER JOIN users u ON u.id = m.author_id
     "#;
@@ -98,44 +101,45 @@ pub struct Message {
     pub thread: Option<Box<ThreadResponse>>,
 }
 
-impl From<MessageRow> for Message {
-    fn from(row: MessageRow) -> Self {
-        let message_reference = row
+impl MessageRow {
+    pub fn into_message_with_settings(self, settings: &RuntimeSettings) -> Message {
+        let message_reference = self
             .referenced_channel_id
             .map(|channel_id| MessageReference {
                 channel_id,
-                message_id: row.referenced_message_id,
-                guild_id: row.referenced_guild_id,
-                kind: row
+                message_id: self.referenced_message_id,
+                guild_id: self.referenced_guild_id,
+                kind: self
                     .reference_type
                     .unwrap_or(MessageReferenceType::Default as u8),
             });
-        let referenced_message = if row.kind == MessageType::Reply as u32 {
+        let referenced_message = if self.kind == MessageType::Reply as u32 {
             Some(None)
         } else {
             None
         };
 
-        Self {
-            id: row.id,
-            channel_id: row.channel_id,
+        Message {
+            id: self.id,
+            channel_id: self.channel_id,
             author: PartialUser {
-                id: row.author_id,
-                username: row.username,
-                discriminator: row.discriminator,
-                global_name: row.global_name,
-                avatar: row.avatar,
-                avatar_color: None,
-                bot: row.bot,
-                flags: row.public_flags,
-            },
-            kind: row.kind,
-            flags: row.flags,
-            content: row.content.unwrap_or_default(),
-            timestamp: row.timestamp,
-            edited_timestamp: row.edited_timestamp,
+                id: self.author_id,
+                username: self.username,
+                discriminator: self.discriminator,
+                global_name: self.global_name,
+                avatar: self.avatar,
+                avatar_color: self.avatar_color,
+                bot: self.bot,
+                flags: self.public_flags,
+            }
+            .with_visible_avatar(settings, self.premium_flags),
+            kind: self.kind,
+            flags: self.flags,
+            content: self.content.unwrap_or_default(),
+            timestamp: self.timestamp,
+            edited_timestamp: self.edited_timestamp,
             pinned: false,
-            mention_everyone: row.mention_everyone,
+            mention_everyone: self.mention_everyone,
             tts: false,
             mentions: vec![],
             mention_roles: vec![],
@@ -173,14 +177,19 @@ mod tests {
             discriminator: "0000".to_string(),
             global_name: None,
             avatar: None,
+            avatar_color: None,
             bot: false,
             public_flags: 0,
+            premium_flags: 0,
         }
     }
 
     #[test]
     fn message_serializes_discord_compatible_fields_and_reply_states() {
-        let normal = serde_json::to_value(Message::from(sample_row(0, None))).unwrap();
+        let settings = RuntimeSettings::default();
+        let normal =
+            serde_json::to_value(sample_row(0, None).into_message_with_settings(&settings))
+                .unwrap();
         assert_eq!(normal["type"], 0);
         assert_eq!(normal["content"], "hello");
         assert_eq!(normal["author"]["id"], "300");
@@ -190,7 +199,8 @@ mod tests {
         assert!(normal["author"].get("bot").is_none());
 
         let deleted_target_reply =
-            serde_json::to_value(Message::from(sample_row(19, Some("99")))).unwrap();
+            serde_json::to_value(sample_row(19, Some("99")).into_message_with_settings(&settings))
+                .unwrap();
         assert_eq!(deleted_target_reply["type"], 19);
         assert_eq!(
             deleted_target_reply["message_reference"]["message_id"],
@@ -202,9 +212,10 @@ mod tests {
             Some(&serde_json::Value::Null)
         );
 
-        let mut hydrated_reply = Message::from(sample_row(19, Some("99")));
-        hydrated_reply.referenced_message =
-            Some(Some(Box::new(Message::from(sample_row(0, None)))));
+        let mut hydrated_reply = sample_row(19, Some("99")).into_message_with_settings(&settings);
+        hydrated_reply.referenced_message = Some(Some(Box::new(
+            sample_row(0, None).into_message_with_settings(&settings),
+        )));
         let hydrated_val = serde_json::to_value(hydrated_reply).unwrap();
         assert_eq!(hydrated_val["referenced_message"]["id"], "100");
     }

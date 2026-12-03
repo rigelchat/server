@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use sqlx::{FromRow, MySql, QueryBuilder};
 
 use crate::AppState;
@@ -6,16 +9,28 @@ use crate::constants::gateway::events;
 use crate::constants::limits::{
     MAX_BIO_LENGTH, MAX_GLOBAL_NAME_LENGTH, MAX_PRONOUNS_LENGTH, MAX_THEME_COLORS,
 };
+use crate::constants::user::DEFAULT_DISCRIMINATOR;
 use crate::error::{AppError, ValidationCode};
+use crate::models::gateway::events::GuildMemberUpdateEvent;
+use crate::models::guild_member::{GuildMemberFields, GuildMemberResponse};
 use crate::models::rest::users::{
-    GetProfileQuery, MutualGuild, UpdateProfileRequest, UpdateUserRequest, UserProfileResponse,
+    CheckTagQuery, CheckTagResponse, GetProfileQuery, MutualGuild, ProfileBadgePreviewRequest,
+    ProfileBadgePreviewResponse, UpdateProfileRequest, UpdateUserRequest, UserProfileResponse,
 };
 use crate::models::user::{CurrentUser, PartialUser, UserProfileData, UserProfileRow, UserRow};
 use crate::services::auth_service;
+use crate::services::entitlement_service::{
+    BadgeBuildInput, UserEntitlement, apply_badge_flag_settings, apply_legacy_premium_badge_hidden,
+    build_profile_badges, parse_hidden_profile_badges, serialize_hidden_profile_badges,
+    validate_and_normalize_hidden_badges,
+};
+use crate::services::media_service::{
+    self, MediaPatch, MediaStorageTarget, MediaUploadKind, strip_animation_prefix,
+};
 use crate::utils::snowflake::validate_snowflake;
 use crate::utils::validation::{
     normalize_optional_text, reject_control_chars, reject_multiline_control_chars,
-    validate_asset_opt, validate_color_opt,
+    validate_color_opt,
 };
 
 #[derive(FromRow)]
@@ -24,7 +39,30 @@ struct MutualGuildRow {
     nick: Option<String>,
 }
 
+#[derive(FromRow)]
+struct UserUpdateStateRow {
+    bot: bool,
+    discriminator: String,
+    avatar: Option<String>,
+    banner: Option<String>,
+    premium_flags: u32,
+    hidden_profile_badges: Option<String>,
+}
+
+fn validate_discriminator(field: &'static str, raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 4 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AppError::validation(
+            field,
+            ValidationCode::InvalidFormat,
+            "Discriminator must be exactly 4 digits (0000-9999).",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 pub async fn get_current_user(state: &AppState, user_id: &str) -> Result<CurrentUser, AppError> {
+    let settings = state.settings();
     let user = sqlx::query_as::<_, UserRow>(&format!(
         "SELECT {} FROM users WHERE id = ?",
         UserRow::SELECT_COLS
@@ -41,13 +79,16 @@ pub async fn get_current_user(state: &AppState, user_id: &str) -> Result<Current
     .fetch_optional(&state.db)
     .await?;
 
-    Ok(CurrentUser::from_row(user, profile))
+    Ok(CurrentUser::from_row_with_settings(
+        &settings, user, profile,
+    ))
 }
 
 pub async fn get_partial_user(state: &AppState, user_id: &str) -> Result<PartialUser, AppError> {
     if validate_snowflake("user_id", user_id).is_err() {
         return Err(AppError::unknown_user());
     }
+    let settings = state.settings();
     let user = sqlx::query_as::<_, UserRow>(&format!(
         "SELECT {} FROM users WHERE id = ?",
         UserRow::SELECT_COLS
@@ -57,7 +98,78 @@ pub async fn get_partial_user(state: &AppState, user_id: &str) -> Result<Partial
     .await?
     .ok_or_else(AppError::unknown_user)?;
 
-    Ok(PartialUser::from(&user))
+    Ok(PartialUser::from_row_with_settings(&settings, &user))
+}
+
+pub async fn check_tag(
+    state: &AppState,
+    viewer_id: &str,
+    query: CheckTagQuery,
+) -> Result<CheckTagResponse, AppError> {
+    let username = query.username.trim();
+    auth_service::validate_username(username)?;
+    if let Some(ref disc) = query.discriminator {
+        validate_discriminator("discriminator", disc)?;
+    }
+
+    let existing: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM users WHERE username = ? AND id != ? LIMIT 1")
+            .bind(username)
+            .bind(viewer_id)
+            .fetch_optional(&state.db)
+            .await?;
+
+    Ok(CheckTagResponse {
+        taken: existing.is_some(),
+    })
+}
+
+pub async fn preview_profile_badges(
+    state: &AppState,
+    user_id: &str,
+    payload: ProfileBadgePreviewRequest,
+) -> Result<ProfileBadgePreviewResponse, AppError> {
+    let settings = state.settings();
+    let user = sqlx::query_as::<_, UserRow>(&format!(
+        "SELECT {} FROM users WHERE id = ?",
+        UserRow::SELECT_COLS
+    ))
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(AppError::unknown_user)?;
+
+    let stored_hidden = parse_hidden_profile_badges(user.hidden_profile_badges.as_deref());
+    let hidden_badges = match payload.hidden_profile_badges {
+        Some(ref keys) => validate_and_normalize_hidden_badges(keys)?,
+        None => match payload.premium_badge_hidden {
+            Some(hide) => apply_legacy_premium_badge_hidden(&stored_hidden, hide),
+            None => stored_hidden,
+        },
+    };
+    let preview_flags = apply_badge_flag_settings(
+        user.premium_flags,
+        payload.premium_badge_masked,
+        payload.premium_badge_timestamp_hidden,
+    );
+    let restrict_public =
+        UserFlags::from_bits_truncate(user.public_flags).contains(UserFlags::PROFILE_HIDDEN);
+
+    let (profile_badges, own_badges) = build_profile_badges(&BadgeBuildInput {
+        brand_name: &settings.branding.name,
+        public_flags: user.public_flags,
+        premium_flags: preview_flags,
+        premium_since: user.premium_since,
+        bot: user.bot,
+        hidden_badges: &hidden_badges,
+        restrict_public,
+        premium_everyone: settings.community.premium_everyone,
+    });
+
+    Ok(ProfileBadgePreviewResponse {
+        profile_badges,
+        own_badges,
+    })
 }
 
 pub async fn update_user(
@@ -65,148 +177,479 @@ pub async fn update_user(
     user_id: &str,
     payload: UpdateUserRequest,
 ) -> Result<CurrentUser, AppError> {
-    let mut tx = state.db.begin().await?;
+    let media_dir = &state.config.media_dir;
+    let settings = state.settings();
 
-    let mut user_query = QueryBuilder::<MySql>::new("UPDATE users SET ");
-    let mut user_sep = user_query.separated(", ");
-    let mut has_user_updates = false;
+    let pre = sqlx::query_as::<_, UserUpdateStateRow>(
+        "SELECT bot, discriminator, avatar, banner, premium_flags, hidden_profile_badges FROM users WHERE id = ? LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(AppError::unknown_user)?;
+    let pre_entitlement = UserEntitlement::resolve(&settings, pre.bot, pre.premium_flags);
 
-    if let Some(raw_username) = &payload.username {
+    let validated_username = if let Some(raw_username) = &payload.username {
         let username = raw_username.trim();
         auth_service::validate_username(username)?;
-        let taken_by_other: Option<(String,)> =
-            sqlx::query_as("SELECT id FROM users WHERE username = ? AND id != ? LIMIT 1")
-                .bind(username)
-                .bind(user_id)
-                .fetch_optional(&mut *tx)
-                .await?;
+        Some(username.to_string())
+    } else {
+        None
+    };
 
-        if taken_by_other.is_some() {
+    let validated_discriminator = if let Some(raw_disc) = &payload.discriminator {
+        let disc = validate_discriminator("discriminator", raw_disc)?;
+        if disc != pre.discriminator && disc != DEFAULT_DISCRIMINATOR {
             return Err(AppError::validation(
-                "username",
-                ValidationCode::UsernameAlreadyTaken,
-                "This username is already taken.",
+                "discriminator",
+                ValidationCode::DiscriminatorNotSupportedOnInstance,
+                "Discriminators cannot be changed on this instance.",
             ));
         }
-        user_sep.push("username = ");
-        user_sep.push_bind_unseparated(username);
-        has_user_updates = true;
-    }
+        Some(disc)
+    } else {
+        None
+    };
 
-    if let Some(global_name) = &payload.global_name {
-        user_sep.push("global_name = ");
-        if let Some(name) = global_name {
-            let trimmed = name.trim();
-            if trimmed.is_empty() {
-                user_sep.push_bind_unseparated(Option::<String>::None);
-            } else if trimmed.chars().count() > MAX_GLOBAL_NAME_LENGTH {
-                return Err(AppError::validation(
-                    "global_name",
-                    ValidationCode::GlobalNameLengthInvalid,
-                    "Global name must be between 1 and 32 characters.",
-                ));
-            } else {
-                reject_control_chars("global_name", trimmed)?;
-                user_sep.push_bind_unseparated(Some(trimmed.to_string()));
+    let explicit_hidden_badges = payload
+        .hidden_profile_badges
+        .as_deref()
+        .map(validate_and_normalize_hidden_badges)
+        .transpose()?;
+
+    let validated_global_name = if let Some(global_name) = &payload.global_name {
+        match global_name {
+            Some(name) => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    Some(None)
+                } else if trimmed.chars().count() > MAX_GLOBAL_NAME_LENGTH {
+                    return Err(AppError::validation(
+                        "global_name",
+                        ValidationCode::GlobalNameLengthInvalid,
+                        "Global name must be between 1 and 32 characters.",
+                    ));
+                } else {
+                    reject_control_chars("global_name", trimmed)?;
+                    Some(Some(trimmed.to_string()))
+                }
             }
-        } else {
-            user_sep.push_bind_unseparated(Option::<String>::None);
+            None => Some(None),
         }
-        has_user_updates = true;
+    } else {
+        None
+    };
+
+    let validated_bio = if let Some(bio) = &payload.bio {
+        let value = normalize_optional_text("bio", bio.as_deref(), MAX_BIO_LENGTH)?;
+        if let Some(ref text) = value {
+            reject_multiline_control_chars("bio", text)?;
+        }
+        Some(value)
+    } else {
+        None
+    };
+
+    let validated_pronouns = if let Some(pronouns) = &payload.pronouns {
+        let value = normalize_optional_text("pronouns", pronouns.as_deref(), MAX_PRONOUNS_LENGTH)?;
+        if let Some(ref text) = value {
+            reject_control_chars("pronouns", text)?;
+        }
+        Some(value)
+    } else {
+        None
+    };
+
+    if let Some(accent_color) = payload.accent_color {
+        validate_color_opt("accent_color", accent_color)?;
     }
 
-    if let Some(avatar) = &payload.avatar {
-        let value = validate_asset_opt("avatar", avatar.as_deref())?;
-        user_sep.push("avatar = ");
-        user_sep.push_bind_unseparated(value);
-        has_user_updates = true;
+    let avatar_patch =
+        MediaPatch::parse("avatar", &payload.avatar, MediaUploadKind::Avatar).await?;
+    if let MediaPatch::Upload(ref decoded) = avatar_patch
+        && decoded.animated
+        && !pre_entitlement.animated_avatar
+    {
+        return Err(AppError::validation(
+            "avatar",
+            ValidationCode::AnimatedAvatarsRequirePremium,
+            "Animated avatars require premium.",
+        ));
     }
 
-    if let Some(banner) = &payload.banner {
-        let value = validate_asset_opt("banner", banner.as_deref())?;
-        user_sep.push("banner = ");
-        user_sep.push_bind_unseparated(value);
-        has_user_updates = true;
+    let banner_patch =
+        MediaPatch::parse("banner", &payload.banner, MediaUploadKind::UserBanner).await?;
+    if matches!(banner_patch, MediaPatch::Upload(_)) && !pre_entitlement.animated_banner {
+        return Err(AppError::validation(
+            "banner",
+            ValidationCode::BannersRequirePremium,
+            "Profile banners require premium.",
+        ));
     }
 
-    if has_user_updates {
-        user_query.push(" WHERE id = ");
-        user_query.push_bind(user_id);
-        if let Err(err) = user_query.build().execute(&mut *tx).await {
-            if let sqlx::Error::Database(db_err) = &err
-                && db_err.is_unique_violation()
-            {
+    let mut avatar_written = false;
+    if let MediaPatch::Upload(ref decoded) = avatar_patch {
+        let target = MediaStorageTarget::Avatar {
+            user_id,
+            storage_hash: &decoded.storage_hash,
+        };
+        avatar_written =
+            media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await?;
+    }
+
+    let mut banner_written = false;
+    if let MediaPatch::Upload(ref decoded) = banner_patch {
+        let target = MediaStorageTarget::Banner {
+            owner_id: user_id,
+            storage_hash: &decoded.storage_hash,
+        };
+        match media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await
+        {
+            Ok(written) => banner_written = written,
+            Err(err) => {
+                if avatar_written && let MediaPatch::Upload(ref av) = avatar_patch {
+                    media_service::remove_file_best_effort(
+                        media_dir,
+                        &MediaStorageTarget::Avatar {
+                            user_id,
+                            storage_hash: &av.storage_hash,
+                        },
+                    )
+                    .await;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    let res: Result<(Option<String>, Option<String>, bool, bool), AppError> = async {
+        let mut tx = state.db.begin().await?;
+
+        let current = sqlx::query_as::<_, UserUpdateStateRow>(
+            "SELECT bot, discriminator, avatar, banner, premium_flags, hidden_profile_badges FROM users WHERE id = ? FOR UPDATE",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::unknown_user)?;
+
+        let tx_entitlement = UserEntitlement::resolve(&settings, current.bot, current.premium_flags);
+
+        if let MediaPatch::Upload(ref decoded) = avatar_patch
+            && decoded.animated
+            && !tx_entitlement.animated_avatar
+        {
+            return Err(AppError::validation(
+                "avatar",
+                ValidationCode::AnimatedAvatarsRequirePremium,
+                "Animated avatars require premium.",
+            ));
+        }
+        if matches!(banner_patch, MediaPatch::Upload(_)) && !tx_entitlement.animated_banner {
+            return Err(AppError::validation(
+                "banner",
+                ValidationCode::BannersRequirePremium,
+                "Profile banners require premium.",
+            ));
+        }
+
+        let mut user_query = QueryBuilder::<MySql>::new("UPDATE users SET ");
+        let mut user_sep = user_query.separated(", ");
+        let mut has_user_updates = false;
+
+        if let Some(ref username) = validated_username {
+            let taken_by_other: Option<(String,)> =
+                sqlx::query_as("SELECT id FROM users WHERE username = ? AND id != ? LIMIT 1")
+                    .bind(username)
+                    .bind(user_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+
+            if taken_by_other.is_some() {
                 return Err(AppError::validation(
                     "username",
                     ValidationCode::UsernameAlreadyTaken,
                     "This username is already taken.",
                 ));
             }
-            return Err(err.into());
+            user_sep.push("username = ");
+            user_sep.push_bind_unseparated(username);
+            has_user_updates = true;
         }
+
+        if let Some(ref disc) = validated_discriminator
+            && disc != &current.discriminator
+            && disc != DEFAULT_DISCRIMINATOR
+        {
+            return Err(AppError::validation(
+                "discriminator",
+                ValidationCode::DiscriminatorNotSupportedOnInstance,
+                "Discriminators cannot be changed on this instance.",
+            ));
+        }
+
+        let next_flags = apply_badge_flag_settings(
+            current.premium_flags,
+            payload.premium_badge_masked,
+            payload.premium_badge_timestamp_hidden,
+        );
+        if next_flags != current.premium_flags {
+            user_sep.push("premium_flags = ");
+            user_sep.push_bind_unseparated(next_flags);
+            has_user_updates = true;
+        }
+
+        let stored_hidden = parse_hidden_profile_badges(current.hidden_profile_badges.as_deref());
+        let next_hidden = match &explicit_hidden_badges {
+            Some(keys) => Some(keys.clone()),
+            None => payload
+                .premium_badge_hidden
+                .map(|hide| apply_legacy_premium_badge_hidden(&stored_hidden, hide)),
+        };
+        if let Some(ref keys) = next_hidden
+            && keys != &stored_hidden
+        {
+            user_sep.push("hidden_profile_badges = ");
+            user_sep.push_bind_unseparated(serialize_hidden_profile_badges(keys));
+            has_user_updates = true;
+        }
+
+        if let Some(ref global_name_opt) = validated_global_name {
+            user_sep.push("global_name = ");
+            user_sep.push_bind_unseparated(global_name_opt.as_deref());
+            has_user_updates = true;
+        }
+
+        match &avatar_patch {
+            MediaPatch::Unchanged => {}
+            MediaPatch::Clear => {
+                user_sep.push("avatar = ");
+                user_sep.push_bind_unseparated(Option::<String>::None);
+                user_sep.push("avatar_color = ");
+                user_sep.push_bind_unseparated(Option::<u32>::None);
+                has_user_updates = true;
+            }
+            MediaPatch::Upload(decoded) => {
+                user_sep.push("avatar = ");
+                user_sep.push_bind_unseparated(Some(decoded.asset_hash.as_str()));
+                user_sep.push("avatar_color = ");
+                user_sep.push_bind_unseparated(Some(decoded.dominant_color));
+                has_user_updates = true;
+            }
+        }
+
+        match &banner_patch {
+            MediaPatch::Unchanged => {}
+            MediaPatch::Clear => {
+                user_sep.push("banner = ");
+                user_sep.push_bind_unseparated(Option::<String>::None);
+                user_sep.push("banner_color = ");
+                user_sep.push_bind_unseparated(Option::<u32>::None);
+                has_user_updates = true;
+            }
+            MediaPatch::Upload(decoded) => {
+                user_sep.push("banner = ");
+                user_sep.push_bind_unseparated(Some(decoded.asset_hash.as_str()));
+                user_sep.push("banner_color = ");
+                user_sep.push_bind_unseparated(Some(decoded.dominant_color));
+                has_user_updates = true;
+            }
+        }
+
+        if has_user_updates {
+            user_query.push(" WHERE id = ");
+            user_query.push_bind(user_id);
+            if let Err(err) = user_query.build().execute(&mut *tx).await {
+                if let sqlx::Error::Database(db_err) = &err
+                    && db_err.is_unique_violation()
+                {
+                    return Err(AppError::validation(
+                        "username",
+                        ValidationCode::UsernameAlreadyTaken,
+                        "This username is already taken.",
+                    ));
+                }
+                return Err(err.into());
+            }
+        }
+
+        let mut profile_query = QueryBuilder::<MySql>::new("UPDATE user_profiles SET ");
+        let mut profile_sep = profile_query.separated(", ");
+        let mut has_profile_updates = false;
+
+        if let Some(ref value) = validated_bio {
+            profile_sep.push("bio = ");
+            profile_sep.push_bind_unseparated(value.as_deref());
+            has_profile_updates = true;
+        }
+
+        if let Some(ref value) = validated_pronouns {
+            profile_sep.push("pronouns = ");
+            profile_sep.push_bind_unseparated(value.as_deref());
+            has_profile_updates = true;
+        }
+
+        if let Some(accent_color) = payload.accent_color {
+            profile_sep.push("accent_color = ");
+            profile_sep.push_bind_unseparated(accent_color);
+            has_profile_updates = true;
+        }
+
+        if has_profile_updates {
+            sqlx::query("INSERT IGNORE INTO user_profiles (id) VALUES (?)")
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+
+            profile_query.push(" WHERE id = ");
+            profile_query.push_bind(user_id);
+            profile_query.build().execute(&mut *tx).await?;
+        }
+
+        tx.commit().await?;
+        Ok((
+            current.avatar,
+            current.banner,
+            has_user_updates,
+            has_profile_updates,
+        ))
+    }
+    .await;
+
+    let (old_avatar, old_banner, has_user_updates, has_profile_updates) = match res {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            if avatar_written && let MediaPatch::Upload(ref decoded) = avatar_patch {
+                media_service::remove_file_best_effort(
+                    media_dir,
+                    &MediaStorageTarget::Avatar {
+                        user_id,
+                        storage_hash: &decoded.storage_hash,
+                    },
+                )
+                .await;
+            }
+            if banner_written && let MediaPatch::Upload(ref decoded) = banner_patch {
+                media_service::remove_file_best_effort(
+                    media_dir,
+                    &MediaStorageTarget::Banner {
+                        owner_id: user_id,
+                        storage_hash: &decoded.storage_hash,
+                    },
+                )
+                .await;
+            }
+            return Err(err);
+        }
+    };
+
+    if !matches!(avatar_patch, MediaPatch::Unchanged) {
+        let old_target =
+            old_avatar
+                .as_deref()
+                .map(strip_animation_prefix)
+                .map(|h| MediaStorageTarget::Avatar {
+                    user_id,
+                    storage_hash: h,
+                });
+        media_service::delete_asset_file_if_replaced(
+            media_dir,
+            old_target,
+            old_avatar.as_deref(),
+            avatar_patch.new_hash(),
+        )
+        .await;
     }
 
-    let mut profile_query = QueryBuilder::<MySql>::new("UPDATE user_profiles SET ");
-    let mut profile_sep = profile_query.separated(", ");
-    let mut has_profile_updates = false;
-
-    if let Some(bio) = &payload.bio {
-        let value = normalize_optional_text("bio", bio.as_deref(), MAX_BIO_LENGTH)?;
-        profile_sep.push("bio = ");
-        profile_sep.push_bind_unseparated(value);
-        has_profile_updates = true;
+    if !matches!(banner_patch, MediaPatch::Unchanged) {
+        let old_target =
+            old_banner
+                .as_deref()
+                .map(strip_animation_prefix)
+                .map(|h| MediaStorageTarget::Banner {
+                    owner_id: user_id,
+                    storage_hash: h,
+                });
+        media_service::delete_asset_file_if_replaced(
+            media_dir,
+            old_target,
+            old_banner.as_deref(),
+            banner_patch.new_hash(),
+        )
+        .await;
     }
-
-    if let Some(pronouns) = &payload.pronouns {
-        let value = normalize_optional_text("pronouns", pronouns.as_deref(), MAX_PRONOUNS_LENGTH)?;
-        profile_sep.push("pronouns = ");
-        profile_sep.push_bind_unseparated(value);
-        has_profile_updates = true;
-    }
-
-    if let Some(accent_color) = payload.accent_color {
-        validate_color_opt("accent_color", accent_color)?;
-        profile_sep.push("accent_color = ");
-        profile_sep.push_bind_unseparated(accent_color);
-        has_profile_updates = true;
-    }
-
-    if has_profile_updates {
-        sqlx::query("INSERT IGNORE INTO user_profiles (id) VALUES (?)")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-
-        profile_query.push(" WHERE id = ");
-        profile_query.push_bind(user_id);
-        profile_query.build().execute(&mut *tx).await?;
-    }
-
-    tx.commit().await?;
 
     let updated = get_current_user(state, user_id).await?;
+    let partial_user = PartialUser::from(&updated);
     if has_user_updates {
-        state.hub.update_partial_user(&PartialUser::from(&updated));
+        state.hub.update_partial_user(&partial_user);
     }
     if has_user_updates || has_profile_updates {
         state
             .dispatch_user(events::USER_UPDATE, &updated, user_id)
             .await;
         if has_user_updates {
-            let guild_ids: Vec<String> =
-                sqlx::query_scalar("SELECT guild_id FROM guild_members WHERE user_id = ?")
-                    .bind(user_id)
-                    .fetch_all(&state.db)
-                    .await
-                    .unwrap_or_default();
-            for gid in guild_ids {
-                crate::gateway::handlers::lazy_request::refresh_guild_member_lists(state, &gid)
-                    .await;
-            }
+            propagate_partial_user_to_guilds(state, user_id, &partial_user).await;
         }
     }
 
     Ok(updated)
+}
+
+async fn propagate_partial_user_to_guilds(state: &AppState, user_id: &str, partial: &PartialUser) {
+    #[derive(FromRow)]
+    struct MembershipRow {
+        guild_id: String,
+        joined_at: u64,
+        nick: Option<String>,
+        communication_disabled_until: Option<u64>,
+    }
+
+    let memberships: Vec<MembershipRow> = sqlx::query_as(
+        "SELECT guild_id, joined_at, nick, communication_disabled_until FROM guild_members WHERE user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    if memberships.is_empty() {
+        return;
+    }
+
+    let role_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT guild_id, role_id FROM guild_member_roles WHERE user_id = ? AND role_id != guild_id",
+    )
+    .bind(user_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    let mut roles_by_guild: HashMap<String, Vec<String>> = HashMap::new();
+    for (gid, rid) in role_rows {
+        roles_by_guild.entry(gid).or_default().push(rid);
+    }
+
+    for m in memberships {
+        let roles = roles_by_guild.remove(&m.guild_id).unwrap_or_default();
+        let evt = GuildMemberUpdateEvent {
+            guild_id: m.guild_id.clone(),
+            member: GuildMemberResponse {
+                user: partial.clone(),
+                member: GuildMemberFields::new(
+                    m.nick,
+                    roles,
+                    m.joined_at,
+                    m.communication_disabled_until,
+                ),
+            },
+        };
+        state
+            .dispatch_guild(events::GUILD_MEMBER_UPDATE, &evt, &m.guild_id)
+            .await;
+        crate::gateway::handlers::lazy_request::refresh_guild_member_lists(state, &m.guild_id)
+            .await;
+    }
 }
 
 pub async fn get_profile(
@@ -215,7 +658,22 @@ pub async fn get_profile(
     target_id: &str,
     query: GetProfileQuery,
 ) -> Result<UserProfileResponse, AppError> {
-    let user = get_partial_user(state, target_id).await?;
+    if validate_snowflake("user_id", target_id).is_err() {
+        return Err(AppError::unknown_user());
+    }
+    let settings = state.settings();
+    let target_row = sqlx::query_as::<_, UserRow>(&format!(
+        "SELECT {} FROM users WHERE id = ?",
+        UserRow::SELECT_COLS
+    ))
+    .bind(target_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(AppError::unknown_user)?;
+
+    let ent = UserEntitlement::resolve(&settings, target_row.bot, target_row.premium_flags);
+    let hidden_badges = parse_hidden_profile_badges(target_row.hidden_profile_badges.as_deref());
+    let user = PartialUser::from_row_with_settings(&settings, &target_row);
     let is_self = viewer_id == target_id;
 
     let mutual_guild_rows = if !is_self {
@@ -237,27 +695,50 @@ pub async fn get_profile(
     };
 
     let profile_hidden =
-        UserFlags::from_bits_truncate(user.flags).contains(UserFlags::PROFILE_HIDDEN);
+        UserFlags::from_bits_truncate(target_row.public_flags).contains(UserFlags::PROFILE_HIDDEN);
     let can_view_profile_details = is_self || (!profile_hidden && !mutual_guild_rows.is_empty());
 
     let profile = if can_view_profile_details {
-        sqlx::query_as::<_, UserProfileRow>(
+        let mut data = sqlx::query_as::<_, UserProfileRow>(
             "SELECT bio, pronouns, accent_color, theme_color_primary, theme_color_secondary FROM user_profiles WHERE id = ?",
         )
         .bind(target_id)
         .fetch_optional(&state.db)
         .await?
         .map(UserProfileData::from)
+        .unwrap_or(UserProfileData {
+            bio: None,
+            pronouns: None,
+            banner: None,
+            banner_color: None,
+            accent_color: None,
+            theme_colors: None,
+        });
+        let (banner, banner_color) =
+            ent.visible_banner(target_row.banner.as_deref(), target_row.banner_color);
+        data.banner = banner;
+        data.banner_color = banner_color;
+        data
     } else {
-        None
-    }
-    .unwrap_or(UserProfileData {
-        bio: None,
-        pronouns: None,
-        banner: None,
-        banner_color: None,
-        accent_color: None,
-        theme_colors: None,
+        UserProfileData {
+            bio: None,
+            pronouns: None,
+            banner: None,
+            banner_color: None,
+            accent_color: None,
+            theme_colors: None,
+        }
+    };
+
+    let (profile_badges, _) = build_profile_badges(&BadgeBuildInput {
+        brand_name: &settings.branding.name,
+        public_flags: target_row.public_flags,
+        premium_flags: target_row.premium_flags,
+        premium_since: target_row.premium_since,
+        bot: target_row.bot,
+        hidden_badges: &hidden_badges,
+        restrict_public: profile_hidden,
+        premium_everyone: settings.community.premium_everyone,
     });
 
     let mutual_friends = if query.with_mutual_friends.unwrap_or(false) && !is_self {
@@ -283,7 +764,7 @@ pub async fn get_profile(
     Ok(UserProfileResponse {
         user,
         user_profile: profile,
-        profile_badges: vec![],
+        profile_badges,
         mutual_friends,
         mutual_guilds,
         connected_accounts: vec![],

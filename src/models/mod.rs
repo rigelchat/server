@@ -1,6 +1,7 @@
 pub mod audit_log;
 pub mod ban;
 pub mod channel;
+pub mod emoji;
 pub mod gateway;
 pub mod guild;
 pub mod guild_member;

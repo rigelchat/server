@@ -556,7 +556,11 @@ pub async fn toggle_user_verified(db: &MySqlPool, user_id: &str) -> Result<bool,
     Ok(next)
 }
 
-pub async fn clear_user_profile(db: &MySqlPool, user_id: &str) -> Result<(), AppError> {
+pub async fn clear_user_profile(
+    db: &MySqlPool,
+    media_dir: &str,
+    user_id: &str,
+) -> Result<(), AppError> {
     let mut tx = db.begin().await?;
     let exists: Option<(String,)> =
         sqlx::query_as("SELECT id FROM users WHERE id = ? LIMIT 1 FOR UPDATE")
@@ -567,16 +571,19 @@ pub async fn clear_user_profile(db: &MySqlPool, user_id: &str) -> Result<(), App
         return Err(AppError::unknown_user());
     }
 
-    sqlx::query("UPDATE users SET global_name = NULL, avatar = NULL, banner = NULL WHERE id = ?")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE users SET global_name = NULL, avatar = NULL, avatar_color = NULL, banner = NULL, banner_color = NULL WHERE id = ?",
+    )
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("UPDATE user_profiles SET bio = NULL, pronouns = NULL WHERE id = ?")
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
 
     tx.commit().await?;
+    crate::services::media_service::delete_user_media_dir(media_dir, user_id).await;
     Ok(())
 }
 
@@ -628,7 +635,7 @@ pub async fn revoke_user_sessions(db: &MySqlPool, user_id: &str) -> Result<u64, 
     Ok(res.rows_affected())
 }
 
-pub async fn delete_user(db: &MySqlPool, user_id: &str) -> Result<(), AppError> {
+pub async fn delete_user(db: &MySqlPool, media_dir: &str, user_id: &str) -> Result<(), AppError> {
     let mut tx = db.begin().await?;
 
     let owned_guilds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM guilds WHERE owner_id = ?")
@@ -652,6 +659,7 @@ pub async fn delete_user(db: &MySqlPool, user_id: &str) -> Result<(), AppError> 
     }
 
     tx.commit().await?;
+    crate::services::media_service::delete_user_media_dir(media_dir, user_id).await;
     Ok(())
 }
 

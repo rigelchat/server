@@ -772,10 +772,11 @@ pub async fn get_forum_post_data(
             }
         }
 
+        let settings = state.settings();
         for mr in member_rows {
             let roles = roles_by_user.remove(&mr.user_id).unwrap_or_default();
             let uid = mr.user_id.clone();
-            owners_by_user.insert(uid, mr.into_member_response(roles));
+            owners_by_user.insert(uid, mr.into_member_response_with_settings(&settings, roles));
         }
 
         let mut msg_qb =

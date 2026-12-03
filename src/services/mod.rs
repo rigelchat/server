@@ -4,6 +4,8 @@ pub mod auth_service;
 pub mod ban_service;
 pub mod channel;
 pub mod discovery_service;
+pub mod emoji_service;
+pub mod entitlement_service;
 pub mod guild;
 pub mod invite_service;
 pub mod media_service;

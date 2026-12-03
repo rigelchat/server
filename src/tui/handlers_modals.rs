@@ -397,7 +397,9 @@ impl App {
                 }
             }
             ConfirmAction::ClearUserProfile { user_id, username } => {
-                match admin::users::clear_user_profile(&self.db, &user_id).await {
+                match admin::users::clear_user_profile(&self.db, &self.config.media_dir, &user_id)
+                    .await
+                {
                     Ok(()) => {
                         self.live_sync
                             .notify(AdminSyncEvent::RefreshUser { user_id });
@@ -408,7 +410,7 @@ impl App {
                 }
             }
             ConfirmAction::DeleteUser { user_id, username } => {
-                match admin::users::delete_user(&self.db, &user_id).await {
+                match admin::users::delete_user(&self.db, &self.config.media_dir, &user_id).await {
                     Ok(()) => {
                         self.live_sync
                             .notify(AdminSyncEvent::CloseUserSessions { user_id });
@@ -420,7 +422,8 @@ impl App {
                 }
             }
             ConfirmAction::DeleteGuild { guild_id, name } => {
-                match admin::guilds::delete_guild(&self.db, &guild_id).await {
+                match admin::guilds::delete_guild(&self.db, &self.config.media_dir, &guild_id).await
+                {
                     Ok(()) => {
                         self.live_sync
                             .notify(AdminSyncEvent::GuildDeleted { guild_id });

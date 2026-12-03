@@ -178,3 +178,34 @@ bitflags! {
         const MEMBER_LIST_UPDATES = 1 << 6;
     }
 }
+
+bitflags! {
+    /// Fluxer per-user premium flags stored on `users.premium_flags`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct PremiumFlags: u32 {
+        const DISCRIMINATOR = 1 << 0;
+        const BADGE_MASKED = 1 << 2;
+        const BADGE_TIMESTAMP_HIDDEN = 1 << 3;
+        const PERKS_SANITIZED = 1 << 5;
+        const PURCHASE_DISABLED = 1 << 6;
+        const ENABLED_OVERRIDE = 1 << 7;
+        const PERKS_DISABLED = 1 << 8;
+    }
+}
+
+/// Fluxer `UserPremiumTypes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum UserPremiumType {
+    #[default]
+    None = 0,
+    Subscription = 1,
+    Lifetime = 2,
+}
+
+impl UserPremiumType {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}

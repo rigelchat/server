@@ -1,12 +1,16 @@
 use serde::Serialize;
 use sqlx::FromRow;
 
+use crate::constants::guild::effective_guild_features;
 use crate::models::channel::ChannelResponse;
+use crate::models::emoji::GuildEmoji;
 use crate::models::gateway::presence::GatewayPresence;
 use crate::models::guild_member::GatewayGuildMember;
 use crate::models::role::Role;
 use crate::models::serde_helpers::serialize_millis_iso;
 use crate::models::thread::ThreadResponse;
+use crate::services::entitlement_service::{visible_guild_banner, visible_guild_icon};
+use crate::settings::RuntimeSettings;
 
 #[derive(Debug, Clone, FromRow)]
 pub struct GuildRow {
@@ -16,6 +20,8 @@ pub struct GuildRow {
     pub name: String,
     pub icon: Option<String>,
     pub banner: Option<String>,
+    pub banner_width: Option<u32>,
+    pub banner_height: Option<u32>,
     pub rules_channel_id: Option<String>,
     pub vanity_url_code: Option<String>,
     pub afk_channel_id: Option<String>,
@@ -27,6 +33,7 @@ pub struct GuildRow {
     pub default_message_notifications: u8,
     pub explicit_content_filter: u8,
     pub nsfw: bool,
+    pub feature_flags: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,7 +75,7 @@ pub struct Guild {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roles: Option<Vec<Role>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub emojis: Option<Vec<serde_json::Value>>,
+    pub emojis: Option<Vec<GuildEmoji>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stickers: Option<Vec<serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,15 +92,27 @@ pub struct Guild {
 
 pub type GatewayGuildProperties = Guild;
 
-impl From<GuildRow> for Guild {
-    fn from(g: GuildRow) -> Self {
+impl Guild {
+    pub fn from_row_with_settings(settings: &RuntimeSettings, g: GuildRow) -> Self {
+        let features = effective_guild_features(
+            g.discoverable,
+            g.feature_flags,
+            settings.community.premium_everyone,
+        );
+        let icon = visible_guild_icon(g.icon.as_deref(), &features);
+        let (banner, banner_width, banner_height) = visible_guild_banner(
+            g.banner.as_deref(),
+            g.banner_width,
+            g.banner_height,
+            &features,
+        );
         Self {
             id: g.id,
             name: g.name,
-            icon: g.icon,
-            banner: g.banner,
-            banner_width: None,
-            banner_height: None,
+            icon,
+            banner,
+            banner_width,
+            banner_height,
             splash: None,
             splash_width: None,
             splash_height: None,
@@ -108,11 +127,7 @@ impl From<GuildRow> for Guild {
             rules_channel_id: g.rules_channel_id,
             afk_channel_id: g.afk_channel_id,
             afk_timeout: g.afk_timeout,
-            features: if g.discoverable {
-                vec![crate::constants::guild::FEATURE_DISCOVERABLE.to_string()]
-            } else {
-                vec![]
-            },
+            features,
             badge_ids: vec![],
             verification_level: g.verification_level,
             mfa_level: 0,
@@ -147,7 +162,7 @@ pub struct GatewayGuild<M = GatewayGuildMember> {
     pub channels: Vec<ChannelResponse>,
     pub roles: Vec<Role>,
     pub members: Vec<M>,
-    pub emojis: Vec<serde_json::Value>,
+    pub emojis: Vec<GuildEmoji>,
     pub stickers: Vec<serde_json::Value>,
     pub presences: Vec<GatewayPresence>,
     pub voice_states: Vec<serde_json::Value>,

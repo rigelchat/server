@@ -7,7 +7,7 @@ use crate::AppState;
 use crate::constants::audit_log::AuditLogActionType;
 use crate::constants::channel::ChannelType;
 use crate::constants::flags::PermissionFlags;
-use crate::constants::guild::FEATURE_DISCOVERABLE;
+use crate::constants::guild::effective_guild_features;
 use crate::constants::invite::InviteType;
 use crate::constants::limits::{
     INVITE_CODE_LENGTH, MAX_INVITE_AGE_SECONDS, MAX_INVITE_CODE_LENGTH, MAX_INVITE_USES,
@@ -19,18 +19,24 @@ use crate::models::invite::{InviteChannel, InviteGuild, InviteMetadata, InviteRe
 use crate::models::rest::invites::CreateInviteRequest;
 use crate::models::serde_helpers::millis_to_iso;
 use crate::models::user::PartialUser;
+use crate::services::entitlement_service::{visible_guild_banner, visible_guild_icon};
 use crate::services::{audit_log_service, member_service, permission_service, thread};
+use crate::settings::RuntimeSettings;
 
 const SELECT_INVITE_COLS: &str = r#"
     SELECT
         i.code, i.guild_id, i.channel_id,
         i.uses, i.max_uses, i.created_at, i.expires_at,
         g.name AS guild_name, g.icon AS guild_icon, g.banner AS guild_banner,
+        g.banner_width AS guild_banner_width, g.banner_height AS guild_banner_height,
         g.description AS guild_description, g.discoverable AS guild_discoverable,
+        g.feature_flags AS guild_feature_flags,
         c.name AS channel_name, c.type AS channel_type,
         u.id AS inviter_id, u.username AS inviter_username,
         u.discriminator AS inviter_discriminator, u.global_name AS inviter_global_name,
-        u.avatar AS inviter_avatar, u.bot AS inviter_bot, u.public_flags AS inviter_public_flags
+        u.avatar AS inviter_avatar, u.avatar_color AS inviter_avatar_color,
+        u.bot AS inviter_bot, u.public_flags AS inviter_public_flags,
+        u.premium_flags AS inviter_premium_flags
     FROM invites i
     INNER JOIN guilds g ON g.id = i.guild_id
     INNER JOIN channels c ON c.id = i.channel_id
@@ -49,8 +55,11 @@ struct InviteRow {
     guild_name: String,
     guild_icon: Option<String>,
     guild_banner: Option<String>,
+    guild_banner_width: Option<u32>,
+    guild_banner_height: Option<u32>,
     guild_description: Option<String>,
     guild_discoverable: bool,
+    guild_feature_flags: u32,
     channel_name: String,
     channel_type: u32,
     inviter_id: String,
@@ -58,22 +67,41 @@ struct InviteRow {
     inviter_discriminator: String,
     inviter_global_name: Option<String>,
     inviter_avatar: Option<String>,
+    inviter_avatar_color: Option<u32>,
     inviter_bot: bool,
     inviter_public_flags: u32,
+    inviter_premium_flags: u32,
 }
 
 impl InviteRow {
-    fn into_invite_response(self, member_count: i64, presence_count: usize) -> InviteResponse {
+    fn into_invite_response(
+        self,
+        settings: &RuntimeSettings,
+        member_count: i64,
+        presence_count: usize,
+    ) -> InviteResponse {
+        let features = effective_guild_features(
+            self.guild_discoverable,
+            self.guild_feature_flags,
+            settings.community.premium_everyone,
+        );
+        let guild_icon = visible_guild_icon(self.guild_icon.as_deref(), &features);
+        let (guild_banner, guild_banner_width, guild_banner_height) = visible_guild_banner(
+            self.guild_banner.as_deref(),
+            self.guild_banner_width,
+            self.guild_banner_height,
+            &features,
+        );
         InviteResponse {
             code: self.code,
             kind: InviteType::Guild,
             guild: InviteGuild {
                 id: self.guild_id,
                 name: self.guild_name,
-                icon: self.guild_icon,
-                banner: self.guild_banner,
-                banner_width: None,
-                banner_height: None,
+                icon: guild_icon,
+                banner: guild_banner,
+                banner_width: guild_banner_width,
+                banner_height: guild_banner_height,
                 splash: None,
                 splash_width: None,
                 splash_height: None,
@@ -81,11 +109,7 @@ impl InviteRow {
                 embed_splash: None,
                 embed_splash_width: None,
                 embed_splash_height: None,
-                features: if self.guild_discoverable {
-                    vec![FEATURE_DISCOVERABLE.to_string()]
-                } else {
-                    vec![]
-                },
+                features,
                 badge_ids: vec![],
                 description: self.guild_description,
             },
@@ -94,16 +118,19 @@ impl InviteRow {
                 name: Some(self.channel_name),
                 kind: self.channel_type,
             },
-            inviter: Some(PartialUser {
-                id: self.inviter_id,
-                username: self.inviter_username,
-                discriminator: self.inviter_discriminator,
-                global_name: self.inviter_global_name,
-                avatar: self.inviter_avatar,
-                avatar_color: None,
-                bot: self.inviter_bot,
-                flags: self.inviter_public_flags,
-            }),
+            inviter: Some(
+                PartialUser {
+                    id: self.inviter_id,
+                    username: self.inviter_username,
+                    discriminator: self.inviter_discriminator,
+                    global_name: self.inviter_global_name,
+                    avatar: self.inviter_avatar,
+                    avatar_color: self.inviter_avatar_color,
+                    bot: self.inviter_bot,
+                    flags: self.inviter_public_flags,
+                }
+                .with_visible_avatar(settings, self.inviter_premium_flags),
+            ),
             member_count: Some(member_count),
             presence_count: Some(presence_count),
             expires_at: self.expires_at.map(millis_to_iso),
@@ -111,13 +138,18 @@ impl InviteRow {
         }
     }
 
-    fn into_invite_metadata(self, member_count: i64, presence_count: usize) -> InviteMetadata {
+    fn into_invite_metadata(
+        self,
+        settings: &RuntimeSettings,
+        member_count: i64,
+        presence_count: usize,
+    ) -> InviteMetadata {
         let created_at = self.created_at;
         let uses = self.uses;
         let max_uses = self.max_uses;
         let max_age = compute_max_age(created_at, self.expires_at);
         InviteMetadata {
-            invite: self.into_invite_response(member_count, presence_count),
+            invite: self.into_invite_response(settings, member_count, presence_count),
             created_at,
             uses,
             max_uses,
@@ -173,9 +205,10 @@ async fn hydrate_guild_invite_rows(
 
     let presence_count = state.count_guild_online(guild_id).await as usize;
 
+    let settings = state.settings();
     Ok(rows
         .into_iter()
-        .map(|row| row.into_invite_metadata(member_count, presence_count))
+        .map(|row| row.into_invite_metadata(&settings, member_count, presence_count))
         .collect())
 }
 
@@ -203,7 +236,8 @@ async fn fetch_invite_details(
             .await?;
 
     let online_count = state.count_guild_online(&guild_id).await as usize;
-    let invite = row.into_invite_response(member_count, online_count);
+    let settings = state.settings();
+    let invite = row.into_invite_response(&settings, member_count, online_count);
 
     Ok((guild_id, invite))
 }
@@ -482,9 +516,14 @@ pub async fn accept_invite(
         invite_code: Some(code),
         inviter_id: invite.inviter.as_ref().map(|u| u.id.as_str()),
     };
-    let inserted =
-        member_service::insert_member_tx_with_source(&mut tx, user_id, &guild_id, Some(source))
-            .await?;
+    let inserted = member_service::insert_member_tx_with_source(
+        &mut tx,
+        user_id,
+        &guild_id,
+        Some(source),
+        state.settings().community.premium_everyone,
+    )
+    .await?;
     if !inserted {
         tx.rollback().await?;
         return Ok(invite);

@@ -70,6 +70,12 @@ pub enum BucketKind {
     GuildChannelCreate,
     GuildRoleCreate,
     GuildRoleDelete,
+    GuildEmojiList,
+    GuildEmojiCreate,
+    GuildEmojiBulkCreate,
+    GuildEmojiUpdate,
+    GuildEmojiDelete,
+    EmojiMetadataRead,
     ApiWrite,
     ApiRead,
 }
@@ -109,6 +115,12 @@ impl BucketKind {
             Self::GuildChannelCreate => (10, Duration::from_secs(60)),
             Self::GuildRoleCreate => (10, Duration::from_secs(60)),
             Self::GuildRoleDelete => (10, Duration::from_secs(60)),
+            Self::GuildEmojiList => (60, Duration::from_secs(10)),
+            Self::GuildEmojiCreate => (10, Duration::from_secs(30)),
+            Self::GuildEmojiBulkCreate => (6, Duration::from_secs(60)),
+            Self::GuildEmojiUpdate => (20, Duration::from_secs(10)),
+            Self::GuildEmojiDelete => (10, Duration::from_secs(30)),
+            Self::EmojiMetadataRead => (60, Duration::from_secs(10)),
             Self::ApiWrite => (60, Duration::from_secs(10)),
             Self::ApiRead => (120, Duration::from_secs(10)),
         }
@@ -148,6 +160,12 @@ impl BucketKind {
             Self::GuildDelete => "000000000000001e",
             Self::ChannelMessageCreate => "000000000000001f",
             Self::ChannelThreadSearch => "0000000000000020",
+            Self::GuildEmojiList => "0000000000000021",
+            Self::GuildEmojiCreate => "0000000000000022",
+            Self::GuildEmojiBulkCreate => "0000000000000023",
+            Self::GuildEmojiUpdate => "0000000000000024",
+            Self::GuildEmojiDelete => "0000000000000025",
+            Self::EmojiMetadataRead => "0000000000000026",
         }
     }
 }
@@ -558,6 +576,12 @@ fn classify_route<'a>(method: &Method, path: &'a str) -> Option<(BucketKind, Opt
         (&Method::PATCH, ["users", "@me"] | ["users", "@me", "settings"]) => {
             return Some((BucketKind::UserSelfUpdate, None));
         }
+        (&Method::POST, ["users", "@me", "profile-badges", "preview"]) => {
+            return Some((BucketKind::ApiRead, None));
+        }
+        (&Method::GET, ["users", "check-tag"]) => {
+            return Some((BucketKind::AuthProbe, None));
+        }
         (&Method::GET, ["invites", _]) => {
             return Some((BucketKind::InviteLookup, None));
         }
@@ -642,6 +666,27 @@ fn classify_route<'a>(method: &Method, path: &'a str) -> Option<(BucketKind, Opt
         }
         (&Method::DELETE, ["guilds", guild_id, "roles", _]) => {
             return Some((BucketKind::GuildRoleDelete, Some(guild_id)));
+        }
+        (&Method::GET, ["guilds", guild_id, "emojis"]) => {
+            return Some((BucketKind::GuildEmojiList, Some(guild_id)));
+        }
+        (
+            &Method::POST,
+            ["guilds", guild_id, "emojis"] | ["guilds", guild_id, "emojis", "clone"],
+        ) => {
+            return Some((BucketKind::GuildEmojiCreate, Some(guild_id)));
+        }
+        (&Method::POST, ["guilds", guild_id, "emojis", "bulk"]) => {
+            return Some((BucketKind::GuildEmojiBulkCreate, Some(guild_id)));
+        }
+        (&Method::PATCH, ["guilds", guild_id, "emojis", _]) => {
+            return Some((BucketKind::GuildEmojiUpdate, Some(guild_id)));
+        }
+        (&Method::DELETE, ["guilds", guild_id, "emojis", _]) => {
+            return Some((BucketKind::GuildEmojiDelete, Some(guild_id)));
+        }
+        (&Method::GET, ["emojis", _, "metadata" | "source"]) => {
+            return Some((BucketKind::EmojiMetadataRead, None));
         }
         _ => {}
     }
@@ -993,6 +1038,38 @@ mod tests {
         assert_eq!(
             classify_route(&Method::GET, "/api/guilds/333/bans/444"),
             Some((BucketKind::GuildMembersRead, Some("333")))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/guilds/333/emojis"),
+            Some((BucketKind::GuildEmojiList, Some("333")))
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/v9/guilds/333/emojis"),
+            Some((BucketKind::GuildEmojiCreate, Some("333")))
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/guilds/333/emojis/bulk"),
+            Some((BucketKind::GuildEmojiBulkCreate, Some("333")))
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/guilds/333/emojis/clone"),
+            Some((BucketKind::GuildEmojiCreate, Some("333")))
+        );
+        assert_eq!(
+            classify_route(&Method::PATCH, "/api/guilds/333/emojis/555"),
+            Some((BucketKind::GuildEmojiUpdate, Some("333")))
+        );
+        assert_eq!(
+            classify_route(&Method::DELETE, "/api/guilds/333/emojis/555"),
+            Some((BucketKind::GuildEmojiDelete, Some("333")))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/emojis/555/metadata"),
+            Some((BucketKind::EmojiMetadataRead, None))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/v9/emojis/555/source"),
+            Some((BucketKind::EmojiMetadataRead, None))
         );
         assert_eq!(
             classify_route(&Method::GET, "/media/avatars/333/0123abcd.webp"),

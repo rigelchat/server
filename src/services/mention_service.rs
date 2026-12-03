@@ -343,10 +343,16 @@ pub async fn resolve_mentions(
         uqb.push_bind(guild_id);
         uqb.push(" AND gm.user_id = users.id)");
 
+        let settings = state.settings();
         let rows = uqb.build_query_as::<UserRow>().fetch_all(&state.db).await?;
         let by_id: HashMap<String, PartialUser> = rows
             .iter()
-            .map(|r| (r.id.clone(), PartialUser::from(r)))
+            .map(|r| {
+                (
+                    r.id.clone(),
+                    PartialUser::from_row_with_settings(&settings, r),
+                )
+            })
             .collect();
 
         candidate_users

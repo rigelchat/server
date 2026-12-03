@@ -9,6 +9,8 @@ use crate::models::serde_helpers::{
 #[derive(Debug, Deserialize)]
 pub struct CreateGuildRequest {
     pub name: String,
+    #[serde(default)]
+    pub icon: Option<String>,
     pub template: Option<GuildCreationTemplate>,
 }
 

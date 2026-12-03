@@ -3,9 +3,57 @@ use serde::{Deserialize, Serialize};
 use crate::models::serde_helpers::{TimestampInput, deserialize_double_option};
 use crate::models::user::{CustomStatusInput, GuildFolder, PartialUser, UserProfileData};
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProfileBadge {
+    pub key: String,
+    pub kind: String,
+    pub label: String,
+    pub asset: Option<String>,
+    pub asset_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub small_asset: Option<String>,
+    pub aspect_ratio: Option<f64>,
+    pub caption: Option<String>,
+    pub href: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OwnProfileBadge {
+    #[serde(flatten)]
+    pub badge: ProfileBadge,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ProfileBadgePreviewRequest {
+    pub hidden_profile_badges: Option<Vec<String>>,
+    pub premium_badge_masked: Option<bool>,
+    pub premium_badge_timestamp_hidden: Option<bool>,
+    pub premium_badge_hidden: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProfileBadgePreviewResponse {
+    pub profile_badges: Vec<ProfileBadge>,
+    pub own_badges: Vec<OwnProfileBadge>,
+}
+
+#[derive(Deserialize)]
+pub struct CheckTagQuery {
+    pub username: String,
+    #[serde(default)]
+    pub discriminator: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct CheckTagResponse {
+    pub taken: bool,
+}
+
 #[derive(Deserialize)]
 pub struct UpdateUserRequest {
     pub username: Option<String>,
+    pub discriminator: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub global_name: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -18,6 +66,10 @@ pub struct UpdateUserRequest {
     pub pronouns: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub accent_color: Option<Option<u32>>,
+    pub hidden_profile_badges: Option<Vec<String>>,
+    pub premium_badge_masked: Option<bool>,
+    pub premium_badge_timestamp_hidden: Option<bool>,
+    pub premium_badge_hidden: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -47,7 +99,7 @@ pub struct MutualGuild {
 pub struct UserProfileResponse {
     pub user: PartialUser,
     pub user_profile: UserProfileData,
-    pub profile_badges: Vec<serde_json::Value>,
+    pub profile_badges: Vec<ProfileBadge>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mutual_friends: Option<Vec<PartialUser>>,
     #[serde(skip_serializing_if = "Option::is_none")]

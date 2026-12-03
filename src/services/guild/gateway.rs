@@ -10,6 +10,7 @@ use crate::error::AppError;
 use crate::models::channel::{
     ChannelOverwriteRow, ChannelResponse, ChannelRow, ForumTag, ForumTagRow, PermissionOverwrite,
 };
+use crate::models::emoji::GuildEmoji;
 use crate::models::gateway::presence::{GatewayPresence, PresenceUser};
 use crate::models::guild::{GatewayGuild, Guild, GuildRow};
 use crate::models::guild_member::{
@@ -17,7 +18,7 @@ use crate::models::guild_member::{
     GuildMemberUserRow,
 };
 use crate::models::role::{Role, RolePerm, RoleRow};
-use crate::services::permission_service;
+use crate::services::{emoji_service, permission_service};
 
 #[derive(FromRow)]
 struct GuildRoleBatchRow {
@@ -47,6 +48,7 @@ struct GuildsBaseData {
     channels_by_guild: HashMap<String, Vec<ChannelResponse>>,
     roles_by_guild: HashMap<String, Vec<Role>>,
     role_perms_by_guild: HashMap<String, Vec<RolePerm>>,
+    emojis_by_guild: HashMap<String, Vec<GuildEmoji>>,
     online_counts: HashMap<String, u64>,
 }
 
@@ -60,6 +62,7 @@ async fn load_guilds_base_data(
             channels_by_guild: HashMap::new(),
             roles_by_guild: HashMap::new(),
             role_perms_by_guild: HashMap::new(),
+            emojis_by_guild: HashMap::new(),
             online_counts: HashMap::new(),
         });
     }
@@ -81,6 +84,7 @@ async fn load_guilds_base_data(
             channels_by_guild: HashMap::new(),
             roles_by_guild: HashMap::new(),
             role_perms_by_guild: HashMap::new(),
+            emojis_by_guild: HashMap::new(),
             online_counts: HashMap::new(),
         });
     }
@@ -195,6 +199,8 @@ async fn load_guilds_base_data(
             }));
     }
 
+    let loaded_guild_ids: Vec<String> = guilds.iter().map(|g| g.id.clone()).collect();
+    let emojis_by_guild = emoji_service::fetch_guild_emojis_batch(state, &loaded_guild_ids).await?;
     let online_counts = state.hub.count_guilds_online(guild_ids);
 
     Ok(GuildsBaseData {
@@ -202,6 +208,7 @@ async fn load_guilds_base_data(
         channels_by_guild,
         roles_by_guild,
         role_perms_by_guild,
+        emojis_by_guild,
         online_counts,
     })
 }
@@ -317,6 +324,7 @@ pub async fn build_gateway_guilds_batch(
         };
         let member_count = member_counts.get(&guild.id).copied().unwrap_or(1).max(1) as u64;
         let online_count = base.online_counts.get(&guild.id).copied().unwrap_or(0);
+        let emojis = base.emojis_by_guild.remove(&guild.id).unwrap_or_default();
 
         out.push(GatewayGuild {
             id: guild.id.clone(),
@@ -336,12 +344,12 @@ pub async fn build_gateway_guilds_batch(
                     member.communication_disabled_until,
                 ),
             }],
-            emojis: vec![],
+            emojis,
             stickers: vec![],
             presences: vec![],
             voice_states: vec![],
             threads,
-            properties: Guild::from(guild),
+            properties: Guild::from_row_with_settings(&state.settings(), guild),
         });
     }
 
@@ -457,11 +465,12 @@ async fn build_full_gateway_guilds_batch(
             .map(|m| m.joined_at)
             .unwrap_or(guild.created_at);
 
+        let settings = state.settings();
         let members: Vec<GuildMemberResponse> = raw_members
             .into_iter()
             .map(|m| {
                 let m_roles = guild_member_roles.remove(&m.user_id).unwrap_or_default();
-                m.into_member_response(m_roles)
+                m.into_member_response_with_settings(&settings, m_roles)
             })
             .collect();
 
@@ -500,6 +509,8 @@ async fn build_full_gateway_guilds_batch(
         } else {
             None
         };
+        let emojis = base.emojis_by_guild.remove(&guild.id).unwrap_or_default();
+        let settings = state.settings();
         out.push(GatewayGuild {
             id: guild.id.clone(),
             joined_at,
@@ -508,12 +519,12 @@ async fn build_full_gateway_guilds_batch(
             channels,
             roles,
             members,
-            emojis: vec![],
+            emojis,
             stickers: vec![],
             presences,
             voice_states: vec![],
             threads,
-            properties: Guild::from(guild),
+            properties: Guild::from_row_with_settings(&settings, guild),
         });
     }
 

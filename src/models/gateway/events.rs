@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::models::audit_log::AuditLogEntry;
+use crate::models::emoji::GuildEmoji;
 use crate::models::gateway::presence::GatewayPresence;
 use crate::models::guild_member::{GuildMemberFields, GuildMemberResponse};
 use crate::models::message::Message;
@@ -226,4 +227,10 @@ pub struct GuildAuditLogEntryCreateEvent {
     pub guild_id: String,
     #[serde(flatten)]
     pub entry: AuditLogEntry,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GuildEmojisUpdateEvent<'a> {
+    pub guild_id: &'a str,
+    pub emojis: &'a [GuildEmoji],
 }

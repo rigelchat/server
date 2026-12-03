@@ -662,6 +662,7 @@ async fn fetch_audit_users(
         .map(String::as_str)
         .filter(|id| *id != "0")
         .collect();
+    let settings = state.settings();
     let mut users_by_id: HashMap<String, PartialUser> = HashMap::new();
     for chunk in non_system.chunks(500) {
         let mut qb = QueryBuilder::<MySql>::new(format!(
@@ -675,7 +676,10 @@ async fn fetch_audit_users(
         qb.push(")");
         let rows: Vec<UserRow> = qb.build_query_as().fetch_all(&state.db).await?;
         for row in rows {
-            users_by_id.insert(row.id.clone(), PartialUser::from(&row));
+            users_by_id.insert(
+                row.id.clone(),
+                PartialUser::from_row_with_settings(&settings, &row),
+            );
         }
     }
 

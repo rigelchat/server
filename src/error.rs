@@ -45,6 +45,7 @@ pub enum ApiErrorCode {
     ChannelTypeConversionNotSupported,
     UnknownRole,
     MaxGuildRoles,
+    MaxEmojis,
     GuildTemplateInvalid,
     MaxForumTags,
     ForumTagNamesMustBeUnique,
@@ -110,6 +111,7 @@ impl ApiErrorCode {
             Self::ChannelTypeConversionNotSupported => "CHANNEL_TYPE_CONVERSION_NOT_SUPPORTED",
             Self::UnknownRole => "UNKNOWN_ROLE",
             Self::MaxGuildRoles => "MAX_GUILD_ROLES",
+            Self::MaxEmojis => "MAX_EMOJIS",
             Self::GuildTemplateInvalid => "GUILD_TEMPLATE_INVALID",
             Self::MaxForumTags => "MAX_FORUM_TAGS",
             Self::ForumTagNamesMustBeUnique => "FORUM_TAG_NAMES_MUST_BE_UNIQUE",
@@ -191,6 +193,11 @@ pub enum ValidationCode {
     CannotSpecifyBothBeforeAndAfter,
     MessageIdsCannotBeEmpty,
     CannotDeleteMoreThan100Messages,
+    AnimatedAvatarsRequirePremium,
+    BannersRequirePremium,
+    DiscriminatorNotSupportedOnInstance,
+    GuildBannerRequiresFeature,
+    AnimatedGuildBannerRequiresFeature,
 }
 
 impl ValidationCode {
@@ -249,6 +256,11 @@ impl ValidationCode {
             Self::CannotSpecifyBothBeforeAndAfter => "CANNOT_SPECIFY_BOTH_BEFORE_AND_AFTER",
             Self::MessageIdsCannotBeEmpty => "MESSAGE_IDS_CANNOT_BE_EMPTY",
             Self::CannotDeleteMoreThan100Messages => "CANNOT_DELETE_MORE_THAN_100_MESSAGES",
+            Self::AnimatedAvatarsRequirePremium => "ANIMATED_AVATARS_REQUIRE_PREMIUM",
+            Self::BannersRequirePremium => "BANNERS_REQUIRE_PREMIUM",
+            Self::DiscriminatorNotSupportedOnInstance => "DISCRIMINATOR_NOT_SUPPORTED_ON_INSTANCE",
+            Self::GuildBannerRequiresFeature => "GUILD_BANNER_REQUIRES_FEATURE",
+            Self::AnimatedGuildBannerRequiresFeature => "ANIMATED_GUILD_BANNER_REQUIRES_FEATURE",
         }
     }
 }
@@ -428,6 +440,14 @@ impl AppError {
             StatusCode::BAD_REQUEST,
             ApiErrorCode::MaxGuildRoles,
             "Maximum number of roles reached for this community.",
+        )
+    }
+
+    pub fn max_emojis() -> Self {
+        Self::coded(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::MaxEmojis,
+            "Maximum number of emojis reached for this community.",
         )
     }
 

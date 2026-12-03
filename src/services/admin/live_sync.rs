@@ -165,7 +165,8 @@ pub async fn apply_event(state: &AppState, event: AdminSyncEvent) {
                     .fetch_optional(&state.db)
                     .await
             {
-                let updated = Guild::from(row);
+                let settings = state.settings();
+                let updated = Guild::from_row_with_settings(&settings, row);
                 state
                     .dispatch_guild(events::GUILD_UPDATE, &updated, &guild_id)
                     .await;

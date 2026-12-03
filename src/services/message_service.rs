@@ -24,7 +24,8 @@ use crate::models::rest::messages::{
 };
 use crate::models::user::PartialUser;
 use crate::services::{
-    audit_log_service, member_service, mention_service, permission_service, queries, thread, user,
+    audit_log_service, entitlement_service, member_service, mention_service, permission_service,
+    queries, thread, user,
 };
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
 
@@ -44,8 +45,10 @@ struct MessageMentionUserRow {
     discriminator: String,
     global_name: Option<String>,
     avatar: Option<String>,
+    avatar_color: Option<u32>,
     bot: bool,
     public_flags: u32,
+    premium_flags: u32,
 }
 
 #[derive(FromRow)]
@@ -60,15 +63,15 @@ struct EditTargetRow {
     content: Option<String>,
 }
 
-fn validate_message_content(content: &str) -> Result<(), AppError> {
+fn validate_message_content(content: &str, max_length: usize) -> Result<(), AppError> {
     if content.trim().is_empty() {
         return Err(AppError::empty_message());
     }
-    if content.chars().count() > MAX_MESSAGE_LENGTH {
+    if content.chars().count() > max_length {
         return Err(AppError::validation(
             "content",
             ValidationCode::ContentExceedsMaxLength,
-            format!("Text must not exceed {MAX_MESSAGE_LENGTH} characters."),
+            format!("Text must not exceed {max_length} characters."),
         ));
     }
     if content
@@ -82,6 +85,35 @@ fn validate_message_content(content: &str) -> Result<(), AppError> {
         ));
     }
     Ok(())
+}
+
+pub(crate) async fn resolve_user_max_message_length(
+    state: &AppState,
+    user_id: &str,
+    content_chars: usize,
+) -> Result<usize, AppError> {
+    if content_chars <= MAX_MESSAGE_LENGTH {
+        return Ok(MAX_MESSAGE_LENGTH);
+    }
+    let settings = state.settings();
+    Ok(
+        entitlement_service::fetch_user_entitlement(&state.db, &settings, user_id)
+            .await?
+            .map_or(MAX_MESSAGE_LENGTH, |ent| ent.max_message_length),
+    )
+}
+
+async fn validate_message_content_for_user(
+    state: &AppState,
+    user_id: &str,
+    content: &str,
+) -> Result<(), AppError> {
+    if content.trim().is_empty() {
+        return Err(AppError::empty_message());
+    }
+    let max_length =
+        resolve_user_max_message_length(state, user_id, content.chars().count()).await?;
+    validate_message_content(content, max_length)
 }
 
 fn validate_nonce(raw: Option<String>) -> Result<Option<String>, AppError> {
@@ -214,7 +246,7 @@ pub async fn hydrate_messages(
             r#"
             SELECT
                 mm.message_id, u.id, u.username, u.discriminator, u.global_name,
-                u.avatar, u.bot, u.public_flags
+                u.avatar, u.avatar_color, u.bot, u.public_flags, u.premium_flags
             FROM message_mentions mm
             INNER JOIN users u ON u.id = mm.user_id
             WHERE mm.message_id IN (
@@ -226,24 +258,25 @@ pub async fn hydrate_messages(
         }
         mqb.push(")");
 
+        let settings = state.settings();
         let m_rows = mqb
             .build_query_as::<MessageMentionUserRow>()
             .fetch_all(&state.db)
             .await?;
         for r in m_rows {
-            mentions_by_msg
-                .entry(r.message_id)
-                .or_default()
-                .push(PartialUser {
+            mentions_by_msg.entry(r.message_id).or_default().push(
+                PartialUser {
                     id: r.id,
                     username: r.username,
                     discriminator: r.discriminator,
                     global_name: r.global_name,
                     avatar: r.avatar,
-                    avatar_color: None,
+                    avatar_color: r.avatar_color,
                     bot: r.bot,
                     flags: r.public_flags,
-                });
+                }
+                .with_visible_avatar(&settings, r.premium_flags),
+            );
         }
         for users in mentions_by_msg.values_mut() {
             users.sort_unstable_by_key(|u| u.id.parse::<u64>().unwrap_or(0));
@@ -285,11 +318,12 @@ pub async fn hydrate_messages(
         HashMap::new()
     };
 
+    let settings = state.settings();
     let has_thread_mask = !MessageFlags::HAS_THREAD.bits();
 
     let mut hydrated_refs: HashMap<String, Message> = HashMap::with_capacity(ref_rows.len());
     for row in ref_rows {
-        let mut msg = Message::from(row);
+        let mut msg = row.into_message_with_settings(&settings);
         if let Some(users) = mentions_by_msg.get(&msg.id) {
             msg.mentions = users.clone();
         }
@@ -309,7 +343,7 @@ pub async fn hydrate_messages(
 
     let mut messages = Vec::with_capacity(rows.len());
     for row in rows {
-        let mut msg = Message::from(row);
+        let mut msg = row.into_message_with_settings(&settings);
         if let Some(users) = mentions_by_msg.remove(&msg.id) {
             msg.mentions = users;
         }
@@ -461,7 +495,7 @@ pub async fn create_message(
     payload: CreateMessageRequest,
 ) -> Result<Message, AppError> {
     let content = payload.content.unwrap_or_default();
-    validate_message_content(&content)?;
+    validate_message_content_for_user(state, user_id, &content).await?;
     let nonce = validate_nonce(payload.nonce)?;
 
     let allowed_create_flags =
@@ -890,7 +924,7 @@ pub async fn edit_message(
     let content_changed = payload.content.is_some();
     let next_content = match payload.content {
         Some(c) => {
-            validate_message_content(&c)?;
+            validate_message_content_for_user(state, user_id, &c).await?;
             c
         }
         None => target.content.unwrap_or_default(),
@@ -1544,9 +1578,26 @@ mod tests {
 
     #[test]
     fn validates_message_content_and_nonce() {
-        assert!(validate_message_content("   ").is_err());
-        assert!(validate_message_content("hello").is_ok());
-        assert!(validate_message_content(&"a".repeat(MAX_MESSAGE_LENGTH + 1)).is_err());
+        assert!(validate_message_content("   ", MAX_MESSAGE_LENGTH).is_err());
+        assert!(validate_message_content("hello", MAX_MESSAGE_LENGTH).is_ok());
+        assert!(
+            validate_message_content(&"a".repeat(MAX_MESSAGE_LENGTH + 1), MAX_MESSAGE_LENGTH)
+                .is_err()
+        );
+        assert!(
+            validate_message_content(
+                &"a".repeat(crate::constants::limits::MAX_MESSAGE_LENGTH_PREMIUM),
+                crate::constants::limits::MAX_MESSAGE_LENGTH_PREMIUM,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_message_content(
+                &"a".repeat(crate::constants::limits::MAX_MESSAGE_LENGTH_PREMIUM + 1),
+                crate::constants::limits::MAX_MESSAGE_LENGTH_PREMIUM,
+            )
+            .is_err()
+        );
 
         assert_eq!(validate_nonce(None).unwrap(), None);
         assert_eq!(validate_nonce(Some("   ".to_string())).unwrap(), None);

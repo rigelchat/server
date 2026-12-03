@@ -183,7 +183,11 @@ pub async fn list_bans(
     .fetch_all(&state.db)
     .await?;
 
-    Ok(rows.into_iter().map(GuildBanRow::into_response).collect())
+    let settings = state.settings();
+    Ok(rows
+        .into_iter()
+        .map(|row| row.into_response_with_settings(&settings))
+        .collect())
 }
 
 pub async fn get_ban(
@@ -217,7 +221,8 @@ pub async fn get_ban(
         return Err(AppError::unknown_ban());
     }
 
-    Ok(row.into_response())
+    let settings = state.settings();
+    Ok(row.into_response_with_settings(&settings))
 }
 
 pub async fn ban_member(

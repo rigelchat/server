@@ -3,6 +3,7 @@ use sqlx::FromRow;
 
 use crate::models::serde_helpers::{serialize_millis_iso, serialize_millis_iso_opt};
 use crate::models::user::PartialUser;
+use crate::settings::RuntimeSettings;
 
 #[derive(Debug, Clone, FromRow)]
 pub struct GuildBanRow {
@@ -15,20 +16,22 @@ pub struct GuildBanRow {
     pub discriminator: Option<String>,
     pub global_name: Option<String>,
     pub avatar: Option<String>,
+    pub avatar_color: Option<u32>,
     pub bot: Option<bool>,
     pub public_flags: Option<u32>,
+    pub premium_flags: Option<u32>,
 }
 
 impl GuildBanRow {
     pub const SELECT_FROM: &'static str = r#"
         SELECT
             gb.user_id, gb.reason, gb.moderator_id, gb.banned_at, gb.expires_at,
-            u.username, u.discriminator, u.global_name, u.avatar, u.bot, u.public_flags
+            u.username, u.discriminator, u.global_name, u.avatar, u.avatar_color, u.bot, u.public_flags, u.premium_flags
         FROM guild_bans gb
         LEFT JOIN users u ON u.id = gb.user_id
     "#;
 
-    pub fn into_response(self) -> GuildBanResponse {
+    pub fn into_response_with_settings(self, settings: &RuntimeSettings) -> GuildBanResponse {
         let user = match self.username {
             Some(username) => PartialUser {
                 id: self.user_id,
@@ -36,10 +39,11 @@ impl GuildBanRow {
                 discriminator: self.discriminator.unwrap_or_else(|| "0000".to_string()),
                 global_name: self.global_name,
                 avatar: self.avatar,
-                avatar_color: None,
+                avatar_color: self.avatar_color,
                 bot: self.bot.unwrap_or(false),
                 flags: self.public_flags.unwrap_or(0),
-            },
+            }
+            .with_visible_avatar(settings, self.premium_flags.unwrap_or(0)),
             None => PartialUser::deleted(self.user_id),
         };
         GuildBanResponse {
@@ -79,10 +83,14 @@ mod tests {
             discriminator: None,
             global_name: None,
             avatar: None,
+            avatar_color: None,
             bot: None,
             public_flags: None,
+            premium_flags: None,
         };
-        let json = serde_json::to_value(row.into_response()).unwrap();
+        let json =
+            serde_json::to_value(row.into_response_with_settings(&RuntimeSettings::default()))
+                .unwrap();
         assert_eq!(json["user"]["id"], "1489002177550843906");
         assert_eq!(json["user"]["username"], "DeletedUser");
         assert_eq!(json["user"]["discriminator"], "0000");

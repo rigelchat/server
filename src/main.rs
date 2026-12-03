@@ -49,6 +49,7 @@ async fn run_server() {
     rigel_server::services::media_service::ensure_media_dirs(&config.media_dir)
         .expect("Failed to initialize media storage directories");
 
+    utils::assets::ensure_builtin_badges();
     utils::assets::spawn_emoji_sync();
 
     let db = db::init(&config.database_url, config.db_max_connections)

@@ -3,11 +3,15 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
-use crate::constants::flags::UserFlags;
+use crate::constants::flags::{PremiumFlags, UserFlags, UserPremiumType};
 use crate::constants::limits::{MAX_CUSTOM_STATUS_TEXT_LENGTH, MAX_EMOJI_NAME_LENGTH};
 use crate::constants::user::{DEFAULT_AFK_TIMEOUT, DEFAULT_LOCALE, DEFAULT_STATUS, DEFAULT_THEME};
 use crate::error::{AppError, ValidationCode};
 use crate::models::serde_helpers::{TimestampInput, millis_to_iso};
+use crate::services::entitlement_service::{
+    UserEntitlement, parse_hidden_profile_badges, visible_public_user_flags,
+};
+use crate::settings::RuntimeSettings;
 use crate::utils::snowflake::validate_snowflake;
 
 #[derive(Debug, Clone, FromRow)]
@@ -23,11 +27,16 @@ pub struct UserRow {
     pub global_name: Option<String>,
     pub discriminator: String,
     pub avatar: Option<String>,
+    pub avatar_color: Option<u32>,
     pub banner: Option<String>,
+    pub banner_color: Option<u32>,
+    pub premium_flags: u32,
+    pub premium_since: Option<u64>,
+    pub hidden_profile_badges: Option<String>,
 }
 
 impl UserRow {
-    pub const SELECT_COLS: &'static str = "id, created_at, bot, public_flags, username, email, verified, password_hash, global_name, discriminator, avatar, banner";
+    pub const SELECT_COLS: &'static str = "id, created_at, bot, public_flags, username, email, verified, password_hash, global_name, discriminator, avatar, avatar_color, banner, banner_color, premium_flags, premium_since, hidden_profile_badges";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,20 +78,27 @@ impl PartialUser {
             flags: UserFlags::STAFF.bits(),
         }
     }
-}
 
-impl From<&UserRow> for PartialUser {
-    fn from(u: &UserRow) -> Self {
+    pub fn from_row_with_settings(settings: &RuntimeSettings, u: &UserRow) -> Self {
+        let ent = UserEntitlement::resolve(settings, u.bot, u.premium_flags);
+        let hidden = parse_hidden_profile_badges(u.hidden_profile_badges.as_deref());
         Self {
             id: u.id.clone(),
             username: u.username.clone(),
             discriminator: u.discriminator.clone(),
             global_name: u.global_name.clone(),
-            avatar: u.avatar.clone(),
-            avatar_color: None,
+            avatar: ent.visible_avatar(u.avatar.as_deref()),
+            avatar_color: u.avatar_color,
             bot: u.bot,
-            flags: u.public_flags,
+            flags: visible_public_user_flags(u.public_flags, &hidden),
         }
+    }
+
+    /// Strip animated avatar prefixes when the user lacks animated avatar entitlement.
+    pub fn with_visible_avatar(mut self, settings: &RuntimeSettings, premium_flags: u32) -> Self {
+        let ent = UserEntitlement::resolve(settings, self.bot, premium_flags);
+        self.avatar = ent.visible_avatar(self.avatar.as_deref());
+        self
     }
 }
 
@@ -96,7 +112,7 @@ pub struct CurrentUser {
     pub avatar_color: Option<u32>,
     pub accent_color: Option<u32>,
     pub banner: Option<String>,
-    pub banner_color: Option<String>,
+    pub banner_color: Option<u32>,
     pub bio: Option<String>,
     pub pronouns: Option<String>,
     pub email: Option<String>,
@@ -150,21 +166,47 @@ pub struct CurrentUser {
 }
 
 impl CurrentUser {
-    pub fn from_row(user: UserRow, profile: Option<UserProfileRow>) -> Self {
+    pub fn from_row_with_settings(
+        settings: &RuntimeSettings,
+        user: UserRow,
+        profile: Option<UserProfileRow>,
+    ) -> Self {
         let created_iso = millis_to_iso(user.created_at);
         let is_staff = UserFlags::from_bits_truncate(user.public_flags).contains(UserFlags::STAFF);
         let has_password = user.password_hash.is_some();
+        let ent = UserEntitlement::resolve(settings, user.bot, user.premium_flags);
+        let pflags = PremiumFlags::from_bits_truncate(user.premium_flags);
+        let hidden_profile_badges =
+            parse_hidden_profile_badges(user.hidden_profile_badges.as_deref());
+        let visible_flags = visible_public_user_flags(user.public_flags, &hidden_profile_badges);
+        let (visible_banner, visible_banner_color) =
+            ent.visible_banner(user.banner.as_deref(), user.banner_color);
+        let premium_type = if ent.is_premium && !user.bot {
+            if pflags.contains(PremiumFlags::BADGE_MASKED) {
+                UserPremiumType::Subscription.as_u8()
+            } else {
+                ent.effective_premium_type().as_u8()
+            }
+        } else {
+            UserPremiumType::None.as_u8()
+        };
+        let premium_since = if ent.is_premium && !user.bot {
+            user.premium_since.map(millis_to_iso)
+        } else {
+            None
+        };
+        let premium_badge_hidden = hidden_profile_badges.iter().any(|k| k == "premium");
 
         Self {
             id: user.id,
             username: user.username,
             discriminator: user.discriminator,
             global_name: user.global_name,
-            avatar: user.avatar,
-            avatar_color: None,
+            avatar: ent.visible_avatar(user.avatar.as_deref()),
+            avatar_color: user.avatar_color,
             accent_color: profile.as_ref().and_then(|p| p.accent_color),
-            banner: user.banner,
-            banner_color: None,
+            banner: visible_banner,
+            banner_color: visible_banner_color,
             bio: profile.as_ref().and_then(|p| p.bio.clone()),
             pronouns: profile.and_then(|p| p.pronouns),
             email: user.email,
@@ -175,14 +217,14 @@ impl CurrentUser {
             bot: user.bot,
             authenticator_types: vec![],
             nsfw_allowed: true,
-            flags: user.public_flags,
+            flags: visible_flags,
             is_staff,
             acls: vec![],
             required_actions: vec![],
-            traits: vec![],
+            traits: ent.traits(),
             timezone: None,
             timezone_privacy_flags: 0,
-            hidden_profile_badges: vec![],
+            hidden_profile_badges,
             account_limited: false,
             claimed: has_password,
             account_tier: if has_password {
@@ -199,22 +241,22 @@ impl CurrentUser {
             has_password,
             date_of_birth_required: false,
             profile_restricted: false,
-            premium_type: 0,
-            premium_since: None,
+            premium_type,
+            premium_since,
             premium_until: None,
             premium_billing_cycle: None,
             premium_lifetime_sequence: None,
             premium_grace_ends_at: None,
-            premium_badge_masked: false,
-            premium_badge_hidden: false,
+            premium_badge_masked: pflags.contains(PremiumFlags::BADGE_MASKED),
+            premium_badge_hidden,
             premium_badge_sequence_hidden: false,
-            premium_badge_timestamp_hidden: false,
+            premium_badge_timestamp_hidden: pflags.contains(PremiumFlags::BADGE_TIMESTAMP_HIDDEN),
             premium_discriminator: false,
-            premium_enabled_override: false,
-            premium_perks_disabled: false,
-            premium_purchase_disabled: false,
+            premium_enabled_override: pflags.contains(PremiumFlags::ENABLED_OVERRIDE),
+            premium_perks_disabled: pflags.contains(PremiumFlags::PERKS_DISABLED),
+            premium_purchase_disabled: true,
             premium_will_cancel: false,
-            has_dismissed_premium_onboarding: false,
+            has_dismissed_premium_onboarding: ent.is_premium,
             has_ever_purchased: false,
             has_unread_gift_inventory: false,
             unread_gift_inventory_count: 0,

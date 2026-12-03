@@ -6,6 +6,7 @@ use rigel_server::services::media_service::{
     self, MediaStorageTarget, MediaUploadKind, decode_and_validate_upload,
 };
 use rigel_server::settings::RegistrationMode;
+use serde_json::Value;
 
 use crate::{spawn_test_server_with_config, test_config_with_media_dir, test_settings};
 
@@ -43,6 +44,121 @@ fn animated_gif_base64() -> String {
         "data:image/gif;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
     )
+}
+
+#[tokio::test]
+async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
+    let tmp = std::env::temp_dir().join(format!("rigel_wk_media_{}", uuid::Uuid::new_v4()));
+    let cfg = test_config_with_media_dir(vec!["*".to_string()], tmp.to_string_lossy().into_owned());
+    let (base, store) =
+        spawn_test_server_with_config(cfg, test_settings(RegistrationMode::Open)).await;
+    let client = reqwest::Client::new();
+
+    // 1. Default (`community.premium_everyone = false`): targeted rules, billing disabled
+    let res = client
+        .get(format!("{base}/.well-known/fluxer"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let json: Value = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
+
+    assert_eq!(json["endpoints"]["media"], "http://127.0.0.1:3000/media");
+    assert_eq!(json["features"]["premium_enabled"], false);
+    assert_eq!(json["features"]["stripe_enabled"], false);
+    assert_eq!(json["features"]["account_identity"], "username");
+    assert_eq!(json["features"]["tag_style"], "none");
+    assert_eq!(json["limits"]["defaultsHash"], "targeted");
+    assert_eq!(
+        json["limits"]["traitDefinitions"],
+        serde_json::json!(["premium"])
+    );
+
+    let default_overrides = &json["limits"]["rules"][0]["overrides"];
+    assert_eq!(default_overrides["avatar_max_size"], 10 * 1024 * 1024);
+    assert_eq!(default_overrides["emoji_max_size"], 512 * 1024);
+    assert_eq!(default_overrides["feature_animated_avatar"], 0);
+    assert_eq!(default_overrides["feature_animated_banner"], 0);
+    assert_eq!(default_overrides["feature_custom_discriminator"], 0);
+    assert_eq!(default_overrides["max_message_length"], 2000);
+    assert_eq!(default_overrides["max_guilds"], 100);
+    assert_eq!(default_overrides["max_guild_emojis"], 500);
+    assert_eq!(default_overrides["max_guild_emojis_static"], 250);
+    assert_eq!(default_overrides["max_guild_emojis_animated"], 250);
+    assert!(
+        default_overrides
+            .get("feature_per_guild_profiles")
+            .is_none()
+    );
+
+    let rules = json["limits"]["rules"].as_array().unwrap();
+    assert!(rules.iter().any(|r| {
+        r["id"] == "premium"
+            && r["filters"]["traits"] == serde_json::json!(["premium"])
+            && r["overrides"]["max_message_length"] == 4000
+            && r["overrides"]["max_guilds"] == 200
+            && r["overrides"]["feature_animated_avatar"] == 1
+    }));
+    assert!(rules.iter().any(|r| {
+        r["id"] == "more_emoji"
+            && r["filters"]["guildFeatures"] == serde_json::json!(["MORE_EMOJI"])
+            && r["overrides"]["max_guild_emojis"] == 1000
+    }));
+    assert!(rules.iter().any(|r| {
+        r["id"] == "unlimited_emoji"
+            && r["filters"]["guildFeatures"] == serde_json::json!(["UNLIMITED_EMOJI"])
+            && r["overrides"]["max_guild_emojis"] == 999_999
+    }));
+    assert!(rules.iter().any(|r| {
+        r["id"] == "very_large_guild"
+            && r["filters"]["guildFeatures"] == serde_json::json!(["VERY_LARGE_GUILD"])
+            && r["overrides"]["max_guild_members"] == 10_000_000
+    }));
+
+    // 2. Flip `community.premium_everyone = true`: global defaults, billing still disabled
+    let mut updated = test_settings(RegistrationMode::Open);
+    updated.community.premium_everyone = true;
+    store.replace(2, updated);
+
+    let global_res = client
+        .get(format!("{base}/.well-known/fluxer"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(global_res.status(), StatusCode::OK);
+    let global_json: Value = serde_json::from_slice(&global_res.bytes().await.unwrap()).unwrap();
+    assert_eq!(global_json["features"]["premium_enabled"], false);
+    assert_eq!(global_json["limits"]["defaultsHash"], "everyone");
+    assert_eq!(
+        global_json["limits"]["traitDefinitions"],
+        serde_json::json!([])
+    );
+    let global_defaults = &global_json["limits"]["rules"][0]["overrides"];
+    assert_eq!(global_defaults["feature_animated_avatar"], 1);
+    assert_eq!(global_defaults["feature_animated_banner"], 1);
+    assert_eq!(global_defaults["feature_custom_discriminator"], 0);
+    assert_eq!(global_defaults["max_message_length"], 4000);
+    assert_eq!(global_defaults["max_guilds"], 200);
+    assert_eq!(global_defaults["max_guild_emojis"], 999_999);
+
+    // 3. Built-in static badge icons are served from /static/badges/
+    for badge_name in ["staff", "premium"] {
+        let badge_res = client
+            .get(format!("{base}/static/badges/{badge_name}.webp"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(badge_res.status(), StatusCode::OK, "badge={badge_name}");
+        assert_eq!(
+            badge_res
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("image/webp")
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]

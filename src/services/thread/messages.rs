@@ -158,6 +158,7 @@ pub async fn dispatch_thread_after_message(
     }
 
     if let Some((mut added_member, member_count)) = added_info {
+        let settings = state.settings();
         let gm = sqlx::query_as::<_, GuildMemberUserRow>(&format!(
             "{} WHERE gm.guild_id = ? AND gm.user_id = ?",
             GuildMemberUserRow::SELECT_FROM
@@ -168,7 +169,7 @@ pub async fn dispatch_thread_after_message(
         .await
         .ok()
         .flatten()
-        .map(|mr| GuildMemberUserRow::into_member_response(mr, Vec::new()));
+        .map(|mr| mr.into_member_response_with_settings(&settings, Vec::new()));
         let gm = match gm {
             Some(mut m) => {
                 m.member.roles = queries::fetch_member_roles(&state.db, &ctx.row.guild_id, user_id)

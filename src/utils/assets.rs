@@ -16,6 +16,31 @@ const MAX_SVG_FILES: usize = 5_000;
 const MAX_SINGLE_SVG_BYTES: usize = 256 * 1024;
 const MAX_TOTAL_SVG_BYTES: usize = 64 * 1024 * 1024;
 
+const BADGE_DIR: &str = "static/badges";
+const STAFF_BADGE_BYTES: &[u8] = include_bytes!("../../static/badges/staff.webp");
+const PREMIUM_BADGE_BYTES: &[u8] = include_bytes!("../../static/badges/premium.webp");
+const BUILTIN_BADGES: &[(&str, &[u8])] = &[
+    ("staff.webp", STAFF_BADGE_BYTES),
+    ("premium.webp", PREMIUM_BADGE_BYTES),
+];
+
+/// Materialize built-in Fluxer static badge icons under `static/badges/` if missing.
+pub fn ensure_builtin_badges() {
+    let dir = Path::new(BADGE_DIR);
+    if let Err(err) = fs::create_dir_all(dir) {
+        warn!(error = %err, "Failed to create static/badges directory");
+        return;
+    }
+    for &(filename, bytes) in BUILTIN_BADGES {
+        let target = dir.join(filename);
+        if !target.exists()
+            && let Err(err) = fs::write(&target, bytes)
+        {
+            warn!(error = %err, file = %target.display(), "Failed to write built-in badge asset");
+        }
+    }
+}
+
 pub fn spawn_emoji_sync() {
     if Path::new(READY_MARKER).exists() {
         return;

@@ -12,6 +12,23 @@ async fn auth_rejection_validation_and_closed_registration_work_deterministicall
 
     for (method, path) in [
         (reqwest::Method::GET, "/api/users/@me"),
+        (reqwest::Method::GET, "/api/users/check-tag?username=alice"),
+        (
+            reqwest::Method::GET,
+            "/api/users/check-tag?username=alice&discriminator=0000",
+        ),
+        (
+            reqwest::Method::GET,
+            "/api/v9/users/check-tag?username=alice&discriminator=0000",
+        ),
+        (
+            reqwest::Method::POST,
+            "/api/users/@me/profile-badges/preview",
+        ),
+        (
+            reqwest::Method::POST,
+            "/api/v9/users/@me/profile-badges/preview",
+        ),
         (reqwest::Method::GET, "/api/users/@me/guilds"),
         (reqwest::Method::PATCH, "/api/users/@me/settings"),
         (reqwest::Method::POST, "/api/guilds"),
@@ -47,6 +64,14 @@ async fn auth_rejection_validation_and_closed_registration_work_deterministicall
         ),
         (reqwest::Method::GET, "/api/guilds/123456/audit-logs"),
         (reqwest::Method::GET, "/api/v9/guilds/123456/audit-logs"),
+        (reqwest::Method::GET, "/api/guilds/123456/emojis"),
+        (reqwest::Method::POST, "/api/guilds/123456/emojis"),
+        (reqwest::Method::POST, "/api/guilds/123456/emojis/bulk"),
+        (reqwest::Method::POST, "/api/guilds/123456/emojis/clone"),
+        (reqwest::Method::PATCH, "/api/guilds/123456/emojis/789012"),
+        (reqwest::Method::DELETE, "/api/guilds/123456/emojis/789012"),
+        (reqwest::Method::GET, "/api/emojis/789012/metadata"),
+        (reqwest::Method::GET, "/api/emojis/789012/source"),
     ] {
         let res = client
             .request(method, format!("{base}{path}"))

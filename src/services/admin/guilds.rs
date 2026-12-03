@@ -314,7 +314,8 @@ pub async fn list_guilds_page(
     Ok(GuildListPage { items, total })
 }
 
-pub async fn delete_guild(db: &MySqlPool, guild_id: &str) -> Result<(), AppError> {
+pub async fn delete_guild(db: &MySqlPool, media_dir: &str, guild_id: &str) -> Result<(), AppError> {
+    let emoji_ids = crate::services::emoji_service::fetch_guild_emoji_ids(db, guild_id).await;
     let res = sqlx::query("DELETE FROM guilds WHERE id = ?")
         .bind(guild_id)
         .execute(db)
@@ -322,6 +323,7 @@ pub async fn delete_guild(db: &MySqlPool, guild_id: &str) -> Result<(), AppError
     if res.rows_affected() == 0 {
         return Err(AppError::unknown_guild());
     }
+    crate::services::media_service::delete_guild_media_assets(media_dir, guild_id, emoji_ids).await;
     Ok(())
 }
 

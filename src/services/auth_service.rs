@@ -397,7 +397,7 @@ pub async fn login(state: &AppState, payload: LoginRequest) -> Result<LoginRespo
 
     tx.commit().await?;
 
-    let partial = PartialUser::from(&user);
+    let partial = PartialUser::from_row_with_settings(&settings, &user);
     if let Some(code) = payload
         .invite_code
         .as_deref()

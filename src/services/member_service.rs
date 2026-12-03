@@ -21,7 +21,9 @@ use crate::models::gateway::events::{
 use crate::models::guild_member::{GuildMemberResponse, GuildMemberUserRow, is_timeout_active};
 use crate::models::rest::guilds::{UpdateCurrentMemberRequest, UpdateGuildMemberRequest};
 use crate::models::serde_helpers::{TimestampInput, millis_to_iso};
-use crate::services::{audit_log_service, guild, permission_service, queries, role};
+use crate::services::{
+    audit_log_service, entitlement_service, guild, permission_service, queries, role,
+};
 use crate::utils::snowflake::validate_snowflake;
 
 pub async fn is_member_conn(
@@ -74,8 +76,9 @@ pub async fn insert_member_tx(
     conn: &mut sqlx::MySqlConnection,
     user_id: &str,
     guild_id: &str,
+    premium_everyone: bool,
 ) -> Result<bool, AppError> {
-    insert_member_tx_with_source(conn, user_id, guild_id, None).await
+    insert_member_tx_with_source(conn, user_id, guild_id, None, premium_everyone).await
 }
 
 pub async fn insert_member_tx_with_source(
@@ -83,6 +86,7 @@ pub async fn insert_member_tx_with_source(
     user_id: &str,
     guild_id: &str,
     source: Option<JoinSource<'_>>,
+    premium_everyone: bool,
 ) -> Result<bool, AppError> {
     let guild_exists: Option<(String,)> = sqlx::query_as("SELECT id FROM guilds WHERE id = ?")
         .bind(guild_id)
@@ -93,15 +97,15 @@ pub async fn insert_member_tx_with_source(
         return Err(AppError::unknown_guild());
     }
 
-    // Lock target user row to serialize against concurrent bans and enforce MAX_GUILDS_PER_USER.
-    let user_exists: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM users WHERE id = ? FOR UPDATE")
+    // Lock target user row to serialize against concurrent bans and enforce max guilds limit.
+    let user_row: Option<(bool, u32)> =
+        sqlx::query_as("SELECT bot, premium_flags FROM users WHERE id = ? FOR UPDATE")
             .bind(user_id)
             .fetch_optional(&mut *conn)
             .await?;
-    if user_exists.is_none() {
+    let Some((user_bot, user_premium_flags)) = user_row else {
         return Err(AppError::unknown_user());
-    }
+    };
 
     let banned: Option<(String, Option<u64>)> = sqlx::query_as(
         "SELECT id, expires_at FROM guild_bans WHERE guild_id = ? AND user_id = ? ORDER BY (expires_at IS NULL) DESC, expires_at DESC LIMIT 1",
@@ -138,12 +142,18 @@ pub async fn insert_member_tx_with_source(
         return Ok(false);
     }
 
+    let max_guilds =
+        if entitlement_service::has_user_premium(premium_everyone, user_bot, user_premium_flags) {
+            crate::constants::limits::MAX_GUILDS_PREMIUM
+        } else {
+            MAX_GUILDS_PER_USER
+        };
     let joined_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM guild_members WHERE user_id = ?")
             .bind(user_id)
             .fetch_one(&mut *conn)
             .await?;
-    if joined_count >= MAX_GUILDS_PER_USER {
+    if joined_count >= max_guilds {
         return Err(AppError::max_guilds());
     }
 
@@ -210,7 +220,14 @@ pub async fn add_member_to_guild_with_source(
     source: Option<JoinSource<'_>>,
 ) -> Result<(), AppError> {
     let mut tx = state.db.begin().await?;
-    let inserted = insert_member_tx_with_source(&mut tx, user_id, guild_id, source).await?;
+    let inserted = insert_member_tx_with_source(
+        &mut tx,
+        user_id,
+        guild_id,
+        source,
+        state.settings().community.premium_everyone,
+    )
+    .await?;
     tx.commit().await?;
 
     if inserted {
@@ -540,11 +557,12 @@ pub async fn get_guild_members(
     let mut roles_by_user =
         queries::fetch_member_roles_for_users(&state.db, guild_id, &user_ids).await?;
 
+    let settings = state.settings();
     Ok(rows
         .into_iter()
         .map(|m| {
             let roles = roles_by_user.remove(&m.user_id).unwrap_or_default();
-            m.into_member_response(roles)
+            m.into_member_response_with_settings(&settings, roles)
         })
         .collect())
 }
@@ -684,7 +702,8 @@ async fn mutate_member_role(
 
     let changed = res.rows_affected() > 0;
     let updated_member = if changed {
-        Some(fetch_member_response_tx(&mut tx, guild_id, target_user_id).await?)
+        let settings = state.settings();
+        Some(fetch_member_response_tx(&mut tx, &settings, guild_id, target_user_id).await?)
     } else {
         None
     };
@@ -1127,7 +1146,8 @@ pub async fn update_member(
         }
     }
 
-    let member = fetch_member_response_tx(&mut tx, guild_id, target_user_id).await?;
+    let settings = state.settings();
+    let member = fetch_member_response_tx(&mut tx, &settings, guild_id, target_user_id).await?;
     tx.commit().await?;
 
     if changed {
@@ -1254,7 +1274,8 @@ pub async fn fetch_member_response_with_roles(
     preloaded_roles: Option<Vec<String>>,
 ) -> Result<GuildMemberResponse, AppError> {
     let mut conn = state.db.acquire().await?;
-    fetch_member_response_conn(&mut conn, guild_id, user_id, preloaded_roles).await
+    let settings = state.settings();
+    fetch_member_response_conn(&mut conn, &settings, guild_id, user_id, preloaded_roles).await
 }
 
 async fn fetch_member_response(
@@ -1267,14 +1288,16 @@ async fn fetch_member_response(
 
 async fn fetch_member_response_tx(
     conn: &mut sqlx::MySqlConnection,
+    settings: &crate::settings::RuntimeSettings,
     guild_id: &str,
     user_id: &str,
 ) -> Result<GuildMemberResponse, AppError> {
-    fetch_member_response_conn(conn, guild_id, user_id, None).await
+    fetch_member_response_conn(conn, settings, guild_id, user_id, None).await
 }
 
 async fn fetch_member_response_conn(
     conn: &mut sqlx::MySqlConnection,
+    settings: &crate::settings::RuntimeSettings,
     guild_id: &str,
     user_id: &str,
     preloaded_roles: Option<Vec<String>>,
@@ -1294,7 +1317,7 @@ async fn fetch_member_response_conn(
         None => queries::fetch_member_roles(&mut *conn, guild_id, user_id).await?,
     };
 
-    Ok(row.into_member_response(roles))
+    Ok(row.into_member_response_with_settings(settings, roles))
 }
 
 #[cfg(test)]

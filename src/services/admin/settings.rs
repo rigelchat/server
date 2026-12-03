@@ -181,6 +181,9 @@ pub fn apply_setting_to_struct(
                 }
             };
         }
+        "community.premium_everyone" => {
+            settings.community.premium_everyone = parse_strict_bool(key, raw_value)?;
+        }
         "branding.name" => {
             let trimmed = raw_value.map(str::trim).unwrap_or("");
             if trimmed.is_empty() || trimmed.chars().count() > 100 {

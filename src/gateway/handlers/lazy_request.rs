@@ -274,12 +274,13 @@ async fn load_guild_member_list_base(
         let nick = row.nick.clone();
         let joined_at = row.joined_at;
         let communication_disabled_until = row.communication_disabled_until;
+        let settings = state.settings();
         members.push(PrecomputedGuildMember {
             base_perms,
             is_visibly_online,
             hoisted_idx,
             member: SnapshotMember {
-                user: row.into_partial_user(),
+                user: row.into_partial_user_with_settings(&settings),
                 nick,
                 roles,
                 joined_at,

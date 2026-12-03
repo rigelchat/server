@@ -206,8 +206,9 @@ pub async fn handle(session_id: &str, state: &AppState, payload: IdentifyPayload
     let can_use_threads = is_bot
         || SessionFlags::from_bits_truncate(session_flags).contains(SessionFlags::CHANNEL_THREADS);
     let custom_status = user_settings.custom_status.clone();
-    let user_summary = PartialUser::from(&user_row);
-    let current_user = CurrentUser::from_row(user_row, profile);
+    let settings = state.settings();
+    let user_summary = PartialUser::from_row_with_settings(&settings, &user_row);
+    let current_user = CurrentUser::from_row_with_settings(&settings, user_row, profile);
 
     // Re-verify auth session right before registering in hub to close IDENTIFY TOCTOU windows.
     match auth_service::is_session_active_fresh(state, &auth_session_id, &user_id).await {

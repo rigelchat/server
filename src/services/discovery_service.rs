@@ -8,8 +8,8 @@ use crate::constants::channel::{ChannelType, OverwriteType};
 use crate::constants::flags::PermissionFlags;
 use crate::constants::gateway::events;
 use crate::constants::guild::{
-    DEFAULT_PRIMARY_LANGUAGE, DiscoveryApplicationStatus, DiscoveryCategory, FEATURE_DISCOVERABLE,
-    VerificationLevel, normalize_primary_language,
+    DEFAULT_PRIMARY_LANGUAGE, DiscoveryApplicationStatus, DiscoveryCategory, VerificationLevel,
+    effective_guild_features, normalize_primary_language,
 };
 use crate::constants::limits::{
     DEFAULT_DISCOVERY_LIMIT, MAX_DISCOVERY_CUSTOM_TAGS, MAX_DISCOVERY_DESCRIPTION_LENGTH,
@@ -50,6 +50,7 @@ struct ListedGuildRow {
     category_type: u8,
     primary_language: String,
     member_count: i64,
+    feature_flags: u32,
 }
 
 #[derive(FromRow)]
@@ -60,6 +61,7 @@ struct LegacyDiscoverableGuildRow {
     banner: Option<String>,
     description: Option<String>,
     member_count: i64,
+    feature_flags: u32,
 }
 
 #[derive(FromRow)]
@@ -424,7 +426,8 @@ pub async fn get_discovery_guilds(
         SELECT
             g.id, g.name, g.icon, g.banner, g.verification_level,
             da.description, da.category_type, da.primary_language,
-            (SELECT COUNT(*) FROM guild_members gm WHERE gm.guild_id = g.id) AS member_count
+            (SELECT COUNT(*) FROM guild_members gm WHERE gm.guild_id = g.id) AS member_count,
+            g.feature_flags
         FROM guilds g
         INNER JOIN discovery_applications da ON da.guild_id = g.id
         "#,
@@ -490,6 +493,7 @@ pub async fn get_discovery_guilds(
         tags_by_guild.entry(gid).or_default().push(tag_val);
     }
 
+    let settings = state.settings();
     let guilds = page
         .into_iter()
         .map(|row| {
@@ -508,7 +512,11 @@ pub async fn get_discovery_guilds(
                 custom_tags,
                 member_count: row.member_count.max(0) as u64,
                 online_count,
-                features: vec![FEATURE_DISCOVERABLE.to_string()],
+                features: effective_guild_features(
+                    true,
+                    row.feature_flags,
+                    settings.community.premium_everyone,
+                ),
                 badge_ids: vec![],
                 verification_level,
             }
@@ -539,7 +547,8 @@ pub async fn get_discoverable_guilds(
         SELECT
             g.id, g.name, g.icon, g.banner,
             COALESCE(da.description, g.description) AS description,
-            (SELECT COUNT(*) FROM guild_members gm WHERE gm.guild_id = g.id) AS member_count
+            (SELECT COUNT(*) FROM guild_members gm WHERE gm.guild_id = g.id) AS member_count,
+            g.feature_flags
         FROM guilds g
         INNER JOIN discovery_applications da ON da.guild_id = g.id AND da.status = 'approved'
         WHERE g.discoverable = TRUE
@@ -553,6 +562,7 @@ pub async fn get_discoverable_guilds(
     let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let online_counts = state.hub.count_guilds_online(&ids);
 
+    let settings = state.settings();
     let guilds: Vec<RestDiscoverableGuild> = rows
         .into_iter()
         .map(|row| {
@@ -565,7 +575,11 @@ pub async fn get_discoverable_guilds(
                 banner: row.banner,
                 splash: None,
                 discovery_splash: None,
-                features: vec![FEATURE_DISCOVERABLE.to_string()],
+                features: effective_guild_features(
+                    true,
+                    row.feature_flags,
+                    settings.community.premium_everyone,
+                ),
                 approximate_presence_count: presence_count,
                 approximate_member_count: row.member_count.max(0) as u64,
                 premium_subscription_count: 0,
@@ -891,7 +905,8 @@ pub async fn apply_for_discovery(
     tx.commit().await?;
 
     if effective_auto_approve {
-        let updated_guild = Guild::from(guild_row);
+        let settings = state.settings();
+        let updated_guild = Guild::from_row_with_settings(&settings, guild_row);
         state
             .dispatch_guild(events::GUILD_UPDATE, &updated_guild, guild_id)
             .await;
@@ -1067,7 +1082,8 @@ pub async fn withdraw_discovery_application(
     tx.commit().await?;
 
     if was_discoverable {
-        let updated_guild = Guild::from(guild_row);
+        let settings = state.settings();
+        let updated_guild = Guild::from_row_with_settings(&settings, guild_row);
         state
             .dispatch_guild(events::GUILD_UPDATE, &updated_guild, guild_id)
             .await;

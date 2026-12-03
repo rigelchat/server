@@ -61,10 +61,11 @@ async fn fetch_guild_member_response(
     .await
     .ok()
     .flatten()?;
+    let settings = state.settings();
     let roles = queries::fetch_member_roles(&state.db, guild_id, user_id)
         .await
         .unwrap_or_default();
-    Some(row.into_member_response(roles))
+    Some(row.into_member_response_with_settings(&settings, roles))
 }
 
 pub async fn join_thread(
@@ -654,10 +655,11 @@ pub async fn list_thread_members(
         let user_ids: Vec<String> = member_rows.iter().map(|m| m.user_id.clone()).collect();
         let mut roles_by_user =
             queries::fetch_member_roles_for_users(&state.db, &row.guild_id, &user_ids).await?;
+        let settings = state.settings();
         for mr in gm_rows {
             let roles = roles_by_user.remove(&mr.user_id).unwrap_or_default();
             let uid = mr.user_id.clone();
-            gm_by_user.insert(uid, mr.into_member_response(roles));
+            gm_by_user.insert(uid, mr.into_member_response_with_settings(&settings, roles));
         }
     }
 

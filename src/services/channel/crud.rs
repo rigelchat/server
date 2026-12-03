@@ -8,7 +8,9 @@ use crate::constants::audit_log::AuditLogActionType;
 use crate::constants::channel::ChannelType;
 use crate::constants::flags::PermissionFlags;
 use crate::constants::gateway::events;
-use crate::constants::guild::{DEFAULT_VOICE_BITRATE, DEFAULT_VOICE_CONNECTION_LIMIT};
+use crate::constants::guild::{
+    DEFAULT_VOICE_BITRATE, DEFAULT_VOICE_CONNECTION_LIMIT, effective_guild_features,
+};
 use crate::constants::limits::{
     MAX_CHANNEL_NAME_LENGTH, MAX_CHANNEL_RATE_LIMIT_PER_USER, MAX_CHANNEL_TOPIC_LENGTH,
     MAX_CHANNELS_PER_CATEGORY, MAX_CHANNELS_PER_GUILD, MAX_CONTENT_WARNING_TEXT_LENGTH,
@@ -24,7 +26,9 @@ use crate::models::channel::{
 use crate::models::guild::{Guild, GuildRow};
 use crate::models::rest::channels::{CreateChannelRequest, UpdateChannelRequest};
 use crate::models::thread::ChannelOrThreadResponse;
-use crate::services::{audit_log_service, member_service, permission_service, queries};
+use crate::services::{
+    audit_log_service, entitlement_service, member_service, permission_service, queries,
+};
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
 use crate::utils::validation::{
     collapse_channel_whitespace, reject_control_chars, reject_multiline_control_chars,
@@ -258,8 +262,8 @@ pub async fn create_guild_channel(
     let rate_limit_per_user = validate_rate_limit(payload.rate_limit_per_user.unwrap_or(0))?;
 
     let is_voice = payload.kind == ChannelType::GuildVoice as u32;
-    let bitrate = if is_voice {
-        Some(validate_bitrate(
+    let requested_bitrate = if is_voice {
+        Some(validate_bitrate_range(
             payload.bitrate.unwrap_or(DEFAULT_VOICE_BITRATE),
         )?)
     } else {
@@ -333,12 +337,24 @@ pub async fn create_guild_channel(
 
     let mut tx = state.db.begin().await?;
 
-    let owner_id: String =
-        sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ? FOR UPDATE")
-            .bind(guild_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(AppError::unknown_guild)?;
+    let (owner_id, discoverable, feature_flags): (String, bool, u32) = sqlx::query_as(
+        "SELECT owner_id, discoverable, feature_flags FROM guilds WHERE id = ? FOR UPDATE",
+    )
+    .bind(guild_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::unknown_guild)?;
+
+    let bitrate = requested_bitrate.map(|val| {
+        let features = effective_guild_features(
+            discoverable,
+            feature_flags,
+            state.settings().community.premium_everyone,
+        );
+        val.min(entitlement_service::max_voice_bitrate_for_features(
+            &features,
+        ))
+    });
 
     let total_channels: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM channels WHERE guild_id = ?")
@@ -581,7 +597,38 @@ pub async fn update_channel(
         Vec::new()
     };
 
+    let requested_bitrate = if new_kind == ChannelType::GuildVoice as u32
+        && let Some(bitrate_opt) = payload.bitrate
+    {
+        Some(validate_bitrate_range(
+            bitrate_opt.unwrap_or(DEFAULT_VOICE_BITRATE),
+        )?)
+    } else {
+        None
+    };
+
     let mut tx = state.db.begin().await?;
+
+    // Lock guild before channel when clamping voice bitrate so lock order stays guild -> channel.
+    let max_voice_bitrate = if requested_bitrate.is_some() {
+        let (discoverable, feature_flags): (bool, u32) = sqlx::query_as(
+            "SELECT discoverable, feature_flags FROM guilds WHERE id = ? FOR UPDATE",
+        )
+        .bind(&current.guild_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::unknown_guild)?;
+        let features = effective_guild_features(
+            discoverable,
+            feature_flags,
+            state.settings().community.premium_everyone,
+        );
+        Some(entitlement_service::max_voice_bitrate_for_features(
+            &features,
+        ))
+    } else {
+        None
+    };
 
     let current_locked = sqlx::query_as::<_, ChannelRow>(&format!(
         "SELECT {} FROM channels WHERE id = ? FOR UPDATE",
@@ -727,8 +774,8 @@ pub async fn update_channel(
     }
 
     if new_kind == ChannelType::GuildVoice as u32 {
-        if let Some(bitrate_opt) = payload.bitrate {
-            let val = validate_bitrate(bitrate_opt.unwrap_or(DEFAULT_VOICE_BITRATE))?;
+        if let Some(requested) = requested_bitrate {
+            let val = requested.min(max_voice_bitrate.unwrap_or(MAX_VOICE_BITRATE_STANDARD));
             sep.push("bitrate = ");
             sep.push_bind_unseparated(Some(val));
             has_col_updates = true;
@@ -1191,7 +1238,8 @@ pub async fn delete_channel(
     }
 
     if let Some(base) = updated_guild_base {
-        let updated_guild = Guild::from(base);
+        let settings = state.settings();
+        let updated_guild = Guild::from_row_with_settings(&settings, base);
         state
             .dispatch_guild(events::GUILD_UPDATE, &updated_guild, &guild_id)
             .await;
@@ -1386,7 +1434,7 @@ fn validate_rate_limit(val: u32) -> Result<u32, AppError> {
     Ok(val)
 }
 
-fn validate_bitrate(val: u32) -> Result<u32, AppError> {
+fn validate_bitrate_range(val: u32) -> Result<u32, AppError> {
     if !(MIN_VOICE_BITRATE..=MAX_VOICE_BITRATE_CEILING).contains(&val) {
         return Err(AppError::validation(
             "bitrate",
@@ -1394,7 +1442,7 @@ fn validate_bitrate(val: u32) -> Result<u32, AppError> {
             "Bitrate must be between 8000 and 384000.",
         ));
     }
-    Ok(val.min(MAX_VOICE_BITRATE_STANDARD))
+    Ok(val)
 }
 
 fn validate_user_limit(val: u32) -> Result<u32, AppError> {

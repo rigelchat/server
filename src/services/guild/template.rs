@@ -12,8 +12,8 @@ use crate::constants::limits::{
     MAX_CHANNELS_PER_GUILD, MAX_COLOR_VALUE, MAX_DEFAULT_MESSAGE_NOTIFICATIONS,
     MAX_EXPLICIT_CONTENT_FILTER, MAX_GUILD_ROLES, MAX_ROLE_NAME_LENGTH,
     MAX_ROLE_UNICODE_EMOJI_LENGTH, MAX_TEMPLATE_TOTAL_OVERWRITES, MAX_VERIFICATION_LEVEL,
-    MAX_VOICE_BITRATE_STANDARD, MAX_VOICE_CONNECTION_LIMIT, MAX_VOICE_USER_LIMIT, MIN_AFK_TIMEOUT,
-    MIN_VOICE_BITRATE, MIN_VOICE_CONNECTION_LIMIT,
+    MAX_VOICE_CONNECTION_LIMIT, MAX_VOICE_USER_LIMIT, MIN_AFK_TIMEOUT, MIN_VOICE_BITRATE,
+    MIN_VOICE_CONNECTION_LIMIT,
 };
 use crate::error::AppError;
 use crate::models::rest::guilds::GuildCreationTemplate;
@@ -68,6 +68,7 @@ pub(super) struct PreparedTemplate {
 pub(super) fn prepare_template(
     guild_id: &str,
     tpl: GuildCreationTemplate,
+    max_voice_bitrate: u32,
 ) -> Result<PreparedTemplate, AppError> {
     let raw_roles = tpl.roles.unwrap_or_default();
     let raw_channels = tpl.channels.unwrap_or_default();
@@ -239,7 +240,7 @@ pub(super) fn prepare_template(
         let bitrate = is_voice.then(|| {
             ch.bitrate
                 .unwrap_or(DEFAULT_VOICE_BITRATE)
-                .clamp(MIN_VOICE_BITRATE, MAX_VOICE_BITRATE_STANDARD)
+                .clamp(MIN_VOICE_BITRATE, max_voice_bitrate)
         });
         let user_limit = is_voice.then(|| ch.user_limit.unwrap_or(0).min(MAX_VOICE_USER_LIMIT));
         let voice_connection_limit = is_voice.then(|| {
@@ -444,9 +445,19 @@ mod tests {
             ]
         }"#;
 
-        let req: CreateGuildRequest =
-            serde_json::from_str(&format!(r#"{{"name":"My Guild","template":{json}}}"#)).unwrap();
-        let prepared = prepare_template("1000", req.template.unwrap()).unwrap();
+        let payload_json = format!(r#"{{"name":"My Guild","template":{json}}}"#);
+        let req: CreateGuildRequest = serde_json::from_str(&payload_json).unwrap();
+        let prepared = prepare_template(
+            "1000",
+            req.template.unwrap(),
+            crate::constants::limits::MAX_VOICE_BITRATE_STANDARD,
+        )
+        .unwrap();
+
+        let req_premium: CreateGuildRequest = serde_json::from_str(&payload_json).unwrap();
+        let prepared_premium =
+            prepare_template("1001", req_premium.template.unwrap(), 384_000).unwrap();
+        assert_eq!(prepared_premium.channels[2].bitrate, Some(384_000));
 
         assert_eq!(prepared.verification_level, 3);
         assert_eq!(prepared.afk_timeout, 60);
@@ -469,7 +480,7 @@ mod tests {
         assert_eq!(prepared.channels[2].kind, ChannelType::GuildVoice as u32);
         assert_eq!(
             prepared.channels[2].bitrate,
-            Some(MAX_VOICE_BITRATE_STANDARD)
+            Some(crate::constants::limits::MAX_VOICE_BITRATE_STANDARD)
         );
         assert_eq!(prepared.system_channel_id, prepared.channels[1].id);
     }

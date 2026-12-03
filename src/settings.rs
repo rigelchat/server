@@ -111,6 +111,7 @@ impl Default for RuntimeDiscoverySettings {
 #[serde(default)]
 pub struct RuntimeCommunitySettings {
     pub guild_creation_policy: GuildCreationPolicy,
+    pub premium_everyone: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +234,10 @@ impl RuntimeSettings {
                 "community.guild_creation_policy",
                 Some(self.community.guild_creation_policy.as_str().to_string()),
             ),
+            (
+                "community.premium_everyone",
+                Some(self.community.premium_everyone.to_string()),
+            ),
             ("branding.name", Some(self.branding.name.clone())),
             ("branding.description", self.branding.description.clone()),
             ("branding.image", self.branding.image.clone()),
@@ -290,6 +295,11 @@ impl RuntimeSettings {
                 "community.guild_creation_policy" => {
                     if let Some(v) = val {
                         s.community.guild_creation_policy = GuildCreationPolicy::parse(v);
+                    }
+                }
+                "community.premium_everyone" => {
+                    if let Some(b) = val.and_then(parse_bool_str) {
+                        s.community.premium_everyone = b;
                     }
                 }
                 "branding.name" => {
@@ -390,6 +400,7 @@ mod tests {
             s.community.guild_creation_policy,
             GuildCreationPolicy::Staff
         );
+        assert!(!s.community.premium_everyone);
 
         s.branding.name = "   ".to_string();
         s.branding.country_code = "invalid".to_string();
@@ -412,6 +423,7 @@ mod tests {
         orig.discovery.min_member_count = 42;
         orig.discovery.auto_approve = false;
         orig.community.guild_creation_policy = GuildCreationPolicy::Everyone;
+        orig.community.premium_everyone = true;
         orig.branding.name = "Test Instance".to_string();
         orig.branding.description = Some("Hello".to_string());
         orig.branding.color = Some("#112233".to_string());

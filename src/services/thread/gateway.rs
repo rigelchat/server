@@ -244,10 +244,11 @@ async fn hydrate_thread_member_list_event(
             .build_query_as::<GuildMemberUserRow>()
             .fetch_all(&state.db)
             .await?;
+        let settings = state.settings();
         for mr in gm_rows {
             let roles = roles_by_user.remove(&mr.user_id).unwrap_or_default();
             let uid = mr.user_id.clone();
-            gm_by_user.insert(uid, mr.into_member_response(roles));
+            gm_by_user.insert(uid, mr.into_member_response_with_settings(&settings, roles));
         }
     }
 

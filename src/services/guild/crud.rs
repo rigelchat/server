@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use chrono::Utc;
 use serde_json::Value;
@@ -9,11 +10,14 @@ use crate::constants::audit_log::AuditLogActionType;
 use crate::constants::channel::{ChannelType, OverwriteType};
 use crate::constants::flags::{PermissionFlags, UserFlags};
 use crate::constants::gateway::events;
-use crate::constants::guild::{SYSTEM_CHANNEL_FLAGS_MASK, VerificationLevel};
+use crate::constants::guild::{
+    FEATURE_ANIMATED_BANNER, FEATURE_ANIMATED_ICON, FEATURE_BANNER, SYSTEM_CHANNEL_FLAGS_MASK,
+    VerificationLevel, effective_guild_features,
+};
 use crate::constants::limits::{
     GUILD_LIST_PERMISSION_LIMIT, MAX_AFK_TIMEOUT, MAX_DEFAULT_MESSAGE_NOTIFICATIONS,
     MAX_EXPLICIT_CONTENT_FILTER, MAX_GUILD_DESCRIPTION_LENGTH, MAX_GUILD_NAME_LENGTH,
-    MAX_GUILDS_PAGE_LIMIT, MAX_GUILDS_PER_USER, MAX_VERIFICATION_LEVEL, MIN_AFK_TIMEOUT,
+    MAX_GUILDS_PAGE_LIMIT, MAX_VERIFICATION_LEVEL, MIN_AFK_TIMEOUT,
 };
 use crate::error::{AppError, ValidationCode};
 use crate::models::audit_log::AuditLogOptions;
@@ -21,14 +25,16 @@ use crate::models::gateway::events::GuildDeleteEvent;
 use crate::models::guild::{Guild, GuildRow};
 use crate::models::rest::guilds::{CreateGuildRequest, ListGuildsQuery, UpdateGuildRequest};
 use crate::models::role::RolePerm;
+use crate::services::media_service::{
+    self, MediaPatch, MediaStorageTarget, MediaUploadKind, strip_animation_prefix,
+};
 use crate::services::{
-    audit_log_service, channel, member_service, permission_service, queries, role,
+    audit_log_service, channel, emoji_service, entitlement_service, member_service,
+    permission_service, queries, role,
 };
 use crate::settings::GuildCreationPolicy;
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
-use crate::utils::validation::{
-    reject_control_chars, reject_multiline_control_chars, validate_asset_opt,
-};
+use crate::utils::validation::{reject_control_chars, reject_multiline_control_chars};
 
 use super::gateway::dispatch_guild_create_to_user;
 use super::template::prepare_template;
@@ -49,233 +55,279 @@ pub async fn create_guild(
     reject_control_chars("name", name)?;
 
     let settings = state.settings();
+    let media_dir = &state.config.media_dir;
     let guild_id = DISCORD_SNOWFLAKE.generate(None).to_string();
+    let base_features = effective_guild_features(false, 0, settings.community.premium_everyone);
+    let icon_media =
+        MediaPatch::parse_optional("icon", payload.icon.as_deref(), MediaUploadKind::GuildIcon)
+            .await?;
+    if let Some(ref decoded) = icon_media {
+        validate_guild_icon_upload(&base_features, decoded.animated)?;
+    }
+    let icon_hash = icon_media.as_ref().map(|d| d.asset_hash.as_str());
+    let max_voice_bitrate = entitlement_service::max_voice_bitrate_for_features(&base_features);
     let prepared_template = payload
         .template
-        .map(|tpl| prepare_template(&guild_id, tpl))
+        .map(|tpl| prepare_template(&guild_id, tpl, max_voice_bitrate))
         .transpose()?;
 
-    let mut tx = state.db.begin().await?;
-
-    let (owner_flags,): (u32,) =
-        sqlx::query_as("SELECT public_flags FROM users WHERE id = ? FOR UPDATE")
-            .bind(owner_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(AppError::unauthorized)?;
-
-    if settings.community.guild_creation_policy == GuildCreationPolicy::Staff
-        && !UserFlags::from_bits_truncate(owner_flags).contains(UserFlags::STAFF)
-    {
-        return Err(AppError::missing_permissions_with(
-            "You don't have permission to create communities on this instance.",
-        ));
+    let mut icon_written = false;
+    if let Some(ref decoded) = icon_media {
+        let target = MediaStorageTarget::Icon {
+            guild_id: &guild_id,
+            storage_hash: &decoded.storage_hash,
+        };
+        icon_written =
+            media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await?;
     }
 
-    let joined_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM guild_members WHERE user_id = ?")
-            .bind(owner_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    if joined_count >= MAX_GUILDS_PER_USER {
-        return Err(AppError::max_guilds());
-    }
+    let create_res: Result<(), AppError> = async {
+        let mut tx = state.db.begin().await?;
 
-    let now = Utc::now().timestamp_millis() as u64;
-
-    if let Some(tpl) = prepared_template {
-        sqlx::query(
-            r#"
-            INSERT INTO guilds (
-                id, created_at, owner_id, name, system_channel_id, system_channel_flags,
-                afk_timeout, verification_level, default_message_notifications, explicit_content_filter
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            "#,
+        let (owner_flags, owner_bot, owner_premium_flags): (u32, bool, u32) = sqlx::query_as(
+            "SELECT public_flags, bot, premium_flags FROM users WHERE id = ? FOR UPDATE",
         )
-        .bind(&guild_id)
-        .bind(now)
         .bind(owner_id)
-        .bind(name)
-        .bind(&tpl.system_channel_id)
-        .bind(tpl.system_channel_flags)
-        .bind(tpl.afk_timeout)
-        .bind(tpl.verification_level)
-        .bind(tpl.default_message_notifications)
-        .bind(tpl.explicit_content_filter)
-        .execute(&mut *tx)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::unauthorized)?;
 
-        sqlx::query(
-            "INSERT INTO roles (id, guild_id, position, name, color, permissions) VALUES (?, ?, 0, '@everyone', ?, ?)",
-        )
-        .bind(&guild_id)
-        .bind(&guild_id)
-        .bind(tpl.everyone_color)
-        .bind(tpl.everyone_permissions)
-        .execute(&mut *tx)
-        .await?;
-
-        for chunk in tpl.roles.chunks(500) {
-            let mut qb = QueryBuilder::<MySql>::new(
-                "INSERT INTO roles (id, guild_id, position, name, color, unicode_emoji, hoist, mentionable, permissions) ",
-            );
-            qb.push_values(chunk, |mut b, r| {
-                b.push_bind(&r.id)
-                    .push_bind(&guild_id)
-                    .push_bind(r.position)
-                    .push_bind(&r.name)
-                    .push_bind(r.color)
-                    .push_bind(&r.unicode_emoji)
-                    .push_bind(r.hoist)
-                    .push_bind(r.mentionable)
-                    .push_bind(r.permissions);
-            });
-            qb.build().execute(&mut *tx).await?;
+        if settings.community.guild_creation_policy == GuildCreationPolicy::Staff
+            && !UserFlags::from_bits_truncate(owner_flags).contains(UserFlags::STAFF)
+        {
+            return Err(AppError::missing_permissions_with(
+                "You don't have permission to create communities on this instance.",
+            ));
         }
 
-        // Insert categories before children so parent_id FKs resolve cleanly in batched inserts.
-        let (cats, non_cats): (Vec<&_>, Vec<&_>) = tpl
-            .channels
-            .iter()
-            .partition(|ch| ch.kind == ChannelType::GuildCategory as u32);
-        for group in [cats, non_cats] {
-            for chunk in group.chunks(500) {
+        let owner_entitlement = entitlement_service::UserEntitlement::resolve(
+            &settings,
+            owner_bot,
+            owner_premium_flags,
+        );
+        let joined_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM guild_members WHERE user_id = ?")
+                .bind(owner_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if joined_count >= owner_entitlement.max_guilds {
+            return Err(AppError::max_guilds());
+        }
+
+        let now = Utc::now().timestamp_millis() as u64;
+
+        if let Some(tpl) = prepared_template {
+            sqlx::query(
+                r#"
+                INSERT INTO guilds (
+                    id, created_at, owner_id, name, icon, system_channel_id, system_channel_flags,
+                    afk_timeout, verification_level, default_message_notifications, explicit_content_filter
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&guild_id)
+            .bind(now)
+            .bind(owner_id)
+            .bind(name)
+            .bind(icon_hash)
+            .bind(&tpl.system_channel_id)
+            .bind(tpl.system_channel_flags)
+            .bind(tpl.afk_timeout)
+            .bind(tpl.verification_level)
+            .bind(tpl.default_message_notifications)
+            .bind(tpl.explicit_content_filter)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "INSERT INTO roles (id, guild_id, position, name, color, permissions) VALUES (?, ?, 0, '@everyone', ?, ?)",
+            )
+            .bind(&guild_id)
+            .bind(&guild_id)
+            .bind(tpl.everyone_color)
+            .bind(tpl.everyone_permissions)
+            .execute(&mut *tx)
+            .await?;
+
+            for chunk in tpl.roles.chunks(500) {
                 let mut qb = QueryBuilder::<MySql>::new(
-                    "INSERT INTO channels (id, type, position, guild_id, parent_id, name, topic, nsfw, rate_limit_per_user, bitrate, user_limit, voice_connection_limit) ",
+                    "INSERT INTO roles (id, guild_id, position, name, color, unicode_emoji, hoist, mentionable, permissions) ",
                 );
-                qb.push_values(chunk, |mut b, ch| {
-                    b.push_bind(&ch.id)
-                        .push_bind(ch.kind)
-                        .push_bind(ch.position)
+                qb.push_values(chunk, |mut b, r| {
+                    b.push_bind(&r.id)
                         .push_bind(&guild_id)
-                        .push_bind(&ch.parent_id)
-                        .push_bind(&ch.name)
-                        .push_bind(&ch.topic)
-                        .push_bind(ch.nsfw)
-                        .push_bind(ch.rate_limit_per_user)
-                        .push_bind(ch.bitrate)
-                        .push_bind(ch.user_limit)
-                        .push_bind(ch.voice_connection_limit);
+                        .push_bind(r.position)
+                        .push_bind(&r.name)
+                        .push_bind(r.color)
+                        .push_bind(&r.unicode_emoji)
+                        .push_bind(r.hoist)
+                        .push_bind(r.mentionable)
+                        .push_bind(r.permissions);
                 });
                 qb.build().execute(&mut *tx).await?;
             }
-        }
 
-        let all_overwrites: Vec<(&str, &str, u64, u64)> = tpl
-            .channels
-            .iter()
-            .flat_map(|ch| {
-                ch.overwrites
-                    .iter()
-                    .map(move |ow| (ch.id.as_str(), ow.target_id.as_str(), ow.allow, ow.deny))
-            })
-            .collect();
-        for chunk in all_overwrites.chunks(500) {
-            let mut qb = QueryBuilder::<MySql>::new(
-                "INSERT INTO channel_permission_overwrites (type, channel_id, target_id, allow, deny) ",
-            );
-            qb.push_values(chunk, |mut b, (ch_id, target_id, allow, deny)| {
-                b.push_bind(OverwriteType::Role as u32)
-                    .push_bind(*ch_id)
-                    .push_bind(*target_id)
-                    .push_bind(*allow)
-                    .push_bind(*deny);
-            });
-            qb.build().execute(&mut *tx).await?;
-        }
-    } else {
-        let text_category_id = DISCORD_SNOWFLAKE.generate(None).to_string();
-        let voice_category_id = DISCORD_SNOWFLAKE.generate(None).to_string();
-        let system_channel_id = DISCORD_SNOWFLAKE.generate(None).to_string();
-        let afk_channel_id = DISCORD_SNOWFLAKE.generate(None).to_string();
-        let default_permissions = PermissionFlags::DEFAULT_EVERYONE.bits();
+            // Insert categories before children so parent_id FKs resolve cleanly in batched inserts.
+            let (cats, non_cats): (Vec<&_>, Vec<&_>) = tpl
+                .channels
+                .iter()
+                .partition(|ch| ch.kind == ChannelType::GuildCategory as u32);
+            for group in [cats, non_cats] {
+                for chunk in group.chunks(500) {
+                    let mut qb = QueryBuilder::<MySql>::new(
+                        "INSERT INTO channels (id, type, position, guild_id, parent_id, name, topic, nsfw, rate_limit_per_user, bitrate, user_limit, voice_connection_limit) ",
+                    );
+                    qb.push_values(chunk, |mut b, ch| {
+                        b.push_bind(&ch.id)
+                            .push_bind(ch.kind)
+                            .push_bind(ch.position)
+                            .push_bind(&guild_id)
+                            .push_bind(&ch.parent_id)
+                            .push_bind(&ch.name)
+                            .push_bind(&ch.topic)
+                            .push_bind(ch.nsfw)
+                            .push_bind(ch.rate_limit_per_user)
+                            .push_bind(ch.bitrate)
+                            .push_bind(ch.user_limit)
+                            .push_bind(ch.voice_connection_limit);
+                    });
+                    qb.build().execute(&mut *tx).await?;
+                }
+            }
 
-        let default_channels = [
-            (
-                &text_category_id,
-                ChannelType::GuildCategory,
-                0u32,
-                None,
-                "Text channels",
-            ),
-            (
-                &voice_category_id,
-                ChannelType::GuildCategory,
-                1u32,
-                None,
-                "Voice channels",
-            ),
-            (
-                &system_channel_id,
-                ChannelType::GuildText,
-                0u32,
-                Some(&text_category_id),
-                "general",
-            ),
-            (
-                &afk_channel_id,
-                ChannelType::GuildVoice,
-                0u32,
-                Some(&voice_category_id),
-                "General",
-            ),
-        ];
+            let all_overwrites: Vec<(&str, &str, u64, u64)> = tpl
+                .channels
+                .iter()
+                .flat_map(|ch| {
+                    ch.overwrites
+                        .iter()
+                        .map(move |ow| (ch.id.as_str(), ow.target_id.as_str(), ow.allow, ow.deny))
+                })
+                .collect();
+            for chunk in all_overwrites.chunks(500) {
+                let mut qb = QueryBuilder::<MySql>::new(
+                    "INSERT INTO channel_permission_overwrites (type, channel_id, target_id, allow, deny) ",
+                );
+                qb.push_values(chunk, |mut b, (ch_id, target_id, allow, deny)| {
+                    b.push_bind(OverwriteType::Role as u32)
+                        .push_bind(*ch_id)
+                        .push_bind(*target_id)
+                        .push_bind(*allow)
+                        .push_bind(*deny);
+                });
+                qb.build().execute(&mut *tx).await?;
+            }
+        } else {
+            let text_category_id = DISCORD_SNOWFLAKE.generate(None).to_string();
+            let voice_category_id = DISCORD_SNOWFLAKE.generate(None).to_string();
+            let system_channel_id = DISCORD_SNOWFLAKE.generate(None).to_string();
+            let afk_channel_id = DISCORD_SNOWFLAKE.generate(None).to_string();
+            let default_permissions = PermissionFlags::DEFAULT_EVERYONE.bits();
+
+            let default_channels = [
+                (
+                    &text_category_id,
+                    ChannelType::GuildCategory,
+                    0u32,
+                    None,
+                    "Text channels",
+                ),
+                (
+                    &voice_category_id,
+                    ChannelType::GuildCategory,
+                    1u32,
+                    None,
+                    "Voice channels",
+                ),
+                (
+                    &system_channel_id,
+                    ChannelType::GuildText,
+                    0u32,
+                    Some(&text_category_id),
+                    "general",
+                ),
+                (
+                    &afk_channel_id,
+                    ChannelType::GuildVoice,
+                    0u32,
+                    Some(&voice_category_id),
+                    "General",
+                ),
+            ];
+
+            sqlx::query(
+                "INSERT INTO guilds (id, created_at, owner_id, name, icon, system_channel_id) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&guild_id)
+            .bind(now)
+            .bind(owner_id)
+            .bind(name)
+            .bind(icon_hash)
+            .bind(&system_channel_id)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "INSERT INTO roles (id, guild_id, position, name, permissions) VALUES (?, ?, 0, '@everyone', ?)",
+            )
+            .bind(&guild_id)
+            .bind(&guild_id)
+            .bind(default_permissions)
+            .execute(&mut *tx)
+            .await?;
+
+            for (id, kind, position, parent_id, ch_name) in default_channels {
+                sqlx::query(
+                    "INSERT INTO channels (id, type, position, guild_id, parent_id, name) VALUES (?, ?, ?, ?, ?, ?)",
+                )
+                .bind(id)
+                .bind(kind as u32)
+                .bind(position)
+                .bind(&guild_id)
+                .bind(parent_id)
+                .bind(ch_name)
+                .execute(&mut *tx)
+                .await?;
+
+                sqlx::query(
+                    "INSERT INTO channel_permission_overwrites (type, channel_id, target_id) VALUES (?, ?, ?)",
+                )
+                .bind(OverwriteType::Role as u32)
+                .bind(id)
+                .bind(&guild_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
 
         sqlx::query(
-            "INSERT INTO guilds (id, created_at, owner_id, name, system_channel_id) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO guild_members (guild_id, user_id, joined_at, join_source_type) VALUES (?, ?, ?, ?)",
         )
         .bind(&guild_id)
-        .bind(now)
         .bind(owner_id)
-        .bind(name)
-        .bind(&system_channel_id)
+        .bind(now)
+        .bind(crate::constants::audit_log::JoinSourceType::Creator as u8)
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(
-            "INSERT INTO roles (id, guild_id, position, name, permissions) VALUES (?, ?, 0, '@everyone', ?)",
-        )
-        .bind(&guild_id)
-        .bind(&guild_id)
-        .bind(default_permissions)
-        .execute(&mut *tx)
-        .await?;
-
-        for (id, kind, position, parent_id, ch_name) in default_channels {
-            sqlx::query(
-                "INSERT INTO channels (id, type, position, guild_id, parent_id, name) VALUES (?, ?, ?, ?, ?, ?)",
-            )
-            .bind(id)
-            .bind(kind as u32)
-            .bind(position)
-            .bind(&guild_id)
-            .bind(parent_id)
-            .bind(ch_name)
-            .execute(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                "INSERT INTO channel_permission_overwrites (type, channel_id, target_id) VALUES (?, ?, ?)",
-            )
-            .bind(OverwriteType::Role as u32)
-            .bind(id)
-            .bind(&guild_id)
-            .execute(&mut *tx)
-            .await?;
-        }
+        tx.commit().await?;
+        Ok(())
     }
+    .await;
 
-    sqlx::query(
-        "INSERT INTO guild_members (guild_id, user_id, joined_at, join_source_type) VALUES (?, ?, ?, ?)",
-    )
-    .bind(&guild_id)
-    .bind(owner_id)
-    .bind(now)
-    .bind(crate::constants::audit_log::JoinSourceType::Creator as u8)
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
+    if let Err(err) = create_res {
+        if icon_written && let Some(ref decoded) = icon_media {
+            media_service::remove_file_best_effort(
+                media_dir,
+                &MediaStorageTarget::Icon {
+                    guild_id: &guild_id,
+                    storage_hash: &decoded.storage_hash,
+                },
+            )
+            .await;
+        }
+        return Err(err);
+    }
 
     state.add_user_guild(owner_id, &guild_id).await;
 
@@ -286,7 +338,8 @@ pub async fn create_guild(
         .ok_or_else(AppError::unknown_guild)?;
     dispatch_guild_create_to_user(state, &guild_id, owner_id).await?;
 
-    Ok(Guild::from(guild_row))
+    let settings = state.settings();
+    Ok(Guild::from_row_with_settings(&settings, guild_row))
 }
 
 pub async fn get_guild(
@@ -344,11 +397,14 @@ pub async fn get_guild(
             .fetch_one(&state.db)
             .await?;
 
+    let emojis = emoji_service::fetch_guild_emojis(state, guild_id).await?;
+
     let online_count = state.count_guild_online(guild_id).await;
 
-    let mut guild = Guild::from(base);
+    let settings = state.settings();
+    let mut guild = Guild::from_row_with_settings(&settings, base);
     guild.roles = Some(roles);
-    guild.emojis = Some(vec![]);
+    guild.emojis = Some(emojis);
     guild.stickers = Some(vec![]);
     guild.channels = Some(channels);
     guild.member_count = Some(member_count.max(1) as u64);
@@ -369,19 +425,9 @@ pub async fn update_guild(
         return Err(AppError::missing_permissions());
     }
 
-    let mut tx = state.db.begin().await?;
+    let media_dir = &state.config.media_dir;
 
-    let current = sqlx::query_as::<_, GuildRow>("SELECT * FROM guilds WHERE id = ? FOR UPDATE")
-        .bind(guild_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(AppError::unknown_guild)?;
-
-    let mut query = QueryBuilder::<MySql>::new("UPDATE guilds SET ");
-    let mut sep = query.separated(", ");
-    let mut has_updates = false;
-
-    if let Some(raw_name) = &payload.name {
+    let validated_name = if let Some(raw_name) = &payload.name {
         let trimmed = raw_name.trim();
         if trimmed.is_empty() || trimmed.chars().count() > MAX_GUILD_NAME_LENGTH {
             return Err(AppError::validation(
@@ -391,26 +437,12 @@ pub async fn update_guild(
             ));
         }
         reject_control_chars("name", trimmed)?;
-        sep.push("name = ");
-        sep.push_bind_unseparated(trimmed.to_string());
-        has_updates = true;
-    }
+        Some(trimmed.to_string())
+    } else {
+        None
+    };
 
-    if let Some(icon) = &payload.icon {
-        let value = validate_asset_opt("icon", icon.as_deref())?;
-        sep.push("icon = ");
-        sep.push_bind_unseparated(value);
-        has_updates = true;
-    }
-
-    if let Some(banner) = &payload.banner {
-        let value = validate_asset_opt("banner", banner.as_deref())?;
-        sep.push("banner = ");
-        sep.push_bind_unseparated(value);
-        has_updates = true;
-    }
-
-    if let Some(description) = &payload.description {
+    let validated_description = if let Some(description) = &payload.description {
         let value = description
             .as_deref()
             .map(str::trim)
@@ -425,241 +457,439 @@ pub async fn update_guild(
             }
             reject_multiline_control_chars("description", text)?;
         }
-        sep.push("description = ");
-        sep.push_bind_unseparated(value.map(str::to_string));
-        has_updates = true;
-    }
-
-    if let Some(system_channel_id) = &payload.system_channel_id {
-        let value = match system_channel_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(cid) => {
-                validate_snowflake("system_channel_id", cid)?;
-                let ch_type: Option<u32> =
-                    sqlx::query_scalar("SELECT type FROM channels WHERE id = ? AND guild_id = ?")
-                        .bind(cid)
-                        .bind(guild_id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                match ch_type {
-                    None => {
-                        return Err(AppError::validation(
-                            "system_channel_id",
-                            ValidationCode::SystemChannelMustBeInGuild,
-                            "System channel must belong to this community.",
-                        ));
-                    }
-                    Some(t)
-                        if t != ChannelType::GuildText as u32
-                            && t != ChannelType::GuildAnnouncement as u32 =>
-                    {
-                        return Err(AppError::validation(
-                            "system_channel_id",
-                            ValidationCode::SystemChannelMustBeText,
-                            "System channel must be a text or announcement channel.",
-                        ));
-                    }
-                    Some(_) => Some(cid.to_string()),
-                }
-            }
-            None => None,
-        };
-        sep.push("system_channel_id = ");
-        sep.push_bind_unseparated(value);
-        has_updates = true;
-    }
-
-    if let Some(flags) = payload.system_channel_flags {
-        sep.push("system_channel_flags = ");
-        sep.push_bind_unseparated(flags & SYSTEM_CHANNEL_FLAGS_MASK);
-        has_updates = true;
-    }
-
-    if let Some(rules_channel_id) = &payload.rules_channel_id {
-        let value = match rules_channel_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(cid) => {
-                validate_snowflake("rules_channel_id", cid)?;
-                let ch_type: Option<u32> =
-                    sqlx::query_scalar("SELECT type FROM channels WHERE id = ? AND guild_id = ?")
-                        .bind(cid)
-                        .bind(guild_id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                match ch_type {
-                    None => {
-                        return Err(AppError::validation(
-                            "rules_channel_id",
-                            ValidationCode::InvalidFormat,
-                            "Rules channel must belong to this community.",
-                        ));
-                    }
-                    Some(t)
-                        if t != ChannelType::GuildText as u32
-                            && t != ChannelType::GuildAnnouncement as u32 =>
-                    {
-                        return Err(AppError::validation(
-                            "rules_channel_id",
-                            ValidationCode::InvalidFormat,
-                            "Rules channel must be a text or announcement channel.",
-                        ));
-                    }
-                    Some(_) => Some(cid.to_string()),
-                }
-            }
-            None => None,
-        };
-        sep.push("rules_channel_id = ");
-        sep.push_bind_unseparated(value);
-        has_updates = true;
-    }
-
-    if let Some(afk_channel_id) = &payload.afk_channel_id {
-        let value = match afk_channel_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(cid) => {
-                validate_snowflake("afk_channel_id", cid)?;
-                let ch_type: Option<u32> =
-                    sqlx::query_scalar("SELECT type FROM channels WHERE id = ? AND guild_id = ?")
-                        .bind(cid)
-                        .bind(guild_id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                match ch_type {
-                    None => {
-                        return Err(AppError::validation(
-                            "afk_channel_id",
-                            ValidationCode::AfkChannelMustBeInGuild,
-                            "AFK channel must belong to this community.",
-                        ));
-                    }
-                    Some(t) if t != ChannelType::GuildVoice as u32 => {
-                        return Err(AppError::validation(
-                            "afk_channel_id",
-                            ValidationCode::AfkChannelMustBeVoice,
-                            "AFK channel must be a voice channel.",
-                        ));
-                    }
-                    Some(_) => Some(cid.to_string()),
-                }
-            }
-            None => None,
-        };
-        sep.push("afk_channel_id = ");
-        sep.push_bind_unseparated(value);
-        has_updates = true;
-    }
-
-    if let Some(timeout) = payload.afk_timeout {
-        if !(MIN_AFK_TIMEOUT..=MAX_AFK_TIMEOUT).contains(&timeout) {
-            return Err(AppError::validation(
-                "afk_timeout",
-                ValidationCode::ValueMustBeIntegerInRange,
-                "AFK timeout must be between 60 and 3600 seconds.",
-            ));
-        }
-        sep.push("afk_timeout = ");
-        sep.push_bind_unseparated(timeout);
-        has_updates = true;
-    }
-
-    if let Some(notif) = payload.default_message_notifications {
-        if notif > MAX_DEFAULT_MESSAGE_NOTIFICATIONS {
-            return Err(AppError::validation(
-                "default_message_notifications",
-                ValidationCode::ValueMustBeIntegerInRange,
-                "Invalid default message notifications value.",
-            ));
-        }
-        sep.push("default_message_notifications = ");
-        sep.push_bind_unseparated(notif);
-        has_updates = true;
-    }
-
-    if let Some(level) = payload.verification_level {
-        if level > MAX_VERIFICATION_LEVEL {
-            return Err(AppError::validation(
-                "verification_level",
-                ValidationCode::ValueMustBeIntegerInRange,
-                "Verification level must be between 0 and 3.",
-            ));
-        }
-        if current.discoverable && level < VerificationLevel::Low as u8 {
-            return Err(AppError::validation(
-                "verification_level",
-                ValidationCode::DiscoverableGuildVerificationLevelTooLow,
-                "Discoverable communities must have at least low verification level.",
-            ));
-        }
-        sep.push("verification_level = ");
-        sep.push_bind_unseparated(level);
-        has_updates = true;
-    }
-
-    if let Some(filter) = payload.explicit_content_filter {
-        if filter > MAX_EXPLICIT_CONTENT_FILTER {
-            return Err(AppError::validation(
-                "explicit_content_filter",
-                ValidationCode::ValueMustBeIntegerInRange,
-                "Explicit content filter must be between 0 and 2.",
-            ));
-        }
-        sep.push("explicit_content_filter = ");
-        sep.push_bind_unseparated(filter);
-        has_updates = true;
-    }
-
-    let resolved_nsfw = if let Some(nsfw) = payload.nsfw {
-        Some(nsfw)
-    } else if let Some(nsfw_level) = payload.nsfw_level {
-        match nsfw_level {
-            0 | 2 => Some(false),
-            1 | 3 => Some(true),
-            _ => {
-                return Err(AppError::validation(
-                    "nsfw_level",
-                    ValidationCode::ValueMustBeIntegerInRange,
-                    "Invalid NSFW level value.",
-                ));
-            }
-        }
+        Some(value.map(str::to_string))
     } else {
         None
     };
-    if let Some(nsfw) = resolved_nsfw {
-        sep.push("nsfw = ");
-        sep.push_bind_unseparated(nsfw);
-        has_updates = true;
+
+    let settings = state.settings();
+    let icon_patch = MediaPatch::parse("icon", &payload.icon, MediaUploadKind::GuildIcon).await?;
+    let banner_patch =
+        MediaPatch::parse("banner", &payload.banner, MediaUploadKind::GuildBanner).await?;
+
+    if matches!(&icon_patch, MediaPatch::Upload(d) if d.animated)
+        || matches!(&banner_patch, MediaPatch::Upload(_))
+    {
+        let guild_meta: (bool, u32) =
+            sqlx::query_as("SELECT discoverable, feature_flags FROM guilds WHERE id = ?")
+                .bind(guild_id)
+                .fetch_optional(&state.db)
+                .await?
+                .ok_or_else(AppError::unknown_guild)?;
+        let pre_features = effective_guild_features(
+            guild_meta.0,
+            guild_meta.1,
+            settings.community.premium_everyone,
+        );
+        validate_guild_media_patches(&pre_features, &icon_patch, &banner_patch)?;
     }
 
-    let prev_snapshot = guild_audit_snapshot(&Guild::from(current.clone()));
+    let mut icon_written = false;
+    if let MediaPatch::Upload(ref decoded) = icon_patch {
+        let target = MediaStorageTarget::Icon {
+            guild_id,
+            storage_hash: &decoded.storage_hash,
+        };
+        icon_written =
+            media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await?;
+    }
 
-    if !has_updates {
+    let mut banner_written = false;
+    if let MediaPatch::Upload(ref decoded) = banner_patch {
+        let target = MediaStorageTarget::Banner {
+            owner_id: guild_id,
+            storage_hash: &decoded.storage_hash,
+        };
+        match media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await
+        {
+            Ok(written) => banner_written = written,
+            Err(err) => {
+                if icon_written && let MediaPatch::Upload(ref ic) = icon_patch {
+                    media_service::remove_file_best_effort(
+                        media_dir,
+                        &MediaStorageTarget::Icon {
+                            guild_id,
+                            storage_hash: &ic.storage_hash,
+                        },
+                    )
+                    .await;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    let tx_res: Result<(GuildRow, GuildRow, bool), AppError> = async {
+        let mut tx = state.db.begin().await?;
+
+        let current = sqlx::query_as::<_, GuildRow>("SELECT * FROM guilds WHERE id = ? FOR UPDATE")
+            .bind(guild_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::unknown_guild)?;
+
+        let tx_features = effective_guild_features(
+            current.discoverable,
+            current.feature_flags,
+            settings.community.premium_everyone,
+        );
+        validate_guild_media_patches(&tx_features, &icon_patch, &banner_patch)?;
+
+        let mut query = QueryBuilder::<MySql>::new("UPDATE guilds SET ");
+        let mut sep = query.separated(", ");
+        let mut has_updates = false;
+
+        if let Some(ref name_val) = validated_name {
+            sep.push("name = ");
+            sep.push_bind_unseparated(name_val.as_str());
+            has_updates = true;
+        }
+
+        match &icon_patch {
+            MediaPatch::Unchanged => {}
+            MediaPatch::Clear => {
+                sep.push("icon = ");
+                sep.push_bind_unseparated(Option::<String>::None);
+                has_updates = true;
+            }
+            MediaPatch::Upload(decoded) => {
+                sep.push("icon = ");
+                sep.push_bind_unseparated(Some(decoded.asset_hash.as_str()));
+                has_updates = true;
+            }
+        }
+
+        match &banner_patch {
+            MediaPatch::Unchanged => {}
+            MediaPatch::Clear => {
+                sep.push("banner = ");
+                sep.push_bind_unseparated(Option::<String>::None);
+                sep.push("banner_width = ");
+                sep.push_bind_unseparated(Option::<u32>::None);
+                sep.push("banner_height = ");
+                sep.push_bind_unseparated(Option::<u32>::None);
+                has_updates = true;
+            }
+            MediaPatch::Upload(decoded) => {
+                sep.push("banner = ");
+                sep.push_bind_unseparated(Some(decoded.asset_hash.as_str()));
+                sep.push("banner_width = ");
+                sep.push_bind_unseparated(Some(decoded.width));
+                sep.push("banner_height = ");
+                sep.push_bind_unseparated(Some(decoded.height));
+                has_updates = true;
+            }
+        }
+
+        if let Some(ref desc_opt) = validated_description {
+            sep.push("description = ");
+            sep.push_bind_unseparated(desc_opt.as_deref());
+            has_updates = true;
+        }
+
+        if let Some(system_channel_id) = &payload.system_channel_id {
+            let value = match system_channel_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(cid) => {
+                    validate_snowflake("system_channel_id", cid)?;
+                    let ch_type: Option<u32> = sqlx::query_scalar(
+                        "SELECT type FROM channels WHERE id = ? AND guild_id = ?",
+                    )
+                    .bind(cid)
+                    .bind(guild_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    match ch_type {
+                        None => {
+                            return Err(AppError::validation(
+                                "system_channel_id",
+                                ValidationCode::SystemChannelMustBeInGuild,
+                                "System channel must belong to this community.",
+                            ));
+                        }
+                        Some(t)
+                            if t != ChannelType::GuildText as u32
+                                && t != ChannelType::GuildAnnouncement as u32 =>
+                        {
+                            return Err(AppError::validation(
+                                "system_channel_id",
+                                ValidationCode::SystemChannelMustBeText,
+                                "System channel must be a text or announcement channel.",
+                            ));
+                        }
+                        Some(_) => Some(cid.to_string()),
+                    }
+                }
+                None => None,
+            };
+            sep.push("system_channel_id = ");
+            sep.push_bind_unseparated(value);
+            has_updates = true;
+        }
+
+        if let Some(flags) = payload.system_channel_flags {
+            sep.push("system_channel_flags = ");
+            sep.push_bind_unseparated(flags & SYSTEM_CHANNEL_FLAGS_MASK);
+            has_updates = true;
+        }
+
+        if let Some(rules_channel_id) = &payload.rules_channel_id {
+            let value = match rules_channel_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(cid) => {
+                    validate_snowflake("rules_channel_id", cid)?;
+                    let ch_type: Option<u32> = sqlx::query_scalar(
+                        "SELECT type FROM channels WHERE id = ? AND guild_id = ?",
+                    )
+                    .bind(cid)
+                    .bind(guild_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    match ch_type {
+                        None => {
+                            return Err(AppError::validation(
+                                "rules_channel_id",
+                                ValidationCode::InvalidFormat,
+                                "Rules channel must belong to this community.",
+                            ));
+                        }
+                        Some(t)
+                            if t != ChannelType::GuildText as u32
+                                && t != ChannelType::GuildAnnouncement as u32 =>
+                        {
+                            return Err(AppError::validation(
+                                "rules_channel_id",
+                                ValidationCode::InvalidFormat,
+                                "Rules channel must be a text or announcement channel.",
+                            ));
+                        }
+                        Some(_) => Some(cid.to_string()),
+                    }
+                }
+                None => None,
+            };
+            sep.push("rules_channel_id = ");
+            sep.push_bind_unseparated(value);
+            has_updates = true;
+        }
+
+        if let Some(afk_channel_id) = &payload.afk_channel_id {
+            let value = match afk_channel_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(cid) => {
+                    validate_snowflake("afk_channel_id", cid)?;
+                    let ch_type: Option<u32> = sqlx::query_scalar(
+                        "SELECT type FROM channels WHERE id = ? AND guild_id = ?",
+                    )
+                    .bind(cid)
+                    .bind(guild_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    match ch_type {
+                        None => {
+                            return Err(AppError::validation(
+                                "afk_channel_id",
+                                ValidationCode::AfkChannelMustBeInGuild,
+                                "AFK channel must belong to this community.",
+                            ));
+                        }
+                        Some(t) if t != ChannelType::GuildVoice as u32 => {
+                            return Err(AppError::validation(
+                                "afk_channel_id",
+                                ValidationCode::AfkChannelMustBeVoice,
+                                "AFK channel must be a voice channel.",
+                            ));
+                        }
+                        Some(_) => Some(cid.to_string()),
+                    }
+                }
+                None => None,
+            };
+            sep.push("afk_channel_id = ");
+            sep.push_bind_unseparated(value);
+            has_updates = true;
+        }
+
+        if let Some(timeout) = payload.afk_timeout {
+            if !(MIN_AFK_TIMEOUT..=MAX_AFK_TIMEOUT).contains(&timeout) {
+                return Err(AppError::validation(
+                    "afk_timeout",
+                    ValidationCode::ValueMustBeIntegerInRange,
+                    "AFK timeout must be between 60 and 3600 seconds.",
+                ));
+            }
+            sep.push("afk_timeout = ");
+            sep.push_bind_unseparated(timeout);
+            has_updates = true;
+        }
+
+        if let Some(notif) = payload.default_message_notifications {
+            if notif > MAX_DEFAULT_MESSAGE_NOTIFICATIONS {
+                return Err(AppError::validation(
+                    "default_message_notifications",
+                    ValidationCode::ValueMustBeIntegerInRange,
+                    "Invalid default message notifications value.",
+                ));
+            }
+            sep.push("default_message_notifications = ");
+            sep.push_bind_unseparated(notif);
+            has_updates = true;
+        }
+
+        if let Some(level) = payload.verification_level {
+            if level > MAX_VERIFICATION_LEVEL {
+                return Err(AppError::validation(
+                    "verification_level",
+                    ValidationCode::ValueMustBeIntegerInRange,
+                    "Verification level must be between 0 and 3.",
+                ));
+            }
+            if current.discoverable && level < VerificationLevel::Low as u8 {
+                return Err(AppError::validation(
+                    "verification_level",
+                    ValidationCode::DiscoverableGuildVerificationLevelTooLow,
+                    "Discoverable communities must have at least low verification level.",
+                ));
+            }
+            sep.push("verification_level = ");
+            sep.push_bind_unseparated(level);
+            has_updates = true;
+        }
+
+        if let Some(filter) = payload.explicit_content_filter {
+            if filter > MAX_EXPLICIT_CONTENT_FILTER {
+                return Err(AppError::validation(
+                    "explicit_content_filter",
+                    ValidationCode::ValueMustBeIntegerInRange,
+                    "Explicit content filter must be between 0 and 2.",
+                ));
+            }
+            sep.push("explicit_content_filter = ");
+            sep.push_bind_unseparated(filter);
+            has_updates = true;
+        }
+
+        let resolved_nsfw = if let Some(nsfw) = payload.nsfw {
+            Some(nsfw)
+        } else if let Some(nsfw_level) = payload.nsfw_level {
+            match nsfw_level {
+                0 | 2 => Some(false),
+                1 | 3 => Some(true),
+                _ => {
+                    return Err(AppError::validation(
+                        "nsfw_level",
+                        ValidationCode::ValueMustBeIntegerInRange,
+                        "Invalid NSFW level value.",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(nsfw) = resolved_nsfw {
+            sep.push("nsfw = ");
+            sep.push_bind_unseparated(nsfw);
+            has_updates = true;
+        }
+
+        if !has_updates {
+            tx.commit().await?;
+            return Ok((current.clone(), current, false));
+        }
+
+        query.push(" WHERE id = ");
+        query.push_bind(guild_id);
+        query.build().execute(&mut *tx).await?;
+
+        let updated_base = sqlx::query_as::<_, GuildRow>("SELECT * FROM guilds WHERE id = ?")
+            .bind(guild_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
         tx.commit().await?;
-        return Ok(Guild::from(current));
+        Ok((current, updated_base, true))
+    }
+    .await;
+
+    let (current, updated_base, changed) = match tx_res {
+        Ok(val) => val,
+        Err(err) => {
+            if icon_written && let MediaPatch::Upload(ref decoded) = icon_patch {
+                media_service::remove_file_best_effort(
+                    media_dir,
+                    &MediaStorageTarget::Icon {
+                        guild_id,
+                        storage_hash: &decoded.storage_hash,
+                    },
+                )
+                .await;
+            }
+            if banner_written && let MediaPatch::Upload(ref decoded) = banner_patch {
+                media_service::remove_file_best_effort(
+                    media_dir,
+                    &MediaStorageTarget::Banner {
+                        owner_id: guild_id,
+                        storage_hash: &decoded.storage_hash,
+                    },
+                )
+                .await;
+            }
+            return Err(err);
+        }
+    };
+
+    let settings = state.settings();
+    if !changed {
+        return Ok(Guild::from_row_with_settings(&settings, current));
     }
 
-    query.push(" WHERE id = ");
-    query.push_bind(guild_id);
-    query.build().execute(&mut *tx).await?;
+    if !matches!(icon_patch, MediaPatch::Unchanged) {
+        let old_target = current
+            .icon
+            .as_deref()
+            .map(strip_animation_prefix)
+            .map(|h| MediaStorageTarget::Icon {
+                guild_id,
+                storage_hash: h,
+            });
+        media_service::delete_asset_file_if_replaced(
+            media_dir,
+            old_target,
+            current.icon.as_deref(),
+            icon_patch.new_hash(),
+        )
+        .await;
+    }
 
-    let updated_base = sqlx::query_as::<_, GuildRow>("SELECT * FROM guilds WHERE id = ?")
-        .bind(guild_id)
-        .fetch_one(&mut *tx)
-        .await?;
+    if !matches!(banner_patch, MediaPatch::Unchanged) {
+        let old_target = current
+            .banner
+            .as_deref()
+            .map(strip_animation_prefix)
+            .map(|h| MediaStorageTarget::Banner {
+                owner_id: guild_id,
+                storage_hash: h,
+            });
+        media_service::delete_asset_file_if_replaced(
+            media_dir,
+            old_target,
+            current.banner.as_deref(),
+            banner_patch.new_hash(),
+        )
+        .await;
+    }
 
-    tx.commit().await?;
-
-    let updated = Guild::from(updated_base);
+    let prev_snapshot = guild_audit_snapshot(&Guild::from_row_with_settings(&settings, current));
+    let updated = Guild::from_row_with_settings(&settings, updated_base);
     state
         .dispatch_guild(events::GUILD_UPDATE, &updated, guild_id)
         .await;
@@ -727,6 +957,8 @@ pub async fn delete_guild(state: &AppState, guild_id: &str, user_id: &str) -> Re
         return Err(AppError::missing_permissions());
     }
 
+    let emoji_ids = emoji_service::fetch_guild_emoji_ids(&state.db, guild_id).await;
+
     let res = sqlx::query("DELETE FROM guilds WHERE id = ?")
         .bind(guild_id)
         .execute(&state.db)
@@ -735,6 +967,8 @@ pub async fn delete_guild(state: &AppState, guild_id: &str, user_id: &str) -> Re
     if res.rows_affected() == 0 {
         return Err(AppError::unknown_guild());
     }
+
+    media_service::delete_guild_media_assets(&state.config.media_dir, guild_id, emoji_ids).await;
 
     state
         .dispatch_guild(
@@ -839,11 +1073,12 @@ pub async fn get_user_guilds(
         HashMap::new()
     };
 
+    let settings = state.settings();
     let mut guilds = Vec::with_capacity(rows.len());
     for row in rows {
         let gid = row.id.clone();
         let is_owner = row.owner_id == user_id;
-        let mut guild = Guild::from(row);
+        let mut guild = Guild::from_row_with_settings(&settings, row);
 
         if include_permissions {
             let mut perms = if is_owner {
@@ -873,4 +1108,42 @@ pub async fn get_user_guilds(
     }
 
     Ok(guilds)
+}
+
+fn validate_guild_icon_upload(features: &[String], animated: bool) -> Result<(), AppError> {
+    if animated && !features.iter().any(|f| f == FEATURE_ANIMATED_ICON) {
+        return Err(AppError::validation(
+            "icon",
+            ValidationCode::InvalidImageFormat,
+            "Animated community icon requires the ANIMATED_ICON feature.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_guild_media_patches(
+    features: &[String],
+    icon_patch: &MediaPatch,
+    banner_patch: &MediaPatch,
+) -> Result<(), AppError> {
+    if let MediaPatch::Upload(decoded) = icon_patch {
+        validate_guild_icon_upload(features, decoded.animated)?;
+    }
+    if let MediaPatch::Upload(decoded) = banner_patch {
+        if !features.iter().any(|f| f == FEATURE_BANNER) {
+            return Err(AppError::validation(
+                "banner",
+                ValidationCode::GuildBannerRequiresFeature,
+                "Community banner requires the BANNER feature.",
+            ));
+        }
+        if decoded.animated && !features.iter().any(|f| f == FEATURE_ANIMATED_BANNER) {
+            return Err(AppError::validation(
+                "banner",
+                ValidationCode::AnimatedGuildBannerRequiresFeature,
+                "Animated community banner requires the ANIMATED_BANNER feature.",
+            ));
+        }
+    }
+    Ok(())
 }

@@ -2,6 +2,7 @@ mod auth;
 mod channels;
 mod discoverable_guilds;
 mod discovery;
+mod emojis;
 mod gateway;
 mod guilds;
 mod invites;
@@ -20,6 +21,7 @@ pub fn router() -> Router<AppState> {
         .nest("/channels", channels::router())
         .nest("/discoverable-guilds", discoverable_guilds::router())
         .nest("/discovery", discovery::router())
+        .nest("/emojis", emojis::router())
         .nest("/gateway", gateway::router())
         .nest("/guilds", guilds::router())
         .nest("/ping", ping::router())

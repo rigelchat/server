@@ -4,6 +4,7 @@ use sqlx::FromRow;
 
 use crate::models::serde_helpers::{millis_to_iso, serialize_millis_iso};
 use crate::models::user::PartialUser;
+use crate::settings::RuntimeSettings;
 
 pub fn is_timeout_active(until_ms: Option<u64>, now_ms: u64) -> bool {
     until_ms.is_some_and(|ts| ts > now_ms)
@@ -32,38 +33,45 @@ pub struct GuildMemberUserRow {
     pub discriminator: String,
     pub global_name: Option<String>,
     pub avatar: Option<String>,
+    pub avatar_color: Option<u32>,
     pub bot: bool,
     pub public_flags: u32,
+    pub premium_flags: u32,
 }
 
 impl GuildMemberUserRow {
     pub const SELECT_FROM: &'static str = r#"
         SELECT
             gm.user_id, gm.joined_at, gm.nick, gm.communication_disabled_until,
-            u.username, u.discriminator, u.global_name, u.avatar, u.bot, u.public_flags
+            u.username, u.discriminator, u.global_name, u.avatar, u.avatar_color, u.bot, u.public_flags, u.premium_flags
         FROM guild_members gm
         INNER JOIN users u ON u.id = gm.user_id
     "#;
 
-    pub fn into_partial_user(self) -> PartialUser {
+    pub fn into_partial_user_with_settings(self, settings: &RuntimeSettings) -> PartialUser {
         PartialUser {
             id: self.user_id,
             username: self.username,
             discriminator: self.discriminator,
             global_name: self.global_name,
             avatar: self.avatar,
-            avatar_color: None,
+            avatar_color: self.avatar_color,
             bot: self.bot,
             flags: self.public_flags,
         }
+        .with_visible_avatar(settings, self.premium_flags)
     }
 
-    pub fn into_member_response(self, roles: Vec<String>) -> GuildMemberResponse {
+    pub fn into_member_response_with_settings(
+        self,
+        settings: &RuntimeSettings,
+        roles: Vec<String>,
+    ) -> GuildMemberResponse {
         let joined_at = self.joined_at;
         let nick = self.nick.clone();
         let communication_disabled_until = self.communication_disabled_until;
         GuildMemberResponse {
-            user: self.into_partial_user(),
+            user: self.into_partial_user_with_settings(settings),
             member: GuildMemberFields::new(nick, roles, joined_at, communication_disabled_until),
         }
     }

@@ -19,7 +19,7 @@ use crate::models::message::{Message, MessageRow};
 use crate::models::rest::channels::UpdateChannelRequest;
 use crate::models::rest::threads::{StartThreadFromMessageRequest, StartThreadRequest};
 use crate::models::thread::{ForumPostResponse, StartThreadResponse, ThreadResponse, ThreadRow};
-use crate::services::{audit_log_service, permission_service, queries, user};
+use crate::services::{audit_log_service, message_service, permission_service, queries, user};
 use crate::utils::snowflake::DISCORD_SNOWFLAKE;
 
 use super::helpers::{
@@ -483,12 +483,18 @@ pub async fn start_thread(
         if content.trim().is_empty() {
             return Err(AppError::empty_message());
         }
-        if content.chars().count() > MAX_MESSAGE_LENGTH {
-            return Err(AppError::validation(
-                "message.content",
-                ValidationCode::ContentExceedsMaxLength,
-                format!("Text must not exceed {MAX_MESSAGE_LENGTH} characters."),
-            ));
+        let char_count = content.chars().count();
+        if char_count > MAX_MESSAGE_LENGTH {
+            let max_length =
+                message_service::resolve_user_max_message_length(state, user_id, char_count)
+                    .await?;
+            if char_count > max_length {
+                return Err(AppError::validation(
+                    "message.content",
+                    ValidationCode::ContentExceedsMaxLength,
+                    format!("Text must not exceed {max_length} characters."),
+                ));
+            }
         }
         let allowed_msg_flags =
             MessageFlags::SUPPRESS_EMBEDS.bits() | MessageFlags::SUPPRESS_NOTIFICATIONS.bits();

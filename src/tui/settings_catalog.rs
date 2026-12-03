@@ -82,6 +82,13 @@ pub const SETTINGS_CATALOG: &[SettingSpec] = &[
         kind: SettingKind::Enum(&["staff", "everyone"]),
     },
     SettingSpec {
+        key: "community.premium_everyone",
+        category: SettingCategory::Community,
+        label: "Premium Perks For Everyone",
+        description: "Grant all users and communities full premium perks globally (false allows targeted grants).",
+        kind: SettingKind::Bool,
+    },
+    SettingSpec {
         key: "branding.name",
         category: SettingCategory::Branding,
         label: "Instance Name",

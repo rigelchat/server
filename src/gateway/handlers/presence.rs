@@ -87,6 +87,7 @@ async fn fetch_partial_users_batched(
         return HashMap::new();
     }
 
+    let settings = state.settings();
     let mut out = HashMap::with_capacity(user_ids.len());
     for chunk in user_ids.chunks(500) {
         let mut qb = QueryBuilder::<MySql>::new(format!(
@@ -101,7 +102,10 @@ async fn fetch_partial_users_batched(
 
         if let Ok(rows) = qb.build_query_as::<UserRow>().fetch_all(&state.db).await {
             for row in &rows {
-                out.insert(row.id.clone(), PartialUser::from(row));
+                out.insert(
+                    row.id.clone(),
+                    PartialUser::from_row_with_settings(&settings, row),
+                );
             }
         }
     }
