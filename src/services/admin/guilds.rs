@@ -349,6 +349,8 @@ pub async fn delete_guild(db: &MySqlPool, media_dir: &str, guild_id: &str) -> Re
     let emoji_ids = crate::services::emoji_service::fetch_guild_emoji_ids(db, guild_id).await;
     let sticker_ids = crate::services::sticker_service::fetch_guild_sticker_ids(db, guild_id).await;
     let role_ids = crate::services::role::fetch_guild_role_ids(db, guild_id).await;
+    let channel_ids =
+        crate::services::attachment_service::fetch_guild_channel_and_thread_ids(db, guild_id).await;
     let res = sqlx::query("DELETE FROM guilds WHERE id = ?")
         .bind(guild_id)
         .execute(db)
@@ -362,6 +364,7 @@ pub async fn delete_guild(db: &MySqlPool, media_dir: &str, guild_id: &str) -> Re
         emoji_ids,
         sticker_ids,
         role_ids,
+        channel_ids,
     )
     .await;
     Ok(())
@@ -670,6 +673,7 @@ pub async fn revoke_invite(db: &MySqlPool, guild_id: &str, code: &str) -> Result
 
 pub async fn delete_channel(
     db: &MySqlPool,
+    media_dir: &str,
     guild_id: &str,
     channel_id: &str,
 ) -> Result<bool, AppError> {
@@ -683,6 +687,15 @@ pub async fn delete_channel(
     let Some(kind) = kind else {
         return Ok(false);
     };
+
+    let attachment_channel_ids =
+        crate::services::attachment_service::fetch_channel_and_thread_ids_tx(
+            &mut tx,
+            guild_id,
+            channel_id,
+            kind != ChannelType::GuildCategory as u32,
+        )
+        .await?;
 
     if kind != ChannelType::GuildCategory as u32 {
         sqlx::query(
@@ -723,6 +736,11 @@ pub async fn delete_channel(
     tx.commit().await?;
     let removed = res.rows_affected() > 0;
     if removed {
+        crate::services::media_service::delete_channel_attachments_dirs(
+            media_dir,
+            attachment_channel_ids,
+        )
+        .await;
         let is_thread = ChannelType::is_thread(kind);
         audit_log_service::record_admin_best_effort(
             db,

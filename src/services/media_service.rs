@@ -19,8 +19,8 @@ use tokio::sync::Semaphore;
 use crate::constants::limits::{
     AVATAR_MAX_BYTES, EMOJI_MAX_BYTES, MAX_ANIMATED_GIF_RESIZE_FRAMES,
     MAX_IMAGE_DECODE_ALLOC_BYTES, MAX_IMAGE_UPLOAD_DIMENSION, MEDIA_BANNER_MAX_DIMENSION,
-    MEDIA_EMOJI_MAX_DIMENSION, MEDIA_ICON_MAX_DIMENSION, MEDIA_MIN_LADDER_SIZE,
-    MEDIA_STICKER_MAX_DIMENSION, STICKER_MAX_BYTES,
+    MEDIA_EMOJI_MAX_DIMENSION, MEDIA_ICON_MAX_DIMENSION, MEDIA_MAX_LADDER_SIZE,
+    MEDIA_MIN_LADDER_SIZE, MEDIA_STICKER_MAX_DIMENSION, STICKER_MAX_BYTES,
 };
 use crate::error::{AppError, ValidationCode};
 use crate::utils::snowflake::validate_snowflake;
@@ -32,6 +32,67 @@ const GIF_RESIZE_FRAME_CAP: usize = 128;
 
 // Keep concurrent image decoding/resizing bounded so uploads and transforms cannot exhaust workers.
 static MEDIA_CPU_SEMAPHORE: Semaphore = Semaphore::const_new(4);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemovedDiskStats {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// Iterative regular-file counter `(files, bytes)` ignoring symlinks so deep directory trees never overflow the stack.
+pub fn walk_dir_stats(root: &Path) -> (u64, u64) {
+    if !root.exists() {
+        return (0, 0);
+    }
+    let mut stack = vec![root.to_path_buf()];
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_file() {
+                files = files.saturating_add(1);
+                bytes = bytes.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    (files, bytes)
+}
+
+fn remove_file_counted(path: &Path) -> RemovedDiskStats {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return RemovedDiskStats::default();
+    };
+    let len = if meta.is_file() { meta.len() } else { 0 };
+    if std::fs::remove_file(path).is_ok() && meta.is_file() {
+        RemovedDiskStats {
+            files: 1,
+            bytes: len,
+        }
+    } else {
+        RemovedDiskStats::default()
+    }
+}
+
+fn remove_dir_all_counted(dir: &Path) -> RemovedDiskStats {
+    if !dir.exists() {
+        return RemovedDiskStats::default();
+    }
+    let (files, bytes) = walk_dir_stats(dir);
+    if std::fs::remove_dir_all(dir).is_ok() {
+        RemovedDiskStats { files, bytes }
+    } else {
+        RemovedDiskStats::default()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaUploadKind {
@@ -76,6 +137,7 @@ pub enum MediaAssetKind {
     EmbedSplash,
     Emoji,
     Sticker,
+    Attachment,
 }
 
 impl MediaAssetKind {
@@ -85,6 +147,7 @@ impl MediaAssetKind {
             Self::Banner | Self::Splash | Self::EmbedSplash => MEDIA_BANNER_MAX_DIMENSION,
             Self::Emoji => MEDIA_EMOJI_MAX_DIMENSION,
             Self::Sticker => MEDIA_STICKER_MAX_DIMENSION,
+            Self::Attachment => MEDIA_MAX_LADDER_SIZE,
         }
     }
 
@@ -98,6 +161,7 @@ impl MediaAssetKind {
             Self::EmbedSplash => "embed_splash",
             Self::Emoji => "emoji",
             Self::Sticker => "sticker",
+            Self::Attachment => "attachment",
         }
     }
 }
@@ -260,6 +324,10 @@ pub enum MediaStorageTarget<'a> {
     Sticker {
         sticker_id: &'a str,
     },
+    Attachment {
+        channel_id: &'a str,
+        attachment_id: &'a str,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -292,10 +360,29 @@ pub fn ensure_media_dirs(media_dir: &str) -> std::io::Result<()> {
         "guilds",
         "emojis",
         "stickers",
+        "attachments",
+        "tmp",
     ] {
         std::fs::create_dir_all(root.join(sub))?;
     }
+    cleanup_stale_tmp_dir(&root.join("tmp"));
     Ok(())
+}
+
+fn cleanup_stale_tmp_dir(tmp_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(tmp_dir) else {
+        return;
+    };
+    let stale_age = std::time::Duration::from_secs(3600);
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && let Ok(modified) = meta.modified()
+            && modified.elapsed().is_ok_and(|elapsed| elapsed > stale_age)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 pub fn strip_animation_prefix(hash: &str) -> &str {
@@ -467,6 +554,110 @@ fn decode_base64_image(field: &str, raw: &str, max_bytes: usize) -> Result<Vec<u
     }
 
     Ok(bytes)
+}
+
+/// Sniff raster image format from leading header bytes without rejecting non-image payloads.
+/// Fast magic-prefix check identifying raster image containers for attachment MIME/dimension probing.
+/// Unlike strict avatar/emoji upload validation, accepts short header prefixes and APNG files cleanly.
+pub fn sniff_image_format_bytes(bytes: &[u8]) -> Option<MediaImageFormat> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(MediaImageFormat::Png);
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Some(MediaImageFormat::Jpeg);
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(MediaImageFormat::Gif);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(MediaImageFormat::Webp);
+    }
+    None
+}
+
+/// Inspect raster image header `(width, height, animated)` from a file path with bounded memory.
+pub async fn inspect_attachment_image_file(
+    path: PathBuf,
+    file_size: u64,
+) -> Option<(u32, u32, bool)> {
+    const MAX_HEADER_DIM: u32 = 16_384;
+    const MAX_ANIMATION_PROBE_BYTES: u64 = 32 * 1024 * 1024;
+    let _permit = MEDIA_CPU_SEMAPHORE.acquire().await.ok()?;
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+
+        let mut head = [0u8; 4096];
+        let mut f = std::fs::File::open(&path).ok()?;
+        let n = f.read(&mut head).ok()?;
+        let format = sniff_image_format_bytes(&head[..n])?;
+
+        let img_fmt = match format {
+            MediaImageFormat::Png => ImageFormat::Png,
+            MediaImageFormat::Jpeg => ImageFormat::Jpeg,
+            MediaImageFormat::Gif => ImageFormat::Gif,
+            MediaImageFormat::Webp => ImageFormat::WebP,
+        };
+
+        let mut reader = ImageReader::open(&path).ok()?;
+        reader.set_format(img_fmt);
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_HEADER_DIM);
+        limits.max_image_height = Some(MAX_HEADER_DIM);
+        limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
+        reader.limits(limits);
+
+        let (raw_w, raw_h) = reader.into_dimensions().ok()?;
+        if raw_w == 0 || raw_h == 0 {
+            return None;
+        }
+
+        // Normalize swapped dimensions for EXIF-rotated JPEGs/WebPs when cheaply available.
+        let (width, height) = if matches!(format, MediaImageFormat::Jpeg | MediaImageFormat::Webp)
+            && let Ok(mut dec) = ImageReader::open(&path).and_then(|mut r| {
+                r.set_format(img_fmt);
+                r.into_decoder().map_err(std::io::Error::other)
+            }) {
+            match dec.orientation().unwrap_or(Orientation::NoTransforms) {
+                Orientation::Rotate90
+                | Orientation::Rotate270
+                | Orientation::Rotate90FlipH
+                | Orientation::Rotate270FlipH => (raw_h, raw_w),
+                _ => (raw_w, raw_h),
+            }
+        } else {
+            (raw_w, raw_h)
+        };
+
+        let animated = match format {
+            MediaImageFormat::Png | MediaImageFormat::Jpeg => false,
+            MediaImageFormat::Gif if file_size <= MAX_ANIMATION_PROBE_BYTES => {
+                std::fs::File::open(&path)
+                    .ok()
+                    .map(std::io::BufReader::new)
+                    .and_then(|br| GifDecoder::new(br).ok())
+                    .map(|dec| {
+                        let mut frames = dec.into_frames();
+                        let _ = frames.next();
+                        matches!(frames.next(), Some(Ok(_)))
+                    })
+                    .unwrap_or(false)
+            }
+            MediaImageFormat::Webp if file_size <= MAX_ANIMATION_PROBE_BYTES => {
+                std::fs::File::open(&path)
+                    .ok()
+                    .map(std::io::BufReader::new)
+                    .and_then(|br| WebPDecoder::new(br).ok())
+                    .map(|dec| dec.has_animation())
+                    .unwrap_or(false)
+            }
+            _ => false,
+        };
+
+        Some((width, height, animated))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn sniff_supported_format(field: &str, bytes: &[u8]) -> Result<MediaImageFormat, AppError> {
@@ -835,6 +1026,17 @@ pub fn storage_path(media_dir: &str, target: &MediaStorageTarget<'_>) -> Result<
             validate_snowflake("sticker_id", sticker_id)?;
             Ok(root.join("stickers").join(sticker_id))
         }
+        MediaStorageTarget::Attachment {
+            channel_id,
+            attachment_id,
+        } => {
+            validate_snowflake("channel_id", channel_id)?;
+            validate_snowflake("attachment_id", attachment_id)?;
+            Ok(root
+                .join("attachments")
+                .join(channel_id)
+                .join(attachment_id))
+        }
     }
 }
 
@@ -888,14 +1090,16 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<bool, AppError> {
     Ok(true)
 }
 
-pub async fn remove_file_best_effort(media_dir: &str, target: &MediaStorageTarget<'_>) {
+pub async fn remove_file_best_effort(
+    media_dir: &str,
+    target: &MediaStorageTarget<'_>,
+) -> RemovedDiskStats {
     let Ok(path) = storage_path(media_dir, target) else {
-        return;
+        return RemovedDiskStats::default();
     };
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = std::fs::remove_file(&path);
-    })
-    .await;
+    tokio::task::spawn_blocking(move || remove_file_counted(&path))
+        .await
+        .unwrap_or_default()
 }
 
 pub async fn delete_asset_file_if_replaced(
@@ -903,17 +1107,19 @@ pub async fn delete_asset_file_if_replaced(
     old_target: Option<MediaStorageTarget<'_>>,
     old_hash: Option<&str>,
     new_hash: Option<&str>,
-) {
+) -> RemovedDiskStats {
     let Some(old_h) = old_hash else {
-        return;
+        return RemovedDiskStats::default();
     };
     if let Some(new_h) = new_hash
         && strip_animation_prefix(old_h) == strip_animation_prefix(new_h)
     {
-        return;
+        return RemovedDiskStats::default();
     }
     if let Some(target) = old_target {
-        remove_file_best_effort(media_dir, &target).await;
+        remove_file_best_effort(media_dir, &target).await
+    } else {
+        RemovedDiskStats::default()
     }
 }
 
@@ -1012,9 +1218,13 @@ pub async fn clone_role_icon_file(
     Ok(true)
 }
 
-pub async fn delete_user_media_dir(media_dir: &str, user_id: &str, guild_ids: Vec<String>) {
+pub async fn delete_user_media_dir(
+    media_dir: &str,
+    user_id: &str,
+    guild_ids: Vec<String>,
+) -> RemovedDiskStats {
     if validate_snowflake("user_id", user_id).is_err() {
-        return;
+        return RemovedDiskStats::default();
     }
     let root = PathBuf::from(media_dir);
     let avatar_dir = root.join("avatars").join(user_id);
@@ -1024,43 +1234,53 @@ pub async fn delete_user_media_dir(media_dir: &str, user_id: &str, guild_ids: Ve
         .filter(|gid| validate_snowflake("guild_id", gid).is_ok())
         .collect();
     let uid = user_id.to_string();
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = std::fs::remove_dir_all(avatar_dir);
-        let _ = std::fs::remove_dir_all(banner_dir);
+    tokio::task::spawn_blocking(move || {
+        let mut total = RemovedDiskStats::default();
+        for dir in [avatar_dir, banner_dir] {
+            let s = remove_dir_all_counted(&dir);
+            total.files = total.files.saturating_add(s.files);
+            total.bytes = total.bytes.saturating_add(s.bytes);
+        }
         for gid in valid_guild_ids {
             let member_dir = root.join("guilds").join(gid).join("users").join(&uid);
-            let _ = std::fs::remove_dir_all(member_dir);
+            let s = remove_dir_all_counted(&member_dir);
+            total.files = total.files.saturating_add(s.files);
+            total.bytes = total.bytes.saturating_add(s.bytes);
         }
+        total
     })
-    .await;
+    .await
+    .unwrap_or_default()
 }
 
-pub async fn delete_member_media_dir(media_dir: &str, guild_id: &str, user_id: &str) {
+pub async fn delete_member_media_dir(
+    media_dir: &str,
+    guild_id: &str,
+    user_id: &str,
+) -> RemovedDiskStats {
     if validate_snowflake("guild_id", guild_id).is_err()
         || validate_snowflake("user_id", user_id).is_err()
     {
-        return;
+        return RemovedDiskStats::default();
     }
     let member_dir = Path::new(media_dir)
         .join("guilds")
         .join(guild_id)
         .join("users")
         .join(user_id);
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = std::fs::remove_dir_all(member_dir);
-    })
-    .await;
+    tokio::task::spawn_blocking(move || remove_dir_all_counted(&member_dir))
+        .await
+        .unwrap_or_default()
 }
 
-pub async fn delete_role_icon_dir(media_dir: &str, role_id: &str) {
+pub async fn delete_role_icon_dir(media_dir: &str, role_id: &str) -> RemovedDiskStats {
     if validate_snowflake("role_id", role_id).is_err() {
-        return;
+        return RemovedDiskStats::default();
     }
     let dir = Path::new(media_dir).join("role-icons").join(role_id);
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = std::fs::remove_dir_all(dir);
-    })
-    .await;
+    tokio::task::spawn_blocking(move || remove_dir_all_counted(&dir))
+        .await
+        .unwrap_or_default()
 }
 
 pub async fn delete_guild_media_assets(
@@ -1069,9 +1289,10 @@ pub async fn delete_guild_media_assets(
     emoji_ids: Vec<String>,
     sticker_ids: Vec<String>,
     role_ids: Vec<String>,
-) {
+    channel_ids: Vec<String>,
+) -> RemovedDiskStats {
     if validate_snowflake("guild_id", guild_id).is_err() {
-        return;
+        return RemovedDiskStats::default();
     }
     let root = Path::new(media_dir);
     let icon_dir = root.join("icons").join(guild_id);
@@ -1082,6 +1303,7 @@ pub async fn delete_guild_media_assets(
     let emoji_root = root.join("emojis");
     let sticker_root = root.join("stickers");
     let role_icon_root = root.join("role-icons");
+    let attachments_root = root.join("attachments");
     let valid_emoji_ids: HashSet<String> = emoji_ids
         .into_iter()
         .filter(|id| validate_snowflake("emoji_id", id).is_ok())
@@ -1094,32 +1316,114 @@ pub async fn delete_guild_media_assets(
         .into_iter()
         .filter(|id| validate_snowflake("role_id", id).is_ok())
         .collect();
+    let valid_channel_ids: HashSet<String> = channel_ids
+        .into_iter()
+        .filter(|id| validate_snowflake("channel_id", id).is_ok())
+        .collect();
 
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = std::fs::remove_dir_all(icon_dir);
-        let _ = std::fs::remove_dir_all(banner_dir);
-        let _ = std::fs::remove_dir_all(splash_dir);
-        let _ = std::fs::remove_dir_all(embed_splash_dir);
-        let _ = std::fs::remove_dir_all(guild_members_dir);
+    tokio::task::spawn_blocking(move || {
+        let mut total = RemovedDiskStats::default();
+        for dir in [
+            icon_dir,
+            banner_dir,
+            splash_dir,
+            embed_splash_dir,
+            guild_members_dir,
+        ] {
+            let s = remove_dir_all_counted(&dir);
+            total.files = total.files.saturating_add(s.files);
+            total.bytes = total.bytes.saturating_add(s.bytes);
+        }
         for emoji_id in valid_emoji_ids {
-            let _ = std::fs::remove_file(emoji_root.join(emoji_id));
+            let s = remove_file_counted(&emoji_root.join(emoji_id));
+            total.files = total.files.saturating_add(s.files);
+            total.bytes = total.bytes.saturating_add(s.bytes);
         }
         for sticker_id in valid_sticker_ids {
-            let _ = std::fs::remove_file(sticker_root.join(sticker_id));
+            let s = remove_file_counted(&sticker_root.join(sticker_id));
+            total.files = total.files.saturating_add(s.files);
+            total.bytes = total.bytes.saturating_add(s.bytes);
         }
         for role_id in valid_role_ids {
-            let _ = std::fs::remove_dir_all(role_icon_root.join(role_id));
+            let s = remove_dir_all_counted(&role_icon_root.join(role_id));
+            total.files = total.files.saturating_add(s.files);
+            total.bytes = total.bytes.saturating_add(s.bytes);
         }
+        for channel_id in valid_channel_ids {
+            let s = remove_dir_all_counted(&attachments_root.join(channel_id));
+            total.files = total.files.saturating_add(s.files);
+            total.bytes = total.bytes.saturating_add(s.bytes);
+        }
+        total
     })
-    .await;
+    .await
+    .unwrap_or_default()
 }
 
-pub async fn delete_emoji_file(media_dir: &str, emoji_id: &str) {
-    remove_file_best_effort(media_dir, &MediaStorageTarget::Emoji { emoji_id }).await;
+pub async fn delete_attachment_files(
+    media_dir: &str,
+    targets: Vec<(String, String)>,
+) -> RemovedDiskStats {
+    let valid_paths: Vec<PathBuf> = targets
+        .into_iter()
+        .filter_map(|(channel_id, attachment_id)| {
+            storage_path(
+                media_dir,
+                &MediaStorageTarget::Attachment {
+                    channel_id: &channel_id,
+                    attachment_id: &attachment_id,
+                },
+            )
+            .ok()
+        })
+        .collect();
+    if valid_paths.is_empty() {
+        return RemovedDiskStats::default();
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut total = RemovedDiskStats::default();
+        for path in valid_paths {
+            let s = remove_file_counted(&path);
+            total.files = total.files.saturating_add(s.files);
+            total.bytes = total.bytes.saturating_add(s.bytes);
+        }
+        total
+    })
+    .await
+    .unwrap_or_default()
 }
 
-pub async fn delete_sticker_file(media_dir: &str, sticker_id: &str) {
-    remove_file_best_effort(media_dir, &MediaStorageTarget::Sticker { sticker_id }).await;
+pub async fn delete_channel_attachments_dirs(
+    media_dir: &str,
+    channel_ids: Vec<String>,
+) -> RemovedDiskStats {
+    let valid_dirs: Vec<PathBuf> = channel_ids
+        .into_iter()
+        .filter(|cid| validate_snowflake("channel_id", cid).is_ok())
+        .map(|cid| Path::new(media_dir).join("attachments").join(cid))
+        .collect();
+    if valid_dirs.is_empty() {
+        return RemovedDiskStats::default();
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut total = RemovedDiskStats::default();
+        for dir in valid_dirs {
+            let s = remove_dir_all_counted(&dir);
+            total.files = total.files.saturating_add(s.files);
+            total.bytes = total.bytes.saturating_add(s.bytes);
+        }
+        total
+    })
+    .await
+    .unwrap_or_default()
+}
+
+pub async fn delete_emoji_file(media_dir: &str, emoji_id: &str) -> RemovedDiskStats {
+    remove_file_best_effort(media_dir, &MediaStorageTarget::Emoji { emoji_id }).await
+}
+
+pub async fn delete_sticker_file(media_dir: &str, sticker_id: &str) -> RemovedDiskStats {
+    remove_file_best_effort(media_dir, &MediaStorageTarget::Sticker { sticker_id }).await
 }
 
 pub async fn serve_media(

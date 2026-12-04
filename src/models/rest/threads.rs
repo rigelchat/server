@@ -4,6 +4,7 @@ use crate::constants::limits::{
     MAX_SEARCH_THREADS_LIMIT, MAX_SEARCH_THREADS_OFFSET, MAX_SEARCH_THREADS_TAGS,
 };
 use crate::error::{AppError, ValidationCode};
+use crate::models::attachment::AttachmentUploadMetaInput;
 use crate::models::message::Message;
 use crate::models::serde_helpers::deserialize_double_option;
 use crate::models::thread::{ThreadMember, ThreadResponse};
@@ -15,11 +16,12 @@ pub struct StartThreadFromMessageRequest {
     pub rate_limit_per_user: Option<u32>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct StartThreadMessageInput {
     pub content: Option<String>,
     pub flags: Option<u32>,
     pub allowed_mentions: Option<crate::models::rest::messages::AllowedMentionsInput>,
+    pub attachments: Option<Vec<AttachmentUploadMetaInput>>,
 }
 
 #[derive(Debug, Deserialize)]

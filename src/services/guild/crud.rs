@@ -29,8 +29,8 @@ use crate::services::media_service::{
     self, MediaPatch, MediaStorageTarget, MediaUploadKind, strip_animation_prefix,
 };
 use crate::services::{
-    audit_log_service, channel, emoji_service, entitlement_service, member_service,
-    permission_service, queries, role, sticker_service,
+    attachment_service, audit_log_service, channel, emoji_service, entitlement_service,
+    member_service, permission_service, queries, role, sticker_service, storage_service,
 };
 use crate::settings::GuildCreationPolicy;
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
@@ -62,8 +62,6 @@ pub async fn create_guild(
     {
         media_service::ensure_uploads_enabled(settings.media.uploads_enabled, "icon")?;
     }
-    let media_dir = &state.config.media_dir;
-    let guild_id = DISCORD_SNOWFLAKE.generate(None).to_string();
     let base_features = effective_guild_features(false, 0, settings.community.premium_everyone);
     let icon_media =
         MediaPatch::parse_optional("icon", payload.icon.as_deref(), MediaUploadKind::GuildIcon)
@@ -73,6 +71,7 @@ pub async fn create_guild(
     }
     let icon_hash = icon_media.as_ref().map(|d| d.asset_hash.as_str());
     let max_voice_bitrate = entitlement_service::max_voice_bitrate_for_features(&base_features);
+    let guild_id = DISCORD_SNOWFLAKE.generate(None).to_string();
     let prepared_template = payload
         .template
         .map(|tpl| prepare_template(&guild_id, tpl, max_voice_bitrate))
@@ -85,7 +84,8 @@ pub async fn create_guild(
             storage_hash: &decoded.storage_hash,
         };
         icon_written =
-            media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await?;
+            storage_service::write_media_tracked(state, &target, Arc::clone(&decoded.bytes))
+                .await?;
     }
 
     let create_res: Result<(), AppError> = async {
@@ -324,8 +324,8 @@ pub async fn create_guild(
 
     if let Err(err) = create_res {
         if icon_written && let Some(ref decoded) = icon_media {
-            media_service::remove_file_best_effort(
-                media_dir,
+            storage_service::remove_media_tracked(
+                state,
                 &MediaStorageTarget::Icon {
                     guild_id: &guild_id,
                     storage_hash: &decoded.storage_hash,
@@ -432,8 +432,6 @@ pub async fn update_guild(
     if !perms.contains(PermissionFlags::MANAGE_GUILD) {
         return Err(AppError::missing_permissions());
     }
-
-    let media_dir = &state.config.media_dir;
 
     let validated_name = if let Some(raw_name) = &payload.name {
         let trimmed = raw_name.trim();
@@ -545,7 +543,7 @@ pub async fn update_guild(
                 guild_id,
                 storage_hash: &decoded.storage_hash,
             };
-            if media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes))
+            if storage_service::write_media_tracked(state, &target, Arc::clone(&decoded.bytes))
                 .await?
             {
                 written_targets.push(target);
@@ -556,7 +554,7 @@ pub async fn update_guild(
                 owner_id: guild_id,
                 storage_hash: &decoded.storage_hash,
             };
-            if media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes))
+            if storage_service::write_media_tracked(state, &target, Arc::clone(&decoded.bytes))
                 .await?
             {
                 written_targets.push(target);
@@ -567,7 +565,7 @@ pub async fn update_guild(
                 guild_id,
                 storage_hash: &decoded.storage_hash,
             };
-            if media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes))
+            if storage_service::write_media_tracked(state, &target, Arc::clone(&decoded.bytes))
                 .await?
             {
                 written_targets.push(target);
@@ -578,7 +576,7 @@ pub async fn update_guild(
                 guild_id,
                 storage_hash: &decoded.storage_hash,
             };
-            if media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes))
+            if storage_service::write_media_tracked(state, &target, Arc::clone(&decoded.bytes))
                 .await?
             {
                 written_targets.push(target);
@@ -590,7 +588,7 @@ pub async fn update_guild(
 
     if let Err(err) = write_res {
         for target in &written_targets {
-            media_service::remove_file_best_effort(media_dir, target).await;
+            storage_service::remove_media_tracked(state, target).await;
         }
         return Err(err);
     }
@@ -956,7 +954,7 @@ pub async fn update_guild(
         Ok(val) => val,
         Err(err) => {
             for target in &written_targets {
-                media_service::remove_file_best_effort(media_dir, target).await;
+                storage_service::remove_media_tracked(state, target).await;
             }
             return Err(err);
         }
@@ -976,8 +974,8 @@ pub async fn update_guild(
                 guild_id,
                 storage_hash: h,
             });
-        media_service::delete_asset_file_if_replaced(
-            media_dir,
+        storage_service::delete_replaced_asset_tracked(
+            state,
             old_target,
             current.icon.as_deref(),
             icon_patch.new_hash(),
@@ -994,8 +992,8 @@ pub async fn update_guild(
                 owner_id: guild_id,
                 storage_hash: h,
             });
-        media_service::delete_asset_file_if_replaced(
-            media_dir,
+        storage_service::delete_replaced_asset_tracked(
+            state,
             old_target,
             current.banner.as_deref(),
             banner_patch.new_hash(),
@@ -1012,8 +1010,8 @@ pub async fn update_guild(
                 guild_id,
                 storage_hash: h,
             });
-        media_service::delete_asset_file_if_replaced(
-            media_dir,
+        storage_service::delete_replaced_asset_tracked(
+            state,
             old_target,
             current.splash.as_deref(),
             splash_patch.new_hash(),
@@ -1030,8 +1028,8 @@ pub async fn update_guild(
                 guild_id,
                 storage_hash: h,
             });
-        media_service::delete_asset_file_if_replaced(
-            media_dir,
+        storage_service::delete_replaced_asset_tracked(
+            state,
             old_target,
             current.embed_splash.as_deref(),
             embed_splash_patch.new_hash(),
@@ -1117,6 +1115,8 @@ pub async fn delete_guild(state: &AppState, guild_id: &str, user_id: &str) -> Re
     let emoji_ids = emoji_service::fetch_guild_emoji_ids(&state.db, guild_id).await;
     let sticker_ids = sticker_service::fetch_guild_sticker_ids(&state.db, guild_id).await;
     let role_ids = role::fetch_guild_role_ids(&state.db, guild_id).await;
+    let channel_ids =
+        attachment_service::fetch_guild_channel_and_thread_ids(&state.db, guild_id).await;
 
     let res = sqlx::query("DELETE FROM guilds WHERE id = ?")
         .bind(guild_id)
@@ -1127,12 +1127,13 @@ pub async fn delete_guild(state: &AppState, guild_id: &str, user_id: &str) -> Re
         return Err(AppError::unknown_guild());
     }
 
-    media_service::delete_guild_media_assets(
-        &state.config.media_dir,
+    storage_service::delete_guild_media_tracked(
+        state,
         guild_id,
         emoji_ids,
         sticker_ids,
         role_ids,
+        channel_ids,
     )
     .await;
 

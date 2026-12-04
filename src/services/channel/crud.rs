@@ -27,7 +27,8 @@ use crate::models::guild::{Guild, GuildRow};
 use crate::models::rest::channels::{CreateChannelRequest, UpdateChannelRequest};
 use crate::models::thread::ChannelOrThreadResponse;
 use crate::services::{
-    audit_log_service, entitlement_service, member_service, permission_service, queries,
+    attachment_service, audit_log_service, entitlement_service, member_service, permission_service,
+    queries, storage_service,
 };
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
 use crate::utils::validation::{
@@ -1115,6 +1116,14 @@ pub async fn delete_channel(
         Vec::new()
     };
 
+    let attachment_channel_ids = attachment_service::fetch_channel_and_thread_ids_tx(
+        &mut tx,
+        &row.guild_id,
+        channel_id,
+        row.kind != ChannelType::GuildCategory as u32,
+    )
+    .await?;
+
     if row.kind != ChannelType::GuildCategory as u32 {
         sqlx::query(
             "DELETE FROM channels WHERE guild_id = ? AND parent_id = ? AND type IN (10, 11, 12)",
@@ -1214,6 +1223,8 @@ pub async fn delete_channel(
     };
 
     tx.commit().await?;
+
+    storage_service::delete_channel_attachments_tracked(state, attachment_channel_ids).await;
 
     for (session, sub_cid, _) in state.hub.guild_member_list_subscribers(&row.guild_id) {
         if sub_cid == channel_id {

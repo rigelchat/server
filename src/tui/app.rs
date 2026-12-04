@@ -17,6 +17,7 @@ use crate::services::admin::{
     users::{AdminUserItem, UserFilter, UserSnapshot, UserSort},
 };
 use crate::services::startup_service::{ServiceAction, StartupOutcome};
+use crate::services::storage_service::{self, MediaStorageReport};
 use crate::services::{settings_service, updater_service};
 use crate::settings::{RuntimeSettings, SettingsStore};
 use crate::tui::modals::ModalState;
@@ -104,6 +105,7 @@ pub enum OverviewActionKind {
     PurgeInvites,
     OpenRegistrationSettings,
     OpenUpdates,
+    OpenStorage,
     InfoOnly,
 }
 
@@ -134,17 +136,31 @@ pub enum DatabaseFocus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageFocus {
+    Categories,
+    Consumers,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumerScope {
+    Guilds,
+    Users,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemSection {
     Updates,
     Database,
+    Storage,
     Environment,
     Service,
 }
 
 impl SystemSection {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Updates,
         Self::Database,
+        Self::Storage,
         Self::Environment,
         Self::Service,
     ];
@@ -153,8 +169,9 @@ impl SystemSection {
         match self {
             Self::Updates => 0,
             Self::Database => 1,
-            Self::Environment => 2,
-            Self::Service => 3,
+            Self::Storage => 2,
+            Self::Environment => 3,
+            Self::Service => 4,
         }
     }
 
@@ -162,6 +179,7 @@ impl SystemSection {
         match self {
             Self::Updates => "Updates",
             Self::Database => "Database",
+            Self::Storage => "Media Storage",
             Self::Environment => "Environment",
             Self::Service => "OS Service",
         }
@@ -170,7 +188,8 @@ impl SystemSection {
     pub const fn next(self) -> Self {
         match self {
             Self::Updates => Self::Database,
-            Self::Database => Self::Environment,
+            Self::Database => Self::Storage,
+            Self::Storage => Self::Environment,
             Self::Environment => Self::Service,
             Self::Service => Self::Updates,
         }
@@ -180,7 +199,8 @@ impl SystemSection {
         match self {
             Self::Updates => Self::Service,
             Self::Database => Self::Updates,
-            Self::Environment => Self::Database,
+            Self::Storage => Self::Database,
+            Self::Environment => Self::Storage,
             Self::Service => Self::Environment,
         }
     }
@@ -302,6 +322,8 @@ pub struct UiHitMap {
     pub system_content_area: Rect,
     pub system_storage: TableHitArea,
     pub system_migrations: TableHitArea,
+    pub system_storage_cats: TableHitArea,
+    pub system_storage_consumers: TableHitArea,
     pub system_env: TableHitArea,
 }
 
@@ -329,6 +351,8 @@ impl UiHitMap {
         self.system_content_area = Rect::default();
         self.system_storage = TableHitArea::default();
         self.system_migrations = TableHitArea::default();
+        self.system_storage_cats = TableHitArea::default();
+        self.system_storage_consumers = TableHitArea::default();
         self.system_env = TableHitArea::default();
     }
 }
@@ -339,6 +363,7 @@ pub enum AppEvent {
     UserSnapshotLoaded(UserSnapshot),
     GuildSnapshotLoaded(GuildSnapshot),
     SystemSnapshotLoaded(SystemSnapshot),
+    StorageReportLoaded(Result<MediaStorageReport, String>),
     UpdateChecked(Result<updater_service::UpdateCheckResult, String>),
     UpdateApplied {
         tag_name: String,
@@ -421,6 +446,14 @@ pub struct App {
     pub system_section: SystemSection,
     pub system_focus: SystemFocus,
     pub database_focus: DatabaseFocus,
+    pub storage_focus: StorageFocus,
+    pub storage_consumer_scope: ConsumerScope,
+    pub storage_scanning: bool,
+    pub storage_report: Option<MediaStorageReport>,
+    pub storage_cat_idx: usize,
+    pub storage_cat_state: TableState,
+    pub storage_consumer_idx: usize,
+    pub storage_consumer_state: TableState,
     pub system_snapshot: Option<SystemSnapshot>,
     pub system_menu_state: TableState,
     pub storage_idx: usize,
@@ -561,6 +594,14 @@ impl App {
             system_section: SystemSection::Updates,
             system_focus: SystemFocus::Sections,
             database_focus: DatabaseFocus::Storage,
+            storage_focus: StorageFocus::Categories,
+            storage_consumer_scope: ConsumerScope::Guilds,
+            storage_scanning: false,
+            storage_report: None,
+            storage_cat_idx: 0,
+            storage_cat_state: TableState::default().with_selected(Some(0)),
+            storage_consumer_idx: 0,
+            storage_consumer_state: TableState::default().with_selected(Some(0)),
             system_snapshot,
             system_menu_state: TableState::default().with_selected(Some(0)),
             storage_idx: 0,
@@ -589,6 +630,7 @@ impl App {
             || self.update_installing
             || self.stats_in_flight
             || self.service_in_flight
+            || self.storage_scanning
     }
 
     pub fn is_inline_search_active(&self) -> bool {
@@ -655,6 +697,7 @@ impl App {
         self.reload_users().await;
         self.reload_guilds_and_discovery().await;
         self.spawn_system_snapshot_load();
+        self.spawn_storage_report_load();
         self.spawn_service_action(ServiceAction::Status);
         self.refresh_branding_owner_name().await;
         self.set_ok(format!(
@@ -717,6 +760,22 @@ impl App {
             if let Ok(snap) = admin::system::fetch_system_snapshot(&db).await {
                 let _ = tx.send(AppEvent::SystemSnapshotLoaded(snap));
             }
+        });
+    }
+
+    pub fn spawn_storage_report_load(&mut self) {
+        if self.storage_scanning {
+            return;
+        }
+        self.storage_scanning = true;
+        let db = self.db.clone();
+        let media_dir = self.config.media_dir.clone();
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            let res = storage_service::fetch_storage_report(&db, &media_dir)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::StorageReportLoaded(res));
         });
     }
 
@@ -798,6 +857,22 @@ impl App {
                 self.storage_idx = self.storage_idx.min(st_max);
                 self.migrations_idx = self.migrations_idx.min(mig_max);
                 self.system_snapshot = Some(snap);
+            }
+            AppEvent::StorageReportLoaded(res) => {
+                self.storage_scanning = false;
+                match res {
+                    Ok(report) => {
+                        let cat_max = report.categories.len().saturating_sub(1);
+                        self.storage_cat_idx = self.storage_cat_idx.min(cat_max);
+                        let cons_max = match self.storage_consumer_scope {
+                            ConsumerScope::Guilds => report.top_guilds.len().saturating_sub(1),
+                            ConsumerScope::Users => report.top_users.len().saturating_sub(1),
+                        };
+                        self.storage_consumer_idx = self.storage_consumer_idx.min(cons_max);
+                        self.storage_report = Some(report);
+                    }
+                    Err(err) => self.set_err(format!("Storage scan failed: {err}")),
+                }
             }
             AppEvent::UpdateChecked(res) => {
                 self.update_checking = false;
@@ -924,6 +999,9 @@ impl App {
         self.guilds_search_active = false;
         if tab == ActiveTab::System {
             self.spawn_system_snapshot_load();
+            if self.system_section == SystemSection::Storage && self.storage_report.is_none() {
+                self.spawn_storage_report_load();
+            }
             if self.system_section == SystemSection::Service && self.service_status.is_none() {
                 self.spawn_service_action(ServiceAction::Status);
             }

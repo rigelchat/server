@@ -32,6 +32,31 @@ fn percent_decode_utf8(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// Percent-encodes a single URL path segment per RFC 3986 unreserved characters.
+pub fn percent_encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            let hi = (byte >> 4) & 0x0f;
+            let lo = byte & 0x0f;
+            out.push(char::from(if hi < 10 {
+                b'0' + hi
+            } else {
+                b'A' + (hi - 10)
+            }));
+            out.push(char::from(if lo < 10 {
+                b'0' + lo
+            } else {
+                b'A' + (lo - 10)
+            }));
+        }
+    }
+    out
+}
+
 /// Percent-decodes an `X-Audit-Log-Reason` header value like `decodeURIComponent`,
 /// falling back to the raw string if invalid, then trims and enforces the 512-char limit.
 pub fn parse_audit_log_reason(raw: &str) -> Option<String> {
@@ -398,5 +423,16 @@ mod tests {
         assert!(reject_multiline_control_chars("topic", "hello\nworld\t!").is_ok());
         assert!(reject_multiline_control_chars("topic", "bad\x00nul").is_err());
         assert!(reject_multiline_control_chars("topic", "bad\x1b[31m").is_err());
+    }
+
+    #[test]
+    fn percent_encodes_path_segments_safely() {
+        assert_eq!(percent_encode_path_segment("hello.png"), "hello.png");
+        assert_eq!(percent_encode_path_segment("a_b-c.d~1"), "a_b-c.d~1");
+        assert_eq!(
+            percent_encode_path_segment("my file?#%.txt"),
+            "my%20file%3F%23%25.txt"
+        );
+        assert_eq!(percent_encode_path_segment("café.png"), "caf%C3%A9.png");
     }
 }

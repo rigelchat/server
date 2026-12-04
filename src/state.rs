@@ -8,6 +8,7 @@ use crate::config::AppConfig;
 use crate::gateway::hub::GatewayHub;
 use crate::gateway::session::GatewaySession;
 use crate::metrics::ServerMetrics;
+use crate::services::storage_service::MediaStorageTracker;
 use crate::settings::{RuntimeSettings, SettingsStore};
 
 #[derive(Clone)]
@@ -15,6 +16,7 @@ pub struct AppState {
     pub config: Arc<AppConfig>,
     pub settings: SettingsStore,
     pub metrics: ServerMetrics,
+    pub storage: MediaStorageTracker,
     pub db: MySqlPool,
     pub hub: GatewayHub,
     pub caches: RuntimeCaches,

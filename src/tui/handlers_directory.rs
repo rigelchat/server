@@ -299,6 +299,22 @@ impl App {
                     ),
                 });
             }
+            KeyCode::Char('A') => {
+                let Some(user) = self.users.get(self.users_idx).cloned() else {
+                    return;
+                };
+                self.modal = Some(ModalState::Confirm {
+                    action: ConfirmAction::PurgeUserAttachments {
+                        user_id: user.id.clone(),
+                        username: user.username.clone(),
+                    },
+                    title: "Purge User Attachments".to_string(),
+                    message: format!(
+                        "Permanently delete all message attachments uploaded by '{}' ({})?",
+                        user.username, user.id
+                    ),
+                });
+            }
             KeyCode::Char('x') | KeyCode::Delete => {
                 let Some(user) = self.users.get(self.users_idx).cloned() else {
                     return;
@@ -690,6 +706,45 @@ impl App {
                     true,
                     String::new(),
                 )));
+            }
+            KeyCode::Char('A') => {
+                let Some(guild) = self.guilds.get(self.guilds_idx).cloned() else {
+                    return;
+                };
+                if self.guilds_focus == GuildsFocus::Detail
+                    && self.guild_detail_tab == GuildDetailTab::Channels
+                    && let Some(ch) = self
+                        .guild_snapshot
+                        .as_ref()
+                        .filter(|s| s.guild_id == guild.id)
+                        .and_then(|s| s.channels.get(self.guild_detail_idx))
+                {
+                    let ch_id = ch.id.clone();
+                    let ch_name = ch.name.clone();
+                    self.modal = Some(ModalState::Confirm {
+                        action: ConfirmAction::PurgeChannelAttachments {
+                            guild_id: guild.id,
+                            channel_id: ch_id,
+                            channel_name: ch_name.clone(),
+                        },
+                        title: "Purge Channel Attachments".to_string(),
+                        message: format!(
+                            "Permanently delete all attachments in '#{ch_name}' (including threads/posts)?"
+                        ),
+                    });
+                    return;
+                }
+                self.modal = Some(ModalState::Confirm {
+                    action: ConfirmAction::PurgeGuildAttachments {
+                        guild_id: guild.id.clone(),
+                        name: guild.name.clone(),
+                    },
+                    title: "Purge Community Attachments".to_string(),
+                    message: format!(
+                        "Permanently delete all message attachments across '{}' ({})?",
+                        guild.name, guild.id
+                    ),
+                });
             }
             KeyCode::Char('x') | KeyCode::Delete => {
                 let Some(guild) = self.guilds.get(self.guilds_idx).cloned() else {

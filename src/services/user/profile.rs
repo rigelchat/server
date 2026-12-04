@@ -27,6 +27,7 @@ use crate::services::entitlement_service::{
 use crate::services::media_service::{
     self, MediaPatch, MediaStorageTarget, MediaUploadKind, strip_animation_prefix,
 };
+use crate::services::storage_service;
 use crate::settings::TagStyle;
 use crate::utils::snowflake::validate_snowflake;
 use crate::utils::validation::{
@@ -233,7 +234,6 @@ pub async fn update_user(
     user_id: &str,
     payload: UpdateUserRequest,
 ) -> Result<CurrentUser, AppError> {
-    let media_dir = &state.config.media_dir;
     let settings = state.settings();
 
     let pre = sqlx::query_as::<_, UserUpdateStateRow>(
@@ -360,7 +360,8 @@ pub async fn update_user(
             storage_hash: &decoded.storage_hash,
         };
         avatar_written =
-            media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await?;
+            storage_service::write_media_tracked(state, &target, Arc::clone(&decoded.bytes))
+                .await?;
     }
 
     let mut banner_written = false;
@@ -369,13 +370,13 @@ pub async fn update_user(
             owner_id: user_id,
             storage_hash: &decoded.storage_hash,
         };
-        match media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await
+        match storage_service::write_media_tracked(state, &target, Arc::clone(&decoded.bytes)).await
         {
             Ok(written) => banner_written = written,
             Err(err) => {
                 if avatar_written && let MediaPatch::Upload(ref av) = avatar_patch {
-                    media_service::remove_file_best_effort(
-                        media_dir,
+                    storage_service::remove_media_tracked(
+                        state,
                         &MediaStorageTarget::Avatar {
                             user_id,
                             storage_hash: &av.storage_hash,
@@ -638,8 +639,8 @@ pub async fn update_user(
         Ok(tuple) => tuple,
         Err(err) => {
             if avatar_written && let MediaPatch::Upload(ref decoded) = avatar_patch {
-                media_service::remove_file_best_effort(
-                    media_dir,
+                storage_service::remove_media_tracked(
+                    state,
                     &MediaStorageTarget::Avatar {
                         user_id,
                         storage_hash: &decoded.storage_hash,
@@ -648,8 +649,8 @@ pub async fn update_user(
                 .await;
             }
             if banner_written && let MediaPatch::Upload(ref decoded) = banner_patch {
-                media_service::remove_file_best_effort(
-                    media_dir,
+                storage_service::remove_media_tracked(
+                    state,
                     &MediaStorageTarget::Banner {
                         owner_id: user_id,
                         storage_hash: &decoded.storage_hash,
@@ -670,8 +671,8 @@ pub async fn update_user(
                     user_id,
                     storage_hash: h,
                 });
-        media_service::delete_asset_file_if_replaced(
-            media_dir,
+        storage_service::delete_replaced_asset_tracked(
+            state,
             old_target,
             old_avatar.as_deref(),
             avatar_patch.new_hash(),
@@ -688,8 +689,8 @@ pub async fn update_user(
                     owner_id: user_id,
                     storage_hash: h,
                 });
-        media_service::delete_asset_file_if_replaced(
-            media_dir,
+        storage_service::delete_replaced_asset_tracked(
+            state,
             old_target,
             old_banner.as_deref(),
             banner_patch.new_hash(),

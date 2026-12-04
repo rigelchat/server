@@ -19,7 +19,7 @@ use crate::models::role::{Role, RoleRow};
 use crate::services::media_service::{
     self, MediaPatch, MediaStorageTarget, MediaUploadKind, strip_animation_prefix,
 };
-use crate::services::{audit_log_service, member_service, permission_service};
+use crate::services::{audit_log_service, member_service, permission_service, storage_service};
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
 use crate::utils::validation::reject_control_chars;
 
@@ -164,7 +164,6 @@ pub async fn create_role(
 
     let mut unicode_emoji = validate_role_emoji_opt(emoji_val)?;
     let role_id = DISCORD_SNOWFLAKE.generate(None).to_string();
-    let media_dir = &state.config.media_dir;
     let mut icon = icon_upload.as_ref().map(|d| d.storage_hash.clone());
     let mut wrote_role_icon_dir = false;
 
@@ -185,7 +184,7 @@ pub async fn create_role(
                 "icon_source_role_id",
             )?;
             let clean_hash = strip_animation_prefix(hash);
-            media_service::clone_role_icon_file(media_dir, src_id, &role_id, clean_hash).await?;
+            storage_service::clone_role_icon_tracked(state, src_id, &role_id, clean_hash).await?;
             wrote_role_icon_dir = true;
             icon = Some(clean_hash.to_string());
         } else {
@@ -197,7 +196,7 @@ pub async fn create_role(
             role_id: &role_id,
             storage_hash: &decoded.storage_hash,
         };
-        media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await?;
+        storage_service::write_media_tracked(state, &target, Arc::clone(&decoded.bytes)).await?;
         wrote_role_icon_dir = true;
     }
 
@@ -315,7 +314,7 @@ pub async fn create_role(
         Ok(res) => res,
         Err(err) => {
             if wrote_role_icon_dir {
-                media_service::delete_role_icon_dir(media_dir, &role_id).await;
+                storage_service::delete_role_icon_tracked(state, &role_id).await;
             }
             return Err(err);
         }
@@ -480,7 +479,6 @@ pub async fn update_role(
         ));
     }
 
-    let media_dir = &state.config.media_dir;
     let mut icon_written = false;
     if let MediaPatch::Upload(ref decoded) = icon_patch {
         let target = MediaStorageTarget::RoleIcon {
@@ -488,7 +486,8 @@ pub async fn update_role(
             storage_hash: &decoded.storage_hash,
         };
         icon_written =
-            media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await?;
+            storage_service::write_media_tracked(state, &target, Arc::clone(&decoded.bytes))
+                .await?;
     }
 
     let tx_res: Result<(Role, Role, bool), AppError> = async {
@@ -638,8 +637,8 @@ pub async fn update_role(
         Ok(res) => res,
         Err(err) => {
             if icon_written && let MediaPatch::Upload(ref decoded) = icon_patch {
-                media_service::remove_file_best_effort(
-                    media_dir,
+                storage_service::remove_media_tracked(
+                    state,
                     &MediaStorageTarget::RoleIcon {
                         role_id,
                         storage_hash: &decoded.storage_hash,
@@ -660,8 +659,8 @@ pub async fn update_role(
                 role_id,
                 storage_hash: h,
             });
-        media_service::delete_asset_file_if_replaced(
-            media_dir,
+        storage_service::delete_replaced_asset_tracked(
+            state,
             old_target,
             prev_role.icon.as_deref(),
             updated.icon.as_deref(),
@@ -846,7 +845,7 @@ pub async fn delete_role(
 
     tx.commit().await?;
 
-    media_service::delete_role_icon_dir(&state.config.media_dir, role_id).await;
+    storage_service::delete_role_icon_tracked(state, role_id).await;
 
     state
         .dispatch_guild(

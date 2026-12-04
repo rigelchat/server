@@ -29,6 +29,7 @@ use crate::services::media_service::{
 };
 use crate::services::{
     audit_log_service, entitlement_service, guild, permission_service, queries, role,
+    storage_service,
 };
 use crate::utils::snowflake::validate_snowflake;
 use crate::utils::validation::validate_color_opt;
@@ -381,7 +382,7 @@ pub async fn after_member_removed(
     user_id: &str,
     removed_threads: Vec<RemovedThreadMember>,
 ) {
-    media_service::delete_member_media_dir(&state.config.media_dir, guild_id, user_id).await;
+    storage_service::delete_member_media_tracked(state, guild_id, user_id).await;
     state.remove_user_guild(user_id, guild_id).await;
     crate::gateway::handlers::lazy_request::refresh_guild_member_lists(state, guild_id).await;
 
@@ -866,7 +867,6 @@ async fn prepare_member_profile_patch(
     let avatar = MediaPatch::parse("avatar", avatar_input, MediaUploadKind::MemberAvatar).await?;
     let banner = MediaPatch::parse("banner", banner_input, MediaUploadKind::MemberBanner).await?;
 
-    let media_dir = state.config.media_dir.as_str();
     let mut avatar_written = false;
     if let MediaPatch::Upload(ref decoded) = avatar {
         let target = MediaStorageTarget::MemberAvatar {
@@ -875,7 +875,8 @@ async fn prepare_member_profile_patch(
             storage_hash: &decoded.storage_hash,
         };
         avatar_written =
-            media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await?;
+            storage_service::write_media_tracked(state, &target, Arc::clone(&decoded.bytes))
+                .await?;
     }
 
     let mut banner_written = false;
@@ -885,13 +886,13 @@ async fn prepare_member_profile_patch(
             user_id: target_user_id,
             storage_hash: &decoded.storage_hash,
         };
-        match media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await
+        match storage_service::write_media_tracked(state, &target, Arc::clone(&decoded.bytes)).await
         {
             Ok(written) => banner_written = written,
             Err(err) => {
                 if avatar_written && let MediaPatch::Upload(ref av) = avatar {
-                    media_service::remove_file_best_effort(
-                        media_dir,
+                    storage_service::remove_media_tracked(
+                        state,
                         &MediaStorageTarget::MemberAvatar {
                             guild_id,
                             user_id: target_user_id,
@@ -915,7 +916,7 @@ async fn prepare_member_profile_patch(
 }
 
 async fn cleanup_written_member_media(
-    media_dir: &str,
+    state: &AppState,
     guild_id: &str,
     user_id: &str,
     patch: &PreparedMemberProfilePatch,
@@ -923,8 +924,8 @@ async fn cleanup_written_member_media(
     if patch.avatar_written
         && let MediaPatch::Upload(ref decoded) = patch.avatar
     {
-        media_service::remove_file_best_effort(
-            media_dir,
+        storage_service::remove_media_tracked(
+            state,
             &MediaStorageTarget::MemberAvatar {
                 guild_id,
                 user_id,
@@ -936,8 +937,8 @@ async fn cleanup_written_member_media(
     if patch.banner_written
         && let MediaPatch::Upload(ref decoded) = patch.banner
     {
-        media_service::remove_file_best_effort(
-            media_dir,
+        storage_service::remove_media_tracked(
+            state,
             &MediaStorageTarget::MemberBanner {
                 guild_id,
                 user_id,
@@ -949,7 +950,7 @@ async fn cleanup_written_member_media(
 }
 
 async fn delete_replaced_member_media(
-    media_dir: &str,
+    state: &AppState,
     guild_id: &str,
     user_id: &str,
     old_avatar: Option<&str>,
@@ -965,8 +966,8 @@ async fn delete_replaced_member_media(
                     user_id,
                     storage_hash: h,
                 });
-        media_service::delete_asset_file_if_replaced(
-            media_dir,
+        storage_service::delete_replaced_asset_tracked(
+            state,
             old_target,
             old_avatar,
             patch.avatar.new_hash(),
@@ -982,8 +983,8 @@ async fn delete_replaced_member_media(
                     user_id,
                     storage_hash: h,
                 });
-        media_service::delete_asset_file_if_replaced(
-            media_dir,
+        storage_service::delete_replaced_asset_tracked(
+            state,
             old_target,
             old_banner,
             patch.banner.new_hash(),
@@ -1105,7 +1106,6 @@ pub async fn update_current_member(
         updated_accent: Option<u32>,
     }
 
-    let media_dir = state.config.media_dir.as_str();
     let res: Result<CurrentMemberTxOutcome, AppError> = async {
         let mut tx = state.db.begin().await?;
         verify_tx_per_guild_profiles(&mut tx, &settings, user_id, &profile_patch).await?;
@@ -1200,13 +1200,13 @@ pub async fn update_current_member(
     let outcome = match res {
         Ok(outcome) => outcome,
         Err(err) => {
-            cleanup_written_member_media(media_dir, guild_id, user_id, &profile_patch).await;
+            cleanup_written_member_media(state, guild_id, user_id, &profile_patch).await;
             return Err(err);
         }
     };
 
     delete_replaced_member_media(
-        media_dir,
+        state,
         guild_id,
         user_id,
         outcome.prev_avatar.as_deref(),
@@ -1419,7 +1419,6 @@ pub async fn update_member(
     .await?;
 
     let settings = state.settings();
-    let media_dir = state.config.media_dir.as_str();
     let timeout_requested = next_timeout_req.is_some();
 
     let res: Result<_, AppError> = async {
@@ -1708,13 +1707,13 @@ pub async fn update_member(
     ) = match res {
         Ok(tuple) => tuple,
         Err(err) => {
-            cleanup_written_member_media(media_dir, guild_id, target_user_id, &profile_patch).await;
+            cleanup_written_member_media(state, guild_id, target_user_id, &profile_patch).await;
             return Err(err);
         }
     };
 
     delete_replaced_member_media(
-        media_dir,
+        state,
         guild_id,
         target_user_id,
         current_row.avatar.as_deref(),

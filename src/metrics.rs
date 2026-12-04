@@ -51,6 +51,18 @@ pub struct LiveMetricsSnapshot {
     #[serde(default)]
     pub process_threads: Option<u32>,
     pub cpu_percent: Option<f32>,
+    #[serde(default)]
+    pub media_used_bytes: u64,
+    #[serde(default)]
+    pub media_used_files: u64,
+    #[serde(default)]
+    pub media_quota_bytes: Option<u64>,
+    #[serde(default)]
+    pub disk_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub disk_available_bytes: Option<u64>,
+    #[serde(default)]
+    pub media_min_free_bytes: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -160,6 +172,12 @@ impl ServerMetrics {
             memory_peak_bytes: proc_mem.peak_rss_bytes,
             process_threads: proc_mem.threads,
             cpu_percent: self.sample_cpu_percent(),
+            media_used_bytes: 0,
+            media_used_files: 0,
+            media_quota_bytes: None,
+            disk_total_bytes: None,
+            disk_available_bytes: None,
+            media_min_free_bytes: 0,
         }
     }
 
@@ -258,11 +276,22 @@ pub async fn handler(
         return Err(AppError::unauthorized());
     }
 
-    Ok(Json(state.metrics.snapshot(
-        &state.hub,
-        &state.db,
-        state.config.db_max_connections,
-    )))
+    let mut snap = state
+        .metrics
+        .snapshot(&state.hub, &state.db, state.config.db_max_connections);
+    let media_snap = state.storage.snapshot_totals();
+    let media_cfg = state.settings().media.clone();
+    snap.media_used_bytes = media_snap.used_bytes;
+    snap.media_used_files = media_snap.used_files;
+    snap.media_quota_bytes = media_cfg.max_storage_bytes();
+    snap.disk_total_bytes = media_snap
+        .has_disk_stats
+        .then_some(media_snap.disk_total_bytes);
+    snap.disk_available_bytes = media_snap
+        .has_disk_stats
+        .then_some(media_snap.disk_available_bytes);
+    snap.media_min_free_bytes = media_cfg.min_free_disk_bytes();
+    Ok(Json(snap))
 }
 
 #[derive(Default)]

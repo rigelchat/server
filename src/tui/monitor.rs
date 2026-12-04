@@ -319,6 +319,7 @@ mod tests {
             memory_peak_bytes: Some(24 * 1024 * 1024),
             process_threads: Some(4),
             cpu_percent: cpu,
+            ..Default::default()
         }
     }
 

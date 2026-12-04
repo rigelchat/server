@@ -49,6 +49,7 @@ pub enum AdminSyncEvent {
         guild_id: String,
         channel_id: String,
     },
+    RefreshStorageStats,
 }
 
 #[derive(Serialize)]
@@ -229,6 +230,11 @@ pub async fn apply_event(state: &AppState, event: AdminSyncEvent) {
                 },
             )
             .await;
+        }
+        AdminSyncEvent::RefreshStorageStats => {
+            state
+                .storage
+                .trigger_refresh(state.config.media_dir.clone());
         }
     }
 }

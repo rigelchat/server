@@ -9,9 +9,10 @@ use crate::constants::audit_log::AuditLogActionType;
 use crate::constants::channel::{ChannelType, DEFAULT_AUTO_ARCHIVE_DURATION};
 use crate::constants::flags::{ChannelFlags, MessageFlags, PermissionFlags, ThreadMemberFlags};
 use crate::constants::gateway::events;
-use crate::constants::limits::MAX_MESSAGE_LENGTH;
 use crate::constants::message::MessageType;
 use crate::error::{AppError, ValidationCode};
+use crate::extractors::StagedAttachmentFile;
+use crate::models::attachment::MessageAttachment;
 use crate::models::audit_log::AuditLogOptions;
 use crate::models::gateway::events::{GatewayMessageEvent, ThreadCreateEvent, ThreadDeleteEvent};
 use crate::models::message::{Message, MessageRow};
@@ -19,7 +20,8 @@ use crate::models::rest::channels::UpdateChannelRequest;
 use crate::models::rest::threads::{StartThreadFromMessageRequest, StartThreadRequest};
 use crate::models::thread::{ForumPostResponse, StartThreadResponse, ThreadResponse, ThreadRow};
 use crate::services::{
-    audit_log_service, member_service, message_service, permission_service, user,
+    attachment_service, audit_log_service, member_service, message_service, permission_service,
+    storage_service, user,
 };
 use crate::utils::snowflake::DISCORD_SNOWFLAKE;
 
@@ -363,6 +365,7 @@ pub async fn start_thread_from_message(
     Ok(thread)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn start_thread(
     state: &AppState,
     channel_id: &str,
@@ -370,6 +373,7 @@ pub async fn start_thread(
     can_use_threads: bool,
     is_bot: bool,
     payload: StartThreadRequest,
+    files: Vec<StagedAttachmentFile>,
     audit_reason: Option<&str>,
 ) -> Result<StartThreadResponse, AppError> {
     if !can_use_threads {
@@ -451,7 +455,7 @@ pub async fn start_thread(
             .unwrap_or(default_thread_rate_limit),
     )?;
 
-    let first_msg_data = if is_forum_like {
+    let (first_msg_data, msg_attachments_meta) = if is_forum_like {
         let msg_input = payload.message.ok_or_else(|| {
             AppError::validation(
                 "message",
@@ -460,22 +464,13 @@ pub async fn start_thread(
             )
         })?;
         let content = msg_input.content.unwrap_or_default();
-        if content.trim().is_empty() {
-            return Err(AppError::empty_message());
-        }
-        let char_count = content.chars().count();
-        if char_count > MAX_MESSAGE_LENGTH {
-            let max_length =
-                message_service::resolve_user_max_message_length(state, user_id, char_count)
-                    .await?;
-            if char_count > max_length {
-                return Err(AppError::validation(
-                    "message.content",
-                    ValidationCode::ContentExceedsMaxLength,
-                    format!("Text must not exceed {max_length} characters."),
-                ));
-            }
-        }
+        message_service::validate_message_content_for_user(
+            state,
+            user_id,
+            &content,
+            !files.is_empty(),
+        )
+        .await?;
         let allowed_msg_flags =
             MessageFlags::SUPPRESS_EMBEDS.bits() | MessageFlags::SUPPRESS_NOTIFICATIONS.bits();
         let msg_flags = msg_input.flags.unwrap_or(0) & allowed_msg_flags;
@@ -489,9 +484,19 @@ pub async fn start_thread(
             None,
         )
         .await?;
-        Some((content, msg_flags, resolved_mentions))
+        (
+            Some((content, msg_flags, resolved_mentions)),
+            Some(msg_input.attachments),
+        )
     } else {
-        None
+        if !files.is_empty() {
+            return Err(AppError::validation(
+                "files",
+                ValidationCode::InvalidFormat,
+                "File uploads are only supported when creating a forum post.",
+            ));
+        }
+        (None, None)
     };
 
     let now = Utc::now().timestamp_millis() as u64;
@@ -514,174 +519,213 @@ pub async fn start_thread(
         }
     }
 
-    let mut tx = state.db.begin().await?;
-
-    let _: Option<(String,)> = sqlx::query_as("SELECT id FROM guilds WHERE id = ? FOR UPDATE")
-        .bind(&guild_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-    ensure_active_thread_capacity(&mut tx, &guild_id).await?;
-
-    let applied_tags = if is_forum_like {
-        validate_and_prepare_applied_tags(
-            &mut tx,
-            channel_id,
-            parent_flags,
-            payload.applied_tags.as_deref(),
-            None,
-            is_moderator,
+    let thread_id = DISCORD_SNOWFLAKE.generate(None).to_string();
+    let prepared_attachments = if let Some(att_meta) = msg_attachments_meta {
+        attachment_service::prepare_create_attachments(
+            state,
+            &thread_id,
+            user_id,
+            parent_perms,
+            att_meta,
+            files,
         )
         .await?
     } else {
-        Vec::new()
+        attachment_service::PreparedCreateAttachments {
+            items: Vec::new(),
+            persisted_targets: Vec::new(),
+        }
     };
+    let persisted_targets = prepared_attachments.persisted_targets;
+    let attachment_items = prepared_attachments.items;
 
-    let thread_id = DISCORD_SNOWFLAKE.generate(None).to_string();
-    let invitable = if thread_kind == ChannelType::PrivateThread as u32 {
-        Some(payload.invitable.unwrap_or(true))
-    } else {
-        None
-    };
+    let tx_res: Result<_, AppError> = async {
+        let mut tx = state.db.begin().await?;
 
-    sqlx::query(
-        r#"
-        INSERT INTO channels (id, type, position, guild_id, parent_id, name, last_message_id, rate_limit_per_user, flags)
-        VALUES (?, ?, 0, ?, ?, ?, ?, ?, 0)
-        "#,
-    )
-    .bind(&thread_id)
-    .bind(thread_kind)
-    .bind(&guild_id)
-    .bind(channel_id)
-    .bind(&name)
-    .bind(first_msg_data.as_ref().map(|_| thread_id.as_str()))
-    .bind(rate_limit_per_user)
-    .execute(&mut *tx)
-    .await?;
+        let _: Option<(String,)> = sqlx::query_as("SELECT id FROM guilds WHERE id = ? FOR UPDATE")
+            .bind(&guild_id)
+            .fetch_optional(&mut *tx)
+            .await?;
 
-    sqlx::query(
-        r#"
-        INSERT INTO channel_threads (
-            channel_id, guild_id, parent_id, owner_id, started_from_message,
-            archived, auto_archive_duration, archive_timestamp, locked, invitable,
-            create_timestamp, message_count, total_message_sent, member_count
-        ) VALUES (?, ?, ?, ?, FALSE, FALSE, ?, ?, FALSE, ?, ?, 0, 0, 0)
-        "#,
-    )
-    .bind(&thread_id)
-    .bind(&guild_id)
-    .bind(channel_id)
-    .bind(user_id)
-    .bind(auto_archive_duration)
-    .bind(now)
-    .bind(invitable)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
+        ensure_active_thread_capacity(&mut tx, &guild_id).await?;
 
-    if !applied_tags.is_empty() {
-        sync_thread_applied_tags(&mut tx, &thread_id, &applied_tags).await?;
-    }
+        let applied_tags = if is_forum_like {
+            validate_and_prepare_applied_tags(
+                &mut tx,
+                channel_id,
+                parent_flags,
+                payload.applied_tags.as_deref(),
+                None,
+                is_moderator,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
 
-    let member_flags = if is_bot {
-        0
-    } else {
-        ThreadMemberFlags::HAS_INTERACTED.bits()
-    };
-    add_thread_member_tx(&mut tx, &thread_id, user_id, member_flags, now).await?;
+        let invitable = if thread_kind == ChannelType::PrivateThread as u32 {
+            Some(payload.invitable.unwrap_or(true))
+        } else {
+            None
+        };
 
-    if let Some((ref content, msg_flags, ref resolved)) = first_msg_data {
         sqlx::query(
-            "INSERT INTO messages (id, channel_id, author_id, content, timestamp, type, flags, mention_everyone) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            r#"
+            INSERT INTO channels (id, type, position, guild_id, parent_id, name, last_message_id, rate_limit_per_user, flags)
+            VALUES (?, ?, 0, ?, ?, ?, ?, ?, 0)
+            "#,
         )
         .bind(&thread_id)
-        .bind(&thread_id)
-        .bind(user_id)
-        .bind(content)
-        .bind(now)
-        .bind(MessageType::Default as u32)
-        .bind(msg_flags)
-        .bind(resolved.mention_everyone)
+        .bind(thread_kind)
+        .bind(&guild_id)
+        .bind(channel_id)
+        .bind(&name)
+        .bind(first_msg_data.as_ref().map(|_| thread_id.as_str()))
+        .bind(rate_limit_per_user)
         .execute(&mut *tx)
         .await?;
 
-        crate::services::mention_service::persist_mentions_tx(
-            &mut tx,
-            &thread_id,
-            &resolved.mentions,
-            &resolved.mention_roles,
-            false,
-        )
-        .await?;
-
-        if (msg_flags & MessageFlags::SUPPRESS_NOTIFICATIONS.bits()) == 0 {
-            crate::services::mention_service::increment_mention_counts_tx(
-                &mut tx,
-                &guild_id,
-                &thread_id,
-                thread_kind,
-                Some(channel_id),
-                user_id,
-                resolved,
-            )
-            .await?;
-        }
-
-        sqlx::query("UPDATE channels SET last_message_id = ? WHERE id = ?")
-            .bind(&thread_id)
-            .bind(channel_id)
-            .execute(&mut *tx)
-            .await?;
-    }
-
-    let sys_msg_id = if !is_forum_like && thread_kind != ChannelType::PrivateThread as u32 {
-        let sid = DISCORD_SNOWFLAKE.generate(None).to_string();
         sqlx::query(
-            "INSERT INTO messages (id, channel_id, author_id, content, timestamp, type) VALUES (?, ?, ?, ?, ?, ?)",
+            r#"
+            INSERT INTO channel_threads (
+                channel_id, guild_id, parent_id, owner_id, started_from_message,
+                archived, auto_archive_duration, archive_timestamp, locked, invitable,
+                create_timestamp, message_count, total_message_sent, member_count
+            ) VALUES (?, ?, ?, ?, FALSE, FALSE, ?, ?, FALSE, ?, ?, 0, 0, 0)
+            "#,
         )
-        .bind(&sid)
+        .bind(&thread_id)
+        .bind(&guild_id)
         .bind(channel_id)
         .bind(user_id)
-        .bind(&name)
+        .bind(auto_archive_duration)
         .bind(now)
-        .bind(MessageType::ThreadCreated as u32)
+        .bind(invitable)
+        .bind(now)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE channels SET last_message_id = ? WHERE id = ?")
-            .bind(&sid)
-            .bind(channel_id)
+
+        if !applied_tags.is_empty() {
+            sync_thread_applied_tags(&mut tx, &thread_id, &applied_tags).await?;
+        }
+
+        let member_flags = if is_bot {
+            0
+        } else {
+            ThreadMemberFlags::HAS_INTERACTED.bits()
+        };
+        add_thread_member_tx(&mut tx, &thread_id, user_id, member_flags, now).await?;
+
+        if let Some((ref content, msg_flags, ref resolved)) = first_msg_data {
+            sqlx::query(
+                "INSERT INTO messages (id, channel_id, author_id, content, timestamp, type, flags, mention_everyone) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&thread_id)
+            .bind(&thread_id)
+            .bind(user_id)
+            .bind(content)
+            .bind(now)
+            .bind(MessageType::Default as u32)
+            .bind(msg_flags)
+            .bind(resolved.mention_everyone)
             .execute(&mut *tx)
             .await?;
-        Some(sid)
-    } else {
-        None
-    };
 
-    if !is_bot {
-        if first_msg_data.is_some() {
-            crate::services::read_state_service::mark_channel_read_on_send_tx(
-                &mut tx, user_id, &thread_id, &thread_id,
+            crate::services::mention_service::persist_mentions_tx(
+                &mut tx,
+                &thread_id,
+                &resolved.mentions,
+                &resolved.mention_roles,
+                false,
             )
             .await?;
-            crate::services::read_state_service::mark_channel_read_on_send_tx(
-                &mut tx, user_id, channel_id, &thread_id,
+
+            attachment_service::insert_attachments_tx(
+                &mut tx,
+                &thread_id,
+                &attachment_items,
+                now,
             )
             .await?;
-        } else if let Some(ref sid) = sys_msg_id {
-            crate::services::read_state_service::mark_channel_read_on_send_tx(
-                &mut tx, user_id, channel_id, sid,
-            )
-            .await?;
+
+            if (msg_flags & MessageFlags::SUPPRESS_NOTIFICATIONS.bits()) == 0 {
+                crate::services::mention_service::increment_mention_counts_tx(
+                    &mut tx,
+                    &guild_id,
+                    &thread_id,
+                    thread_kind,
+                    Some(channel_id),
+                    user_id,
+                    resolved,
+                )
+                .await?;
+            }
+
+            sqlx::query("UPDATE channels SET last_message_id = ? WHERE id = ?")
+                .bind(&thread_id)
+                .bind(channel_id)
+                .execute(&mut *tx)
+                .await?;
         }
+
+        let sys_msg_id = if !is_forum_like && thread_kind != ChannelType::PrivateThread as u32 {
+            let sid = DISCORD_SNOWFLAKE.generate(None).to_string();
+            sqlx::query(
+                "INSERT INTO messages (id, channel_id, author_id, content, timestamp, type) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&sid)
+            .bind(channel_id)
+            .bind(user_id)
+            .bind(&name)
+            .bind(now)
+            .bind(MessageType::ThreadCreated as u32)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE channels SET last_message_id = ? WHERE id = ?")
+                .bind(&sid)
+                .bind(channel_id)
+                .execute(&mut *tx)
+                .await?;
+            Some(sid)
+        } else {
+            None
+        };
+
+        if !is_bot {
+            if first_msg_data.is_some() {
+                crate::services::read_state_service::mark_channel_read_on_send_tx(
+                    &mut tx, user_id, &thread_id, &thread_id,
+                )
+                .await?;
+                crate::services::read_state_service::mark_channel_read_on_send_tx(
+                    &mut tx, user_id, channel_id, &thread_id,
+                )
+                .await?;
+            } else if let Some(ref sid) = sys_msg_id {
+                crate::services::read_state_service::mark_channel_read_on_send_tx(
+                    &mut tx, user_id, channel_id, sid,
+                )
+                .await?;
+            }
+        }
+
+        let row = fetch_thread_row(&mut *tx, &thread_id)
+            .await?
+            .ok_or_else(AppError::unknown_channel)?;
+        let thread = hydrate_thread(&mut tx, row, user_id, true).await?;
+
+        tx.commit().await?;
+        Ok((thread, sys_msg_id))
     }
+    .await;
 
-    let row = fetch_thread_row(&mut *tx, &thread_id)
-        .await?
-        .ok_or_else(AppError::unknown_channel)?;
-    let thread = hydrate_thread(&mut tx, row, user_id, true).await?;
-
-    tx.commit().await?;
+    let (thread, sys_msg_id) = match tx_res {
+        Ok(res) => res,
+        Err(err) => {
+            storage_service::delete_attachment_files_tracked(state, persisted_targets).await;
+            return Err(err);
+        }
+    };
 
     let create_evt = ThreadCreateEvent {
         thread: thread.clone(),
@@ -723,6 +767,11 @@ pub async fn start_thread(
             Some(u) => u,
             None => user::get_partial_user(state, user_id).await?,
         };
+        let public_http_url = state.config.public_http_url.as_str();
+        let attachments: Vec<MessageAttachment> = attachment_items
+            .into_iter()
+            .map(|a| a.into_attachment(public_http_url))
+            .collect();
         let first_message = Message {
             id: thread_id.clone(),
             channel_id: thread_id.clone(),
@@ -738,7 +787,7 @@ pub async fn start_thread(
             mentions: resolved.mentions,
             mention_roles: resolved.mention_roles,
             embeds: vec![],
-            attachments: vec![],
+            attachments,
             stickers: vec![],
             message_reference: None,
             nonce: None,
@@ -1189,6 +1238,8 @@ pub async fn delete_thread(
     }
 
     tx.commit().await?;
+
+    storage_service::delete_channel_attachments_tracked(state, vec![thread_id.to_string()]).await;
 
     state.dispatch_to_sessions(
         &sessions,

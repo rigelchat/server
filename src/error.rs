@@ -29,6 +29,7 @@ pub enum ApiErrorCode {
     UnknownForumTag,
     UnknownEmoji,
     UnknownSticker,
+    UnknownAttachment,
     UnknownThreadMember,
     UnknownBan,
     InvalidChannelType,
@@ -48,6 +49,8 @@ pub enum ApiErrorCode {
     MaxGuildRoles,
     MaxEmojis,
     MaxStickers,
+    MaxAttachments,
+    FileSizeTooLarge,
     GuildTemplateInvalid,
     MaxForumTags,
     ForumTagNamesMustBeUnique,
@@ -71,6 +74,7 @@ pub enum ApiErrorCode {
     DiscoveryApplicationAlreadyReviewed,
     ContentBlocked,
     ResourceLocked,
+    StorageQuotaExceeded,
     ServiceUnavailable,
     InternalServerError,
 }
@@ -97,6 +101,7 @@ impl ApiErrorCode {
             Self::UnknownForumTag => "UNKNOWN_FORUM_TAG",
             Self::UnknownEmoji => "UNKNOWN_EMOJI",
             Self::UnknownSticker => "UNKNOWN_STICKER",
+            Self::UnknownAttachment => "UNKNOWN_ATTACHMENT",
             Self::UnknownThreadMember => "UNKNOWN_THREAD_MEMBER",
             Self::UnknownBan => "UNKNOWN_BAN",
             Self::InvalidChannelType => "INVALID_CHANNEL_TYPE",
@@ -116,6 +121,8 @@ impl ApiErrorCode {
             Self::MaxGuildRoles => "MAX_GUILD_ROLES",
             Self::MaxEmojis => "MAX_EMOJIS",
             Self::MaxStickers => "MAX_STICKERS",
+            Self::MaxAttachments => "MAX_ATTACHMENTS",
+            Self::FileSizeTooLarge => "FILE_SIZE_TOO_LARGE",
             Self::GuildTemplateInvalid => "GUILD_TEMPLATE_INVALID",
             Self::MaxForumTags => "MAX_FORUM_TAGS",
             Self::ForumTagNamesMustBeUnique => "FORUM_TAG_NAMES_MUST_BE_UNIQUE",
@@ -139,6 +146,7 @@ impl ApiErrorCode {
             Self::DiscoveryApplicationAlreadyReviewed => "DISCOVERY_APPLICATION_ALREADY_REVIEWED",
             Self::ContentBlocked => "CONTENT_BLOCKED",
             Self::ResourceLocked => "RESOURCE_LOCKED",
+            Self::StorageQuotaExceeded => "STORAGE_QUOTA_EXCEEDED",
             Self::ServiceUnavailable => "SERVICE_UNAVAILABLE",
             Self::InternalServerError => "INTERNAL_SERVER_ERROR",
         }
@@ -637,6 +645,30 @@ impl AppError {
         )
     }
 
+    pub fn unknown_attachment() -> Self {
+        Self::coded(
+            StatusCode::NOT_FOUND,
+            ApiErrorCode::UnknownAttachment,
+            "Unknown attachment",
+        )
+    }
+
+    pub fn max_attachments() -> Self {
+        Self::coded(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::MaxAttachments,
+            "Maximum number of attachments per message exceeded.",
+        )
+    }
+
+    pub fn file_size_too_large(status: StatusCode, max_bytes: u64) -> Self {
+        Self::coded(
+            status,
+            ApiErrorCode::FileSizeTooLarge,
+            format!("File size exceeds the maximum limit of {max_bytes} bytes."),
+        )
+    }
+
     pub fn unknown_thread_member() -> Self {
         Self::coded(
             StatusCode::NOT_FOUND,
@@ -802,6 +834,14 @@ impl AppError {
             StatusCode::TOO_MANY_REQUESTS,
             ApiErrorCode::ResourceLocked,
             "Another tag change is currently running.",
+        )
+    }
+
+    pub fn storage_quota_exceeded(message: impl Into<String>) -> Self {
+        Self::coded(
+            StatusCode::INSUFFICIENT_STORAGE,
+            ApiErrorCode::StorageQuotaExceeded,
+            message,
         )
     }
 

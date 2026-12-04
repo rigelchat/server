@@ -1,6 +1,7 @@
 use axum::{
     Json, Router,
-    extract::{Path, Query, RawQuery, State},
+    extract::{DefaultBodyLimit, Path, Query, RawQuery, State},
+    handler::Handler,
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, patch, post, put},
@@ -8,7 +9,7 @@ use axum::{
 
 use crate::AppState;
 use crate::error::AppError;
-use crate::extractors::{AppJson, AuditReason, AuthUser, FluxerFeatures};
+use crate::extractors::{AppJson, AuditReason, AuthUser, FluxerFeatures, MultipartPayload};
 use crate::models::rest::threads::{
     GetThreadMemberQuery, ListArchivedThreadsQuery, ListThreadMembersQuery,
     ModifyThreadMemberSettingsRequest, SearchThreadsResponse, StartThreadFromMessageRequest,
@@ -19,7 +20,10 @@ use crate::services::thread;
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/{id}/threads", post(start_thread))
+        .route(
+            "/{id}/threads",
+            post(start_thread.layer(DefaultBodyLimit::disable())),
+        )
         .route(
             "/{id}/messages/{message_id}/threads",
             post(start_thread_from_message),
@@ -60,7 +64,7 @@ async fn start_thread(
     features: FluxerFeatures,
     audit_reason: AuditReason,
     Path(channel_id): Path<String>,
-    AppJson(payload): AppJson<StartThreadRequest>,
+    MultipartPayload { payload, files }: MultipartPayload<StartThreadRequest>,
 ) -> Result<(StatusCode, Json<StartThreadResponse>), AppError> {
     let res = thread::start_thread(
         &state,
@@ -69,6 +73,7 @@ async fn start_thread(
         features.has_channel_threads(auth.is_bot),
         auth.is_bot,
         payload,
+        files,
         audit_reason.as_deref(),
     )
     .await?;

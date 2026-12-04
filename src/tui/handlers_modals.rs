@@ -1,7 +1,7 @@
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
-use crate::services::admin::{self, live_sync::AdminSyncEvent};
-use crate::services::updater_service;
+use crate::services::admin::{self, live_sync::AdminSyncEvent, system::format_bytes};
+use crate::services::{storage_service, updater_service};
 use crate::tui::app::{App, AppEvent};
 use crate::tui::modals::{ConfirmAction, InputPurpose, ModalState, TextInputModal};
 
@@ -409,11 +409,38 @@ impl App {
                 Ok(()) => {
                     self.live_sync
                         .notify(AdminSyncEvent::GuildMemberRemoved { guild_id, user_id });
+                    self.live_sync.notify(AdminSyncEvent::RefreshStorageStats);
                     self.reload_guilds_and_discovery().await;
+                    self.spawn_storage_report_load();
                     self.set_ok(format!("Banned '{username}'."));
                 }
                 Err(err) => self.set_err(format!("Ban failed: {err}")),
             },
+            InputPurpose::PurgeOldAttachments => {
+                let Some(days) = opt
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&d| (1..=3650).contains(&d))
+                else {
+                    let msg = "Enter an integer between 1 and 3650 days.".to_string();
+                    self.set_err(&msg);
+                    modal.error = Some(msg);
+                    self.modal = Some(ModalState::Input(modal));
+                    return;
+                };
+                match storage_service::purge_old_attachments(&self.db, &self.config.media_dir, days)
+                    .await
+                {
+                    Ok((deleted, freed)) => {
+                        self.live_sync.notify(AdminSyncEvent::RefreshStorageStats);
+                        self.spawn_storage_report_load();
+                        self.set_ok(format!(
+                            "Purged {deleted} attachment(s) older than {days}d ({} freed).",
+                            format_bytes(freed.bytes)
+                        ));
+                    }
+                    Err(err) => self.set_err(format!("Purge failed: {err}")),
+                }
+            }
         }
     }
 
@@ -455,7 +482,9 @@ impl App {
                     Ok(()) => {
                         self.live_sync
                             .notify(AdminSyncEvent::RefreshUser { user_id });
+                        self.live_sync.notify(AdminSyncEvent::RefreshStorageStats);
                         self.reload_users().await;
+                        self.spawn_storage_report_load();
                         self.set_ok(format!("Cleared profile metadata for '{username}'."));
                     }
                     Err(err) => self.set_err(format!("Failed to clear profile: {err}")),
@@ -466,8 +495,10 @@ impl App {
                     Ok(()) => {
                         self.live_sync
                             .notify(AdminSyncEvent::CloseUserSessions { user_id });
+                        self.live_sync.notify(AdminSyncEvent::RefreshStorageStats);
                         self.reload_users().await;
                         self.spawn_stats_refresh();
+                        self.spawn_storage_report_load();
                         self.set_ok(format!("Deleted user '{username}'."));
                     }
                     Err(err) => self.set_err(format!("{err}")),
@@ -479,8 +510,10 @@ impl App {
                     Ok(()) => {
                         self.live_sync
                             .notify(AdminSyncEvent::GuildDeleted { guild_id });
+                        self.live_sync.notify(AdminSyncEvent::RefreshStorageStats);
                         self.reload_guilds_and_discovery().await;
                         self.spawn_stats_refresh();
+                        self.spawn_storage_report_load();
                         self.set_ok(format!("Deleted community '{name}'."));
                     }
                     Err(err) => self.set_err(format!("{err}")),
@@ -519,7 +552,9 @@ impl App {
                 Ok(()) => {
                     self.live_sync
                         .notify(AdminSyncEvent::GuildMemberRemoved { guild_id, user_id });
+                    self.live_sync.notify(AdminSyncEvent::RefreshStorageStats);
                     self.reload_guilds_and_discovery().await;
+                    self.spawn_storage_report_load();
                     self.set_ok(format!("Kicked '{username}'."));
                 }
                 Err(err) => self.set_err(format!("Kick failed: {err}")),
@@ -550,19 +585,30 @@ impl App {
                 guild_id,
                 channel_id,
                 channel_name,
-            } => match admin::guilds::delete_channel(&self.db, &guild_id, &channel_id).await {
-                Ok(true) => {
-                    self.live_sync.notify(AdminSyncEvent::ChannelDeleted {
-                        guild_id,
-                        channel_id,
-                    });
-                    self.reload_guilds_and_discovery().await;
-                    self.spawn_stats_refresh();
-                    self.set_ok(format!("Deleted channel '#{channel_name}'."));
+            } => {
+                match admin::guilds::delete_channel(
+                    &self.db,
+                    &self.config.media_dir,
+                    &guild_id,
+                    &channel_id,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        self.live_sync.notify(AdminSyncEvent::ChannelDeleted {
+                            guild_id,
+                            channel_id,
+                        });
+                        self.live_sync.notify(AdminSyncEvent::RefreshStorageStats);
+                        self.reload_guilds_and_discovery().await;
+                        self.spawn_stats_refresh();
+                        self.spawn_storage_report_load();
+                        self.set_ok(format!("Deleted channel '#{channel_name}'."));
+                    }
+                    Ok(false) => self.set_err("Channel was already deleted."),
+                    Err(err) => self.set_err(format!("Delete failed: {err}")),
                 }
-                Ok(false) => self.set_err("Channel was already deleted."),
-                Err(err) => self.set_err(format!("Delete failed: {err}")),
-            },
+            }
             ConfirmAction::ResetSetting { key, label } => {
                 match admin::settings::reset_setting_to_default(&self.store, &self.db, key).await {
                     Ok(updated) => {
@@ -596,6 +642,82 @@ impl App {
                         self.set_ok(format!("Purged {removed} expired/exhausted invite(s)."));
                     }
                     Err(err) => self.set_err(format!("Invite cleanup failed: {err}")),
+                }
+            }
+            ConfirmAction::PurgeMediaTmp => {
+                match storage_service::purge_stale_tmp(&self.config.media_dir, 3600).await {
+                    Ok(freed) => {
+                        self.live_sync.notify(AdminSyncEvent::RefreshStorageStats);
+                        self.spawn_storage_report_load();
+                        self.set_ok(format!(
+                            "Removed {} stale tmp file(s) ({} freed).",
+                            freed.files,
+                            format_bytes(freed.bytes)
+                        ));
+                    }
+                    Err(err) => self.set_err(format!("Tmp cleanup failed: {err}")),
+                }
+            }
+            ConfirmAction::PurgeGuildAttachments { guild_id, name } => {
+                match storage_service::purge_guild_attachments(
+                    &self.db,
+                    &self.config.media_dir,
+                    &guild_id,
+                )
+                .await
+                {
+                    Ok((deleted, freed)) => {
+                        self.live_sync.notify(AdminSyncEvent::RefreshStorageStats);
+                        self.spawn_storage_report_load();
+                        self.set_ok(format!(
+                            "Purged {deleted} attachment(s) from '{name}' ({} freed).",
+                            format_bytes(freed.bytes)
+                        ));
+                    }
+                    Err(err) => self.set_err(format!("Purge failed: {err}")),
+                }
+            }
+            ConfirmAction::PurgeUserAttachments { user_id, username } => {
+                match storage_service::purge_user_attachments(
+                    &self.db,
+                    &self.config.media_dir,
+                    &user_id,
+                )
+                .await
+                {
+                    Ok((deleted, freed)) => {
+                        self.live_sync.notify(AdminSyncEvent::RefreshStorageStats);
+                        self.spawn_storage_report_load();
+                        self.set_ok(format!(
+                            "Purged {deleted} attachment(s) for '{username}' ({} freed).",
+                            format_bytes(freed.bytes)
+                        ));
+                    }
+                    Err(err) => self.set_err(format!("Purge failed: {err}")),
+                }
+            }
+            ConfirmAction::PurgeChannelAttachments {
+                guild_id,
+                channel_id,
+                channel_name,
+            } => {
+                match storage_service::purge_channel_attachments(
+                    &self.db,
+                    &self.config.media_dir,
+                    &guild_id,
+                    &channel_id,
+                )
+                .await
+                {
+                    Ok((deleted, freed)) => {
+                        self.live_sync.notify(AdminSyncEvent::RefreshStorageStats);
+                        self.spawn_storage_report_load();
+                        self.set_ok(format!(
+                            "Purged {deleted} attachment(s) from '#{channel_name}' ({} freed).",
+                            format_bytes(freed.bytes)
+                        ));
+                    }
+                    Err(err) => self.set_err(format!("Purge failed: {err}")),
                 }
             }
             ConfirmAction::ResetEmojiCache => match admin::system::reset_emoji_cache_marker() {

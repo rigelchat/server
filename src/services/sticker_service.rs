@@ -29,7 +29,9 @@ use crate::models::sticker::{
 use crate::services::media_service::{
     self, MediaStorageTarget, MediaUploadKind, decode_and_validate_upload,
 };
-use crate::services::{audit_log_service, entitlement_service, member_service, permission_service};
+use crate::services::{
+    audit_log_service, entitlement_service, member_service, permission_service, storage_service,
+};
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
 use crate::utils::validation::reject_control_chars;
 
@@ -338,11 +340,10 @@ pub async fn create_sticker(
         decode_and_validate_upload("image", &payload.image, MediaUploadKind::Sticker).await?;
     let sticker_id = DISCORD_SNOWFLAKE.generate(None).to_string();
 
-    let media_dir = &state.config.media_dir;
     let target = MediaStorageTarget::Sticker {
         sticker_id: &sticker_id,
     };
-    media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await?;
+    storage_service::write_media_tracked(state, &target, Arc::clone(&decoded.bytes)).await?;
 
     let sticker = match insert_sticker_tx(
         state,
@@ -358,7 +359,7 @@ pub async fn create_sticker(
     {
         Ok(s) => s,
         Err(err) => {
-            media_service::delete_sticker_file(media_dir, &sticker_id).await;
+            storage_service::delete_sticker_tracked(state, &sticker_id).await;
             return Err(err);
         }
     };
@@ -399,7 +400,6 @@ pub async fn bulk_create_stickers(
 
     let mut success = Vec::new();
     let mut failed = Vec::new();
-    let media_dir = &state.config.media_dir;
 
     for item in payload.stickers {
         let item_name = item.name.clone();
@@ -456,7 +456,7 @@ pub async fn bulk_create_stickers(
             sticker_id: &sticker_id,
         };
         if let Err(err) =
-            media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await
+            storage_service::write_media_tracked(state, &target, Arc::clone(&decoded.bytes)).await
         {
             failed.push(BulkCreateGuildStickerFailedItem {
                 name: item_name,
@@ -492,7 +492,7 @@ pub async fn bulk_create_stickers(
                 success.push(sticker);
             }
             Err(err) => {
-                media_service::delete_sticker_file(media_dir, &sticker_id).await;
+                storage_service::delete_sticker_tracked(state, &sticker_id).await;
                 failed.push(BulkCreateGuildStickerFailedItem {
                     name: item_name,
                     error: err.to_string(),
@@ -530,9 +530,8 @@ pub async fn clone_sticker(
     let src = load_accessible_sticker_source(state, &source_sticker_id, user_id).await?;
     let tags = parse_tags_json(src.tags_json.as_deref());
     let new_sticker_id = DISCORD_SNOWFLAKE.generate(None).to_string();
-    let media_dir = &state.config.media_dir;
     let (animated, _) =
-        media_service::clone_sticker_file(media_dir, &src.id, &new_sticker_id).await?;
+        storage_service::clone_sticker_tracked(state, &src.id, &new_sticker_id).await?;
 
     let sticker = match insert_sticker_tx(
         state,
@@ -548,7 +547,7 @@ pub async fn clone_sticker(
     {
         Ok(s) => s,
         Err(err) => {
-            media_service::delete_sticker_file(media_dir, &new_sticker_id).await;
+            storage_service::delete_sticker_tracked(state, &new_sticker_id).await;
             return Err(err);
         }
     };
@@ -691,7 +690,7 @@ pub async fn delete_sticker(
     }
     tx.commit().await?;
 
-    media_service::delete_sticker_file(&state.config.media_dir, sticker_id).await;
+    storage_service::delete_sticker_tracked(state, sticker_id).await;
     dispatch_guild_stickers_update(state, guild_id).await;
 
     let prev = GuildSticker::from(existing);

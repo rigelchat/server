@@ -1147,6 +1147,10 @@ mod tests {
             None
         );
         assert_eq!(
+            classify_route(&Method::GET, "/media/attachments/111/222/hello.png"),
+            None
+        );
+        assert_eq!(
             classify_route(&Method::PUT, "/api/guilds/333/bans/444"),
             Some((BucketKind::GuildBanWrite, Some("333")))
         );

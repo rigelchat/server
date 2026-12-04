@@ -14,6 +14,7 @@ use rigel_server::{
     services::{
         settings_service,
         startup_service::{self, ServiceAction},
+        storage_service::{self, MediaStorageTracker},
         updater_service,
     },
     state::AppState,
@@ -65,10 +66,20 @@ async fn run_server() {
     let hub = GatewayHub::new();
     hub.spawn_heartbeat_reaper(db.clone());
 
+    let storage = MediaStorageTracker::new();
+    storage.spawn_reconciler(config.media_dir.clone());
+    storage_service::spawn_retention_worker(
+        db.clone(),
+        settings.clone(),
+        storage.clone(),
+        config.media_dir.clone(),
+    );
+
     let state = AppState {
         config,
         settings,
         metrics: ServerMetrics::new(),
+        storage,
         db,
         hub,
         caches: rigel_server::cache::RuntimeCaches::default(),

@@ -8,6 +8,7 @@ use ratatui::{
     widgets::{Bar, BarChart, BarGroup, Paragraph, Sparkline},
 };
 
+use crate::services::admin::system::format_bytes;
 use crate::tui::app::App;
 use crate::tui::monitor::{MonitorState, format_uptime};
 use crate::tui::theme;
@@ -83,7 +84,7 @@ pub fn render_monitor(frame: &mut Frame, area: Rect, app: &App) {
     let vert = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(6),
+            Constraint::Length(7),
             Constraint::Percentage(40),
             Constraint::Min(9),
         ])
@@ -146,6 +147,34 @@ fn render_top_cards(frame: &mut Frame, area: Rect, app: &App) {
                 }
                 None => ("n/a".to_string(), theme::TEXT_DIM),
             };
+            let (media_val, media_color) = match snap.media_quota_bytes {
+                Some(q) if q > 0 => {
+                    let pct = (snap.media_used_bytes as f64 / q as f64) * 100.0;
+                    let color = if snap.media_used_bytes >= q {
+                        theme::DANGER
+                    } else if pct >= 85.0 {
+                        theme::WARN
+                    } else {
+                        theme::OK
+                    };
+                    (
+                        format!(
+                            "{} / {} ({pct:.0}%)",
+                            format_bytes(snap.media_used_bytes),
+                            format_bytes(q)
+                        ),
+                        color,
+                    )
+                }
+                _ => (
+                    format!(
+                        "{} ({} files)",
+                        format_bytes(snap.media_used_bytes),
+                        snap.media_used_files
+                    ),
+                    theme::ACCENT,
+                ),
+            };
             vec![
                 Line::from(vec![
                     Span::styled(
@@ -168,6 +197,11 @@ fn render_top_cards(frame: &mut Frame, area: Rect, app: &App) {
                     9,
                     Span::styled(cpu_val, Style::default().fg(cpu_color)),
                 ),
+                theme::kv_line(
+                    "Media",
+                    9,
+                    Span::styled(media_val, Style::default().fg(media_color)),
+                ),
             ]
         }
         None => vec![
@@ -189,6 +223,11 @@ fn render_top_cards(frame: &mut Frame, area: Rect, app: &App) {
             ),
             theme::kv_line(
                 "CPU",
+                9,
+                Span::styled("offline", Style::default().fg(theme::TEXT_DIM)),
+            ),
+            theme::kv_line(
+                "Media",
                 9,
                 Span::styled("offline", Style::default().fg(theme::TEXT_DIM)),
             ),
@@ -252,11 +291,9 @@ fn render_top_cards(frame: &mut Frame, area: Rect, app: &App) {
                         }),
                     ),
                 ),
-                Line::from(vec![
-                    Span::styled(
-                        format!("{:<9}", "5xx"),
-                        Style::default().fg(theme::TEXT_MUTED),
-                    ),
+                theme::kv_line(
+                    "5xx",
+                    9,
                     Span::styled(
                         format!("{c5xx} ({p5:.1}%)"),
                         Style::default().fg(c5_color).add_modifier(if c5xx > 0 {
@@ -265,12 +302,15 @@ fn render_top_cards(frame: &mut Frame, area: Rect, app: &App) {
                             Modifier::empty()
                         }),
                     ),
-                    Span::styled("  ·  429: ", Style::default().fg(theme::TEXT_MUTED)),
+                ),
+                theme::kv_line(
+                    "429 Ltd",
+                    9,
                     Span::styled(
-                        snap.http_rate_limited_total.to_string(),
+                        format!("{} throttled", snap.http_rate_limited_total),
                         Style::default().fg(rl_color),
                     ),
-                ]),
+                ),
             ]
         }
         None => vec![
@@ -291,6 +331,11 @@ fn render_top_cards(frame: &mut Frame, area: Rect, app: &App) {
             ),
             theme::kv_line(
                 "5xx",
+                9,
+                Span::styled("-", Style::default().fg(theme::TEXT_DIM)),
+            ),
+            theme::kv_line(
+                "429 Ltd",
                 9,
                 Span::styled("-", Style::default().fg(theme::TEXT_DIM)),
             ),
@@ -376,6 +421,30 @@ fn render_top_cards(frame: &mut Frame, area: Rect, app: &App) {
                         Style::default().fg(pool_color),
                     ),
                 ),
+                theme::kv_line(
+                    "Disk",
+                    9,
+                    match (snap.disk_available_bytes, snap.disk_total_bytes) {
+                        (Some(avail), Some(total)) if total > 0 => {
+                            let disk_color = if snap.media_min_free_bytes > 0
+                                && avail <= snap.media_min_free_bytes
+                            {
+                                theme::DANGER
+                            } else if snap.media_min_free_bytes > 0
+                                && avail <= snap.media_min_free_bytes.saturating_mul(2)
+                            {
+                                theme::WARN
+                            } else {
+                                theme::OK
+                            };
+                            Span::styled(
+                                format!("{} free / {}", format_bytes(avail), format_bytes(total)),
+                                Style::default().fg(disk_color),
+                            )
+                        }
+                        _ => Span::styled("scanning...", Style::default().fg(theme::TEXT_DIM)),
+                    },
+                ),
             ]
         }
         None => vec![
@@ -392,6 +461,11 @@ fn render_top_cards(frame: &mut Frame, area: Rect, app: &App) {
             theme::kv_line("Ping", 9, ping_span),
             theme::kv_line(
                 "DB Pool",
+                9,
+                Span::styled("offline", Style::default().fg(theme::TEXT_DIM)),
+            ),
+            theme::kv_line(
+                "Disk",
                 9,
                 Span::styled("offline", Style::default().fg(theme::TEXT_DIM)),
             ),

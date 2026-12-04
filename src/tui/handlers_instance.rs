@@ -2,14 +2,16 @@ use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Position;
 
 use crate::config::AppConfig;
+use crate::services::admin::system::format_bytes;
 use crate::services::admin::{self, DashboardStats, guilds::GuildFilter};
 use crate::services::startup_service::{self, ScopeChoice, ServiceAction};
+use crate::services::storage_service::MediaStorageReport;
 use crate::services::updater_service;
 use crate::settings::{LoginMode, RegistrationMode, RuntimeSettings};
 use crate::tui::app::{
-    ActiveTab, AlertSeverity, App, AppEvent, DatabaseFocus, ENV_PARAM_COUNT, GuildsFocus,
-    OverviewActionKind, OverviewAlert, OverviewFocus, RecentEntry, SettingsFocus, SystemFocus,
-    SystemSection, UsersFocus,
+    ActiveTab, AlertSeverity, App, AppEvent, ConsumerScope, DatabaseFocus, ENV_PARAM_COUNT,
+    GuildsFocus, OverviewActionKind, OverviewAlert, OverviewFocus, RecentEntry, SettingsFocus,
+    StorageFocus, SystemFocus, SystemSection, UsersFocus,
 };
 use crate::tui::modals::{
     ConfirmAction, CreateUserModal, EnumSelectModal, InputPurpose, ModalState, TextInputModal,
@@ -26,6 +28,7 @@ pub fn build_overview_alerts(
     config: &AppConfig,
     expired_invites: i64,
     available_update: Option<&str>,
+    storage: Option<&MediaStorageReport>,
 ) -> Vec<OverviewAlert> {
     let mut out = Vec::new();
 
@@ -98,6 +101,71 @@ pub fn build_overview_alerts(
             action: OverviewActionKind::InfoOnly,
         });
     }
+    let media_used_bytes = storage
+        .map(|r| r.total_bytes)
+        .or_else(|| monitor.live.as_ref().map(|m| m.media_used_bytes));
+    if let (Some(used), Some(limit)) = (media_used_bytes, settings.media.max_storage_bytes())
+        && limit > 0
+    {
+        if used >= limit {
+            out.push(OverviewAlert {
+                severity: AlertSeverity::Critical,
+                message: format!(
+                    "Media storage quota exceeded: {} / {}",
+                    format_bytes(used),
+                    format_bytes(limit)
+                ),
+                action_hint: Some("Storage"),
+                action: OverviewActionKind::OpenStorage,
+            });
+        } else {
+            let pct = (used.saturating_mul(100)) / limit;
+            if pct >= 85 {
+                out.push(OverviewAlert {
+                    severity: AlertSeverity::Warning,
+                    message: format!(
+                        "Media storage at {pct}% of quota ({} / {})",
+                        format_bytes(used),
+                        format_bytes(limit)
+                    ),
+                    action_hint: Some("Storage"),
+                    action: OverviewActionKind::OpenStorage,
+                });
+            }
+        }
+    }
+
+    let disk_avail_bytes = storage
+        .and_then(|r| r.disk.map(|d| d.available_bytes))
+        .or_else(|| monitor.live.as_ref().and_then(|m| m.disk_available_bytes));
+    let min_free = settings.media.min_free_disk_bytes();
+    if let Some(avail) = disk_avail_bytes
+        && min_free > 0
+    {
+        if avail <= min_free {
+            out.push(OverviewAlert {
+                severity: AlertSeverity::Critical,
+                message: format!(
+                    "Media disk free space critically low: {} <= {} reserve",
+                    format_bytes(avail),
+                    format_bytes(min_free)
+                ),
+                action_hint: Some("Storage"),
+                action: OverviewActionKind::OpenStorage,
+            });
+        } else if avail <= min_free.saturating_mul(2) {
+            out.push(OverviewAlert {
+                severity: AlertSeverity::Warning,
+                message: format!(
+                    "Media disk free space approaching reserve ({} free)",
+                    format_bytes(avail)
+                ),
+                action_hint: Some("Storage"),
+                action: OverviewActionKind::OpenStorage,
+            });
+        }
+    }
+
     if settings.auth.registration_mode == RegistrationMode::Open {
         out.push(OverviewAlert {
             severity: AlertSeverity::Info,
@@ -136,6 +204,7 @@ impl App {
             &self.config,
             expired_invites,
             update_tag,
+            self.storage_report.as_ref(),
         )
     }
 
@@ -274,6 +343,10 @@ impl App {
             }
             OverviewActionKind::OpenUpdates => {
                 self.system_section = SystemSection::Updates;
+                self.switch_tab(ActiveTab::System);
+            }
+            OverviewActionKind::OpenStorage => {
+                self.switch_system_section(SystemSection::Storage);
                 self.switch_tab(ActiveTab::System);
             }
             OverviewActionKind::InfoOnly => {}
@@ -453,11 +526,32 @@ impl App {
             .map_or(0, |s| s.migrations.len())
     }
 
+    fn storage_cat_len(&self) -> usize {
+        self.storage_report
+            .as_ref()
+            .map_or(0, |r| r.categories.len())
+    }
+
+    fn storage_consumer_len(&self) -> usize {
+        let Some(report) = self.storage_report.as_ref() else {
+            return 0;
+        };
+        match self.storage_consumer_scope {
+            ConsumerScope::Guilds => report.top_guilds.len(),
+            ConsumerScope::Users => report.top_users.len(),
+        }
+    }
+
     fn switch_system_section(&mut self, next: SystemSection) {
         self.system_section = next;
         self.release_notes_scroll = 0;
         if next == SystemSection::Service && self.service_status.is_none() {
             self.spawn_service_action(ServiceAction::Status);
+        } else if next == SystemSection::Storage
+            && self.storage_report.is_none()
+            && !self.storage_scanning
+        {
+            self.spawn_storage_report_load();
         }
     }
 
@@ -473,6 +567,13 @@ impl App {
                         DatabaseFocus::Storage => DatabaseFocus::Migrations,
                         DatabaseFocus::Migrations => DatabaseFocus::Storage,
                     };
+                } else if self.system_focus == SystemFocus::Content
+                    && self.system_section == SystemSection::Storage
+                {
+                    self.storage_focus = match self.storage_focus {
+                        StorageFocus::Categories => StorageFocus::Consumers,
+                        StorageFocus::Consumers => StorageFocus::Categories,
+                    };
                 } else {
                     self.switch_system_section(self.system_section.prev());
                 }
@@ -484,6 +585,13 @@ impl App {
                     self.database_focus = match self.database_focus {
                         DatabaseFocus::Storage => DatabaseFocus::Migrations,
                         DatabaseFocus::Migrations => DatabaseFocus::Storage,
+                    };
+                } else if self.system_focus == SystemFocus::Content
+                    && self.system_section == SystemSection::Storage
+                {
+                    self.storage_focus = match self.storage_focus {
+                        StorageFocus::Categories => StorageFocus::Consumers,
+                        StorageFocus::Consumers => StorageFocus::Categories,
                     };
                 } else {
                     self.switch_system_section(self.system_section.next());
@@ -501,6 +609,14 @@ impl App {
                         }
                         DatabaseFocus::Migrations => {
                             self.migrations_idx = self.migrations_idx.saturating_sub(1);
+                        }
+                    },
+                    SystemSection::Storage => match self.storage_focus {
+                        StorageFocus::Categories => {
+                            self.storage_cat_idx = self.storage_cat_idx.saturating_sub(1);
+                        }
+                        StorageFocus::Consumers => {
+                            self.storage_consumer_idx = self.storage_consumer_idx.saturating_sub(1);
                         }
                     },
                     SystemSection::Environment => {
@@ -531,6 +647,20 @@ impl App {
                             }
                         }
                     },
+                    SystemSection::Storage => match self.storage_focus {
+                        StorageFocus::Categories => {
+                            let len = self.storage_cat_len();
+                            if self.storage_cat_idx + 1 < len {
+                                self.storage_cat_idx += 1;
+                            }
+                        }
+                        StorageFocus::Consumers => {
+                            let len = self.storage_consumer_len();
+                            if self.storage_consumer_idx + 1 < len {
+                                self.storage_consumer_idx += 1;
+                            }
+                        }
+                    },
                     SystemSection::Environment => {
                         if self.env_idx + 1 < ENV_PARAM_COUNT {
                             self.env_idx += 1;
@@ -555,6 +685,16 @@ impl App {
                         self.migrations_idx = (self.migrations_idx + 6).min(max_i);
                     }
                 },
+                SystemSection::Storage => match self.storage_focus {
+                    StorageFocus::Categories => {
+                        let max_i = self.storage_cat_len().saturating_sub(1);
+                        self.storage_cat_idx = (self.storage_cat_idx + 6).min(max_i);
+                    }
+                    StorageFocus::Consumers => {
+                        let max_i = self.storage_consumer_len().saturating_sub(1);
+                        self.storage_consumer_idx = (self.storage_consumer_idx + 6).min(max_i);
+                    }
+                },
                 SystemSection::Environment => {
                     self.env_idx = (self.env_idx + 5).min(ENV_PARAM_COUNT - 1);
                 }
@@ -572,6 +712,14 @@ impl App {
                         self.migrations_idx = self.migrations_idx.saturating_sub(6);
                     }
                 },
+                SystemSection::Storage => match self.storage_focus {
+                    StorageFocus::Categories => {
+                        self.storage_cat_idx = self.storage_cat_idx.saturating_sub(6);
+                    }
+                    StorageFocus::Consumers => {
+                        self.storage_consumer_idx = self.storage_consumer_idx.saturating_sub(6);
+                    }
+                },
                 SystemSection::Environment => {
                     self.env_idx = self.env_idx.saturating_sub(5);
                 }
@@ -580,12 +728,140 @@ impl App {
             KeyCode::Enter if self.system_focus == SystemFocus::Sections => {
                 self.system_focus = SystemFocus::Content;
             }
+            KeyCode::Enter
+                if self.system_focus == SystemFocus::Content
+                    && self.system_section == SystemSection::Storage =>
+            {
+                if self.storage_focus == StorageFocus::Categories {
+                    self.storage_focus = StorageFocus::Consumers;
+                } else if let Some(report) = &self.storage_report {
+                    match self.storage_consumer_scope {
+                        ConsumerScope::Guilds => {
+                            if let Some(g) =
+                                report.top_guilds.get(self.storage_consumer_idx).cloned()
+                            {
+                                self.jump_to_guild(&g.guild_id, &g.guild_name).await;
+                            }
+                        }
+                        ConsumerScope::Users => {
+                            if let Some(u) =
+                                report.top_users.get(self.storage_consumer_idx).cloned()
+                            {
+                                self.jump_to_user(&u.user_id, &u.username).await;
+                            }
+                        }
+                    }
+                }
+            }
             KeyCode::Esc if self.system_focus == SystemFocus::Content => {
                 self.system_focus = SystemFocus::Sections;
             }
             KeyCode::Char('p') if self.system_section == SystemSection::Updates => {
                 self.include_prerelease = !self.include_prerelease;
                 self.set_ok(format!("Include pre-releases: {}", self.include_prerelease));
+            }
+            KeyCode::Char('p') if self.system_section == SystemSection::Storage => {
+                let default_days = self.settings.media.attachment_retention_days.max(30);
+                self.modal = Some(ModalState::Input(TextInputModal::new(
+                    InputPurpose::PurgeOldAttachments,
+                    "Purge Old Message Attachments",
+                    "Delete message attachments older than N days (DB rows + disk files):",
+                    false,
+                    default_days.to_string(),
+                )));
+            }
+            KeyCode::Char('w') if self.system_section == SystemSection::Storage => {
+                let tmp_summary = self
+                    .storage_report
+                    .as_ref()
+                    .and_then(|r| r.categories.iter().find(|c| c.folder == "tmp"))
+                    .map(|c| format!(" ({} files, {})", c.files, format_bytes(c.bytes)))
+                    .unwrap_or_default();
+                self.modal = Some(ModalState::Confirm {
+                    action: ConfirmAction::PurgeMediaTmp,
+                    title: "Clean Temporary Upload Files".to_string(),
+                    message: format!(
+                        "Remove stale upload files older than 1 hour from media_dir/tmp{tmp_summary}?"
+                    ),
+                });
+            }
+            KeyCode::Char('t') if self.system_section == SystemSection::Storage => {
+                self.storage_consumer_scope = match self.storage_consumer_scope {
+                    ConsumerScope::Guilds => ConsumerScope::Users,
+                    ConsumerScope::Users => ConsumerScope::Guilds,
+                };
+                self.storage_consumer_idx = 0;
+                self.storage_focus = StorageFocus::Consumers;
+                self.system_focus = SystemFocus::Content;
+                self.set_ok(match self.storage_consumer_scope {
+                    ConsumerScope::Guilds => "Showing top attachment-consuming communities.",
+                    ConsumerScope::Users => "Showing top attachment-consuming users.",
+                });
+            }
+            KeyCode::Char('x') if self.system_section == SystemSection::Storage => {
+                let Some(report) = &self.storage_report else {
+                    self.set_err("Wait for the storage scan to finish first.");
+                    return;
+                };
+                if self.storage_focus == StorageFocus::Categories {
+                    if report
+                        .categories
+                        .get(self.storage_cat_idx)
+                        .is_some_and(|c| c.folder == "tmp")
+                    {
+                        self.modal = Some(ModalState::Confirm {
+                            action: ConfirmAction::PurgeMediaTmp,
+                            title: "Clean Temporary Upload Files".to_string(),
+                            message: "Remove stale files older than 1 hour from media_dir/tmp?"
+                                .to_string(),
+                        });
+                    } else {
+                        self.set_err(
+                            "Select a community or user in the right pane (< > or click) to purge its attachments.",
+                        );
+                    }
+                    return;
+                }
+                match self.storage_consumer_scope {
+                    ConsumerScope::Guilds => {
+                        if let Some(g) = report.top_guilds.get(self.storage_consumer_idx).cloned() {
+                            self.modal = Some(ModalState::Confirm {
+                                action: ConfirmAction::PurgeGuildAttachments {
+                                    guild_id: g.guild_id,
+                                    name: g.guild_name.clone(),
+                                },
+                                title: "Purge Community Attachments".to_string(),
+                                message: format!(
+                                    "Permanently delete {} attachments ({}) from {}?",
+                                    g.attachment_count,
+                                    format_bytes(g.total_bytes),
+                                    g.guild_name
+                                ),
+                            });
+                        } else {
+                            self.set_err("No attachment-consuming community selected.");
+                        }
+                    }
+                    ConsumerScope::Users => {
+                        if let Some(u) = report.top_users.get(self.storage_consumer_idx).cloned() {
+                            self.modal = Some(ModalState::Confirm {
+                                action: ConfirmAction::PurgeUserAttachments {
+                                    user_id: u.user_id,
+                                    username: u.username.clone(),
+                                },
+                                title: "Purge User Attachments".to_string(),
+                                message: format!(
+                                    "Permanently delete {} attachments ({}) uploaded by {}?",
+                                    u.attachment_count,
+                                    format_bytes(u.total_bytes),
+                                    u.username
+                                ),
+                            });
+                        } else {
+                            self.set_err("No attachment-consuming user selected.");
+                        }
+                    }
+                }
             }
             KeyCode::Char('c') => {
                 if self.system_section == SystemSection::Service {
@@ -982,6 +1258,26 @@ impl App {
                             self.env_idx = idx;
                         }
                     }
+                } else if self.hit_map.system_storage_cats.outer.contains(pos) {
+                    self.system_focus = SystemFocus::Content;
+                    self.storage_focus = StorageFocus::Categories;
+                    let body = self.hit_map.system_storage_cats.body;
+                    if body.contains(pos) {
+                        let idx = self.storage_cat_state.offset() + (pos.y - body.y) as usize;
+                        if idx < self.storage_cat_len() {
+                            self.storage_cat_idx = idx;
+                        }
+                    }
+                } else if self.hit_map.system_storage_consumers.outer.contains(pos) {
+                    self.system_focus = SystemFocus::Content;
+                    self.storage_focus = StorageFocus::Consumers;
+                    let body = self.hit_map.system_storage_consumers.body;
+                    if body.contains(pos) {
+                        let idx = self.storage_consumer_state.offset() + (pos.y - body.y) as usize;
+                        if idx < self.storage_consumer_len() {
+                            self.storage_consumer_idx = idx;
+                        }
+                    }
                 } else if self.hit_map.system_content_area.contains(pos) {
                     self.system_focus = SystemFocus::Content;
                 }
@@ -1070,6 +1366,17 @@ impl App {
                 SystemSection::Environment if self.hit_map.system_env.outer.contains(pos) => {
                     self.env_idx = step_idx(self.env_idx, ENV_PARAM_COUNT);
                 }
+                SystemSection::Storage => {
+                    if self.hit_map.system_storage_cats.outer.contains(pos) {
+                        self.storage_focus = StorageFocus::Categories;
+                        self.storage_cat_idx =
+                            step_idx(self.storage_cat_idx, self.storage_cat_len());
+                    } else if self.hit_map.system_storage_consumers.outer.contains(pos) {
+                        self.storage_focus = StorageFocus::Consumers;
+                        self.storage_consumer_idx =
+                            step_idx(self.storage_consumer_idx, self.storage_consumer_len());
+                    }
+                }
                 _ => {}
             },
             ActiveTab::Monitor => {}
@@ -1120,15 +1427,22 @@ mod tests {
             ..Default::default()
         };
 
-        let clean = build_overview_alerts(&stats, &monitor, &settings, &cfg, 0, None);
+        let clean = build_overview_alerts(&stats, &monitor, &settings, &cfg, 0, None, None);
         assert!(clean.is_empty());
 
         let mut bad_stats = stats;
         bad_stats.staff_users = 0;
         bad_stats.pending_discovery_apps = 2;
         monitor.server_online = false;
-        let alerts =
-            build_overview_alerts(&bad_stats, &monitor, &settings, &cfg, 3, Some("v0.2.0"));
+        let alerts = build_overview_alerts(
+            &bad_stats,
+            &monitor,
+            &settings,
+            &cfg,
+            3,
+            Some("v0.2.0"),
+            None,
+        );
         assert_eq!(alerts[0].severity, AlertSeverity::Critical);
         assert!(
             alerts
@@ -1149,6 +1463,93 @@ mod tests {
             alerts
                 .iter()
                 .any(|a| a.action == OverviewActionKind::OpenUpdates)
+        );
+    }
+
+    #[test]
+    fn overview_alerts_flag_media_quota_and_low_disk_reserve() {
+        use crate::services::storage_service::VolumeDiskStats;
+
+        let cfg = dummy_config();
+        let mut monitor = MonitorState::new(&cfg);
+        monitor.server_online = true;
+        monitor.db_online = true;
+
+        let stats = DashboardStats {
+            staff_users: 1,
+            ..Default::default()
+        };
+        let mut settings = RuntimeSettings {
+            auth: RuntimeAuthSettings {
+                registration_mode: RegistrationMode::Closed,
+                login_mode: LoginMode::Username,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        settings.media.max_storage_mib = 100;
+        settings.media.min_free_disk_mib = 512;
+
+        let make_report = |total_bytes: u64, available_bytes: u64| MediaStorageReport {
+            media_dir: cfg.media_dir.clone(),
+            scanned_at_ms: 1,
+            categories: Vec::new(),
+            total_bytes,
+            total_files: 1,
+            disk: Some(VolumeDiskStats {
+                total_bytes: 10 * 1024 * 1024 * 1024,
+                used_bytes: (10 * 1024 * 1024 * 1024) - available_bytes,
+                available_bytes,
+            }),
+            attachment_db_count: 0,
+            attachment_db_bytes: 0,
+            top_guilds: Vec::new(),
+            top_users: Vec::new(),
+        };
+
+        // Comfortable usage (50 MiB / 100 MiB) and plenty of free space (2 GiB > 2 * 512 MiB)
+        let ok_report = make_report(50 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
+        assert!(
+            build_overview_alerts(&stats, &monitor, &settings, &cfg, 0, None, Some(&ok_report))
+                .is_empty()
+        );
+
+        // Near quota (90 MiB / 100 MiB = 90%) + approaching disk reserve (700 MiB <= 1024 MiB)
+        let warn_report = make_report(90 * 1024 * 1024, 700 * 1024 * 1024);
+        let warn_alerts = build_overview_alerts(
+            &stats,
+            &monitor,
+            &settings,
+            &cfg,
+            0,
+            None,
+            Some(&warn_report),
+        );
+        assert_eq!(warn_alerts.len(), 2);
+        assert!(
+            warn_alerts
+                .iter()
+                .all(|a| a.severity == AlertSeverity::Warning
+                    && a.action == OverviewActionKind::OpenStorage)
+        );
+
+        // Exceeded quota (100 MiB / 100 MiB) + critically low disk (400 MiB <= 512 MiB)
+        let crit_report = make_report(100 * 1024 * 1024, 400 * 1024 * 1024);
+        let crit_alerts = build_overview_alerts(
+            &stats,
+            &monitor,
+            &settings,
+            &cfg,
+            0,
+            None,
+            Some(&crit_report),
+        );
+        assert_eq!(crit_alerts.len(), 2);
+        assert!(
+            crit_alerts
+                .iter()
+                .all(|a| a.severity == AlertSeverity::Critical
+                    && a.action == OverviewActionKind::OpenStorage)
         );
     }
 }

@@ -90,6 +90,9 @@ pub fn render_system(frame: &mut Frame, area: Rect, app: &mut App) {
     match app.system_section {
         SystemSection::Updates => render_updates_section(frame, cols[1], app),
         SystemSection::Database => render_database_section(frame, cols[1], app),
+        SystemSection::Storage => {
+            crate::tui::ui_storage::render_storage_section(frame, cols[1], app)
+        }
         SystemSection::Environment => render_environment_section(frame, cols[1], app),
         SystemSection::Service => render_service_section(frame, cols[1], app),
     }

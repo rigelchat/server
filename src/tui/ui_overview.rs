@@ -314,10 +314,36 @@ fn render_runtime_summary(frame: &mut Frame, area: Rect, app: &App) {
             )),
             Span::styled("  │  Media: ", Style::default().fg(theme::TEXT_MUTED)),
             Span::styled(
-                if app.settings.media.uploads_enabled {
-                    "uploads on"
-                } else {
-                    "minimalist (off)"
+                {
+                    let used = app
+                        .monitor
+                        .live
+                        .as_ref()
+                        .map(|m| m.media_used_bytes)
+                        .or_else(|| app.storage_report.as_ref().map(|r| r.total_bytes));
+                    let mode = if app.settings.media.uploads_enabled {
+                        "on"
+                    } else {
+                        "off"
+                    };
+                    match (used, app.settings.media.max_storage_bytes()) {
+                        (Some(u), Some(q)) => format!(
+                            "{mode} · {}/{}",
+                            admin::system::format_bytes(u),
+                            admin::system::format_bytes(q)
+                        ),
+                        (Some(u), None) => format!("{mode} · {}", admin::system::format_bytes(u)),
+                        (None, Some(q)) => {
+                            format!("{mode} · cap {}", admin::system::format_bytes(q))
+                        }
+                        (None, None) => {
+                            if app.settings.media.uploads_enabled {
+                                "uploads on".to_string()
+                            } else {
+                                "minimalist (off)".to_string()
+                            }
+                        }
+                    }
                 },
                 Style::default().fg(if app.settings.media.uploads_enabled {
                     theme::OK

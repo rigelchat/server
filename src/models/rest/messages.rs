@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::models::attachment::AttachmentUploadMetaInput;
 use crate::models::serde_helpers::{
     deserialize_opt_string_or_int, deserialize_opt_vec_string_or_int, deserialize_string_or_int,
 };
@@ -25,7 +26,7 @@ pub struct AllowedMentionsInput {
     pub replied_user: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct CreateMessageRequest {
     pub content: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_string_or_int")]
@@ -34,13 +35,15 @@ pub struct CreateMessageRequest {
     pub allowed_mentions: Option<AllowedMentionsInput>,
     #[serde(default, deserialize_with = "deserialize_opt_vec_string_or_int")]
     pub sticker_ids: Option<Vec<String>>,
+    pub attachments: Option<Vec<AttachmentUploadMetaInput>>,
     pub flags: Option<u32>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct EditMessageRequest {
     pub content: Option<String>,
     pub allowed_mentions: Option<AllowedMentionsInput>,
+    pub attachments: Option<Vec<AttachmentUploadMetaInput>>,
     pub flags: Option<u32>,
 }
 

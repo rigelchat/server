@@ -92,6 +92,7 @@ pub enum InputPurpose {
         user_id: String,
         username: String,
     },
+    PurgeOldAttachments,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +149,20 @@ pub enum ConfirmAction {
     },
     PurgeExpiredSessions,
     PurgeExpiredInvites,
+    PurgeMediaTmp,
+    PurgeGuildAttachments {
+        guild_id: String,
+        name: String,
+    },
+    PurgeUserAttachments {
+        user_id: String,
+        username: String,
+    },
+    PurgeChannelAttachments {
+        guild_id: String,
+        channel_id: String,
+        channel_name: String,
+    },
     ResetEmojiCache,
     InstallUpdate,
     ControlService {

@@ -397,6 +397,15 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("i", "Purge Invites"),
                 ("e", "Reset Emoji"),
             ],
+            SystemSection::Storage => vec![
+                ("←/→", "Pane"),
+                ("< >", "Table"),
+                ("t", "Guilds/Users"),
+                ("p", "Purge Old"),
+                ("w", "Clean Tmp"),
+                ("x", "Purge Selected"),
+                ("Enter", "Inspect"),
+            ],
             SystemSection::Environment => vec![
                 ("←/→", "Pane"),
                 ("< >", "Section"),

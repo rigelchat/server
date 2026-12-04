@@ -12,6 +12,7 @@ mod ui_modals;
 mod ui_monitor;
 mod ui_overview;
 mod ui_settings;
+mod ui_storage;
 mod ui_system;
 mod ui_users;
 
@@ -69,6 +70,7 @@ pub async fn run(
     let (app_tx, mut app_rx) = mpsc::unbounded_channel::<AppEvent>();
     let mut app = App::new(config, store, db, app_tx).await?;
     app.trigger_monitor_tick();
+    app.spawn_storage_report_load();
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

@@ -1,6 +1,6 @@
 use crate::AppState;
 use crate::error::AppError;
-use crate::extractors::{AppJson, AuditReason, AuthUser, FluxerFeatures};
+use crate::extractors::{AppJson, AuditReason, AuthUser, FluxerFeatures, MultipartPayload};
 use crate::models::message::Message;
 use crate::models::rest::messages::{
     BulkDeleteMessagesRequest, CreateMessageRequest, EditMessageRequest, GetMessagesQuery,
@@ -10,16 +10,23 @@ use crate::services::{message_service, read_state_service};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
+    handler::Handler,
     http::StatusCode,
     routing::{get, patch, post},
 };
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/", get(get_messages).post(create_message))
+        .route(
+            "/",
+            get(get_messages).post(create_message.layer(DefaultBodyLimit::disable())),
+        )
         .route("/bulk-delete", post(bulk_delete_messages))
-        .route("/{message_id}", patch(edit_message).delete(delete_message))
+        .route(
+            "/{message_id}",
+            patch(edit_message.layer(DefaultBodyLimit::disable())).delete(delete_message),
+        )
         .route("/{message_id}/ack", post(ack_message))
 }
 
@@ -46,7 +53,7 @@ async fn create_message(
     auth: AuthUser,
     features: FluxerFeatures,
     Path(channel_id): Path<String>,
-    AppJson(payload): AppJson<CreateMessageRequest>,
+    MultipartPayload { payload, files }: MultipartPayload<CreateMessageRequest>,
 ) -> Result<Json<Message>, AppError> {
     let msg = message_service::create_message(
         &state,
@@ -55,6 +62,7 @@ async fn create_message(
         features.has_channel_threads(auth.is_bot),
         auth.is_bot,
         payload,
+        files,
     )
     .await?;
     Ok(Json(msg))
@@ -65,7 +73,7 @@ async fn edit_message(
     auth: AuthUser,
     features: FluxerFeatures,
     Path((channel_id, message_id)): Path<(String, String)>,
-    AppJson(payload): AppJson<EditMessageRequest>,
+    MultipartPayload { payload, files }: MultipartPayload<EditMessageRequest>,
 ) -> Result<Json<Message>, AppError> {
     let updated = message_service::edit_message(
         &state,
@@ -74,6 +82,7 @@ async fn edit_message(
         &auth.user_id,
         features.has_channel_threads(auth.is_bot),
         payload,
+        files,
     )
     .await?;
     Ok(Json(updated))

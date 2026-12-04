@@ -25,7 +25,9 @@ use crate::models::gateway::events::GuildEmojisUpdateEvent;
 use crate::services::media_service::{
     self, MediaStorageTarget, MediaUploadKind, decode_and_validate_upload,
 };
-use crate::services::{audit_log_service, entitlement_service, member_service, permission_service};
+use crate::services::{
+    audit_log_service, entitlement_service, member_service, permission_service, storage_service,
+};
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
 
 #[derive(FromRow)]
@@ -196,8 +198,8 @@ async fn check_emoji_quota_tx(
         r#"
         SELECT
             COUNT(*) AS total_cnt,
-            COALESCE(SUM(CASE WHEN animated = 0 THEN 1 ELSE 0 END), 0) AS static_cnt,
-            COALESCE(SUM(CASE WHEN animated = 1 THEN 1 ELSE 0 END), 0) AS animated_cnt
+            CAST(COALESCE(SUM(CASE WHEN animated = 0 THEN 1 ELSE 0 END), 0) AS SIGNED) AS static_cnt,
+            CAST(COALESCE(SUM(CASE WHEN animated = 1 THEN 1 ELSE 0 END), 0) AS SIGNED) AS animated_cnt
         FROM guild_emojis
         WHERE guild_id = ?
         "#,
@@ -290,17 +292,16 @@ pub async fn create_emoji(
         decode_and_validate_upload("image", &payload.image, MediaUploadKind::Emoji).await?;
     let emoji_id = DISCORD_SNOWFLAKE.generate(None).to_string();
 
-    let media_dir = &state.config.media_dir;
     let target = MediaStorageTarget::Emoji {
         emoji_id: &emoji_id,
     };
-    media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await?;
+    storage_service::write_media_tracked(state, &target, Arc::clone(&decoded.bytes)).await?;
 
     let emoji =
         match insert_emoji_tx(state, guild_id, user_id, &emoji_id, &name, decoded.animated).await {
             Ok(e) => e,
             Err(err) => {
-                media_service::delete_emoji_file(media_dir, &emoji_id).await;
+                storage_service::delete_emoji_tracked(state, &emoji_id).await;
                 return Err(err);
             }
         };
@@ -341,7 +342,6 @@ pub async fn bulk_create_emojis(
 
     let mut success = Vec::new();
     let mut failed = Vec::new();
-    let media_dir = &state.config.media_dir;
 
     for item in payload.emojis {
         let item_name = item.name.clone();
@@ -373,7 +373,7 @@ pub async fn bulk_create_emojis(
             emoji_id: &emoji_id,
         };
         if let Err(err) =
-            media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await
+            storage_service::write_media_tracked(state, &target, Arc::clone(&decoded.bytes)).await
         {
             failed.push(BulkCreateGuildEmojiFailedItem {
                 name: item_name,
@@ -398,7 +398,7 @@ pub async fn bulk_create_emojis(
                 success.push(emoji);
             }
             Err(err) => {
-                media_service::delete_emoji_file(media_dir, &emoji_id).await;
+                storage_service::delete_emoji_tracked(state, &emoji_id).await;
                 failed.push(BulkCreateGuildEmojiFailedItem {
                     name: item_name,
                     error: err.to_string(),
@@ -428,9 +428,8 @@ pub async fn clone_emoji(
 
     let src = load_accessible_emoji_source(state, &payload.source_emoji_id, user_id).await?;
     let new_emoji_id = DISCORD_SNOWFLAKE.generate(None).to_string();
-    let media_dir = &state.config.media_dir;
 
-    let (animated, _) = media_service::clone_emoji_file(media_dir, &src.id, &new_emoji_id).await?;
+    let (animated, _) = storage_service::clone_emoji_tracked(state, &src.id, &new_emoji_id).await?;
 
     let emoji = match insert_emoji_tx(
         state,
@@ -444,7 +443,7 @@ pub async fn clone_emoji(
     {
         Ok(e) => e,
         Err(err) => {
-            media_service::delete_emoji_file(media_dir, &new_emoji_id).await;
+            storage_service::delete_emoji_tracked(state, &new_emoji_id).await;
             return Err(err);
         }
     };
@@ -555,7 +554,7 @@ pub async fn delete_emoji(
         return Err(AppError::unknown_emoji());
     }
 
-    media_service::delete_emoji_file(&state.config.media_dir, emoji_id).await;
+    storage_service::delete_emoji_tracked(state, emoji_id).await;
     dispatch_guild_emojis_update(state, guild_id).await;
 
     let prev = GuildEmoji::from(existing);

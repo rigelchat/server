@@ -426,6 +426,9 @@ fn render_help_modal(frame: &mut Frame, full_area: Rect, scroll: u16) {
         Line::from(
             "             Database: s Purge Sessions  ·  i Purge Invites  ·  e Reset Twemoji",
         ),
+        Line::from(
+            "             Storage : t Guilds/Users  ·  p Purge Old  ·  w Clean Tmp  ·  x Purge Row",
+        ),
         Line::from("             Service: c Status  ·  s Start  ·  t Stop  ·  x Restart"),
         Line::from(""),
         Line::from(Span::styled(

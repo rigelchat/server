@@ -1,5 +1,9 @@
 use sqlx::mysql::MySqlPool;
 
+use crate::constants::limits::{
+    MAX_ATTACHMENT_RETENTION_DAYS, MAX_ATTACHMENT_SIZE_CONFIG_MIB, MAX_MEDIA_MAX_STORAGE_MIB,
+    MAX_MEDIA_MIN_FREE_DISK_MIB,
+};
 use crate::error::{AppError, ValidationCode};
 use crate::services::settings_service;
 use crate::settings::{
@@ -94,6 +98,21 @@ fn validate_optional_hex_color(key: &str, raw: Option<&str>) -> Result<Option<St
     Ok(Some(trimmed.to_ascii_lowercase()))
 }
 
+fn parse_bounded_u64(key: &str, raw: Option<&str>, min: u64, max: u64) -> Result<u64, AppError> {
+    let parsed = raw
+        .map(str::trim)
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v >= min && v <= max)
+        .ok_or_else(|| {
+            AppError::validation(
+                key,
+                ValidationCode::ValueMustBeIntegerInRange,
+                format!("Must be an integer between {min} and {max}."),
+            )
+        })?;
+    Ok(parsed)
+}
+
 pub fn apply_setting_to_struct(
     settings: &mut RuntimeSettings,
     key: &str,
@@ -155,28 +174,8 @@ pub fn apply_setting_to_struct(
             settings.discovery.enabled = parse_strict_bool(key, raw_value)?;
         }
         "discovery.min_member_count" => {
-            let parsed = raw_value
-                .map(str::trim)
-                .and_then(|v| v.parse::<u64>().ok())
-                .ok_or_else(|| {
-                    AppError::validation(
-                        key,
-                        ValidationCode::ValueMustBeIntegerInRange,
-                        format!(
-                            "Must be an integer between 0 and {MAX_RUNTIME_DISCOVERY_MIN_MEMBERS}."
-                        ),
-                    )
-                })?;
-            if parsed > MAX_RUNTIME_DISCOVERY_MIN_MEMBERS {
-                return Err(AppError::validation(
-                    key,
-                    ValidationCode::ValueMustBeIntegerInRange,
-                    format!(
-                        "Must be an integer between 0 and {MAX_RUNTIME_DISCOVERY_MIN_MEMBERS}."
-                    ),
-                ));
-            }
-            settings.discovery.min_member_count = parsed;
+            settings.discovery.min_member_count =
+                parse_bounded_u64(key, raw_value, 0, MAX_RUNTIME_DISCOVERY_MIN_MEMBERS)?;
         }
         "discovery.auto_approve" => {
             settings.discovery.auto_approve = parse_strict_bool(key, raw_value)?;
@@ -203,6 +202,36 @@ pub fn apply_setting_to_struct(
         }
         "media.uploads_enabled" => {
             settings.media.uploads_enabled = parse_strict_bool(key, raw_value)?;
+        }
+        "media.max_storage_mib" => {
+            settings.media.max_storage_mib =
+                parse_bounded_u64(key, raw_value, 0, MAX_MEDIA_MAX_STORAGE_MIB)?;
+        }
+        "media.min_free_disk_mib" => {
+            settings.media.min_free_disk_mib =
+                parse_bounded_u64(key, raw_value, 0, MAX_MEDIA_MIN_FREE_DISK_MIB)?;
+        }
+        "media.attachment_max_size_mib" => {
+            let v = parse_bounded_u64(key, raw_value, 1, MAX_ATTACHMENT_SIZE_CONFIG_MIB)?;
+            settings.media.attachment_max_size_mib = v;
+        }
+        "media.attachment_premium_max_size_mib" => {
+            let v = parse_bounded_u64(key, raw_value, 1, MAX_ATTACHMENT_SIZE_CONFIG_MIB)?;
+            if v < settings.media.attachment_max_size_mib {
+                return Err(AppError::validation(
+                    key,
+                    ValidationCode::ValueMustBeIntegerInRange,
+                    format!(
+                        "Premium attachment limit must be at least {} MiB (default limit).",
+                        settings.media.attachment_max_size_mib
+                    ),
+                ));
+            }
+            settings.media.attachment_premium_max_size_mib = v;
+        }
+        "media.attachment_retention_days" => {
+            settings.media.attachment_retention_days =
+                parse_bounded_u64(key, raw_value, 0, MAX_ATTACHMENT_RETENTION_DAYS)?;
         }
         "branding.name" => {
             let trimmed = raw_value.map(str::trim).unwrap_or("");
@@ -323,6 +352,17 @@ mod tests {
             .unwrap();
         assert!(
             apply_setting_to_struct(&mut s, "branding.website_url", Some("ftp://bad")).is_err()
+        );
+
+        apply_setting_to_struct(&mut s, "media.max_storage_mib", Some("2048")).unwrap();
+        assert_eq!(s.media.max_storage_mib, 2048);
+        assert!(
+            apply_setting_to_struct(&mut s, "media.attachment_max_size_mib", Some("0")).is_err()
+        );
+        apply_setting_to_struct(&mut s, "media.attachment_max_size_mib", Some("100")).unwrap();
+        assert!(
+            apply_setting_to_struct(&mut s, "media.attachment_premium_max_size_mib", Some("50"))
+                .is_err()
         );
     }
 }

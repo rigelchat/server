@@ -145,6 +145,25 @@ bitflags! {
 }
 
 bitflags! {
+    /// Fluxer message attachment bitflags (`MessageAttachmentFlags`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct MessageAttachmentFlags: u32 {
+        const IS_CLIP = 1 << 0;
+        const IS_THUMBNAIL = 1 << 1;
+        const IS_REMIX = 1 << 2;
+        const IS_SPOILER = 1 << 3;
+        const CONTAINS_EXPLICIT_MEDIA = 1 << 4;
+        const IS_ANIMATED = 1 << 5;
+    }
+}
+
+impl MessageAttachmentFlags {
+    pub const CLIENT_SETTABLE_MASK: Self =
+        Self::from_bits_truncate(Self::IS_SPOILER.bits() | Self::CONTAINS_EXPLICIT_MEDIA.bits());
+}
+
+bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(transparent)]
     pub struct SessionFlags: u32 {

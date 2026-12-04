@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod attachment_service;
 pub mod audit_log_service;
 pub mod auth_service;
 pub mod ban_service;
@@ -20,6 +21,7 @@ pub mod role;
 pub mod settings_service;
 pub mod startup_service;
 pub mod sticker_service;
+pub mod storage_service;
 pub mod thread;
 pub mod typing_service;
 pub mod updater_service;

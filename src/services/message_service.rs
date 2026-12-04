@@ -14,6 +14,8 @@ use crate::constants::limits::{
 };
 use crate::constants::message::MessageType;
 use crate::error::{AppError, ValidationCode};
+use crate::extractors::StagedAttachmentFile;
+use crate::models::attachment::MessageAttachment;
 use crate::models::audit_log::AuditLogOptions;
 use crate::models::gateway::events::{
     GatewayMessageEvent, MessageDeleteBulkEvent, MessageDeleteEvent,
@@ -25,8 +27,9 @@ use crate::models::rest::messages::{
 use crate::models::sticker::{GuildSticker, serialize_tags_json};
 use crate::models::user::PartialUser;
 use crate::services::{
+    attachment_service::{self, EditAttachmentsPlan},
     audit_log_service, entitlement_service, member_service, mention_service, permission_service,
-    sticker_service, thread, user,
+    sticker_service, storage_service, thread, user,
 };
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
 
@@ -108,7 +111,7 @@ pub(crate) async fn resolve_user_max_message_length(
     )
 }
 
-async fn validate_message_content_for_user(
+pub(crate) async fn validate_message_content_for_user(
     state: &AppState,
     user_id: &str,
     content: &str,
@@ -218,6 +221,7 @@ pub async fn hydrate_messages(
     let mut mentions_by_msg: HashMap<String, Vec<PartialUser>> = HashMap::new();
     let mut role_mentions_by_msg: HashMap<String, Vec<String>> = HashMap::new();
     let mut stickers_by_msg: HashMap<String, Vec<GuildSticker>> = HashMap::new();
+    let mut attachments_by_msg: HashMap<String, Vec<MessageAttachment>> = HashMap::new();
 
     if !all_msg_ids.is_empty() {
         let mut mqb = QueryBuilder::<MySql>::new(
@@ -279,6 +283,8 @@ pub async fn hydrate_messages(
 
         stickers_by_msg =
             sticker_service::fetch_stickers_for_messages_batch(state, &all_msg_ids).await?;
+        attachments_by_msg =
+            attachment_service::fetch_attachments_for_messages_batch(state, &all_msg_ids).await?;
     }
 
     let mut threads_by_msg = if can_use_threads {
@@ -314,6 +320,9 @@ pub async fn hydrate_messages(
         if let Some(stickers) = stickers_by_msg.get(&msg.id) {
             msg.stickers = stickers.clone();
         }
+        if let Some(attachments) = attachments_by_msg.get(&msg.id) {
+            msg.attachments = attachments.clone();
+        }
         if can_use_threads {
             if (msg.flags & MessageFlags::HAS_THREAD.bits()) != 0 {
                 msg.thread = threads_by_msg.get(&msg.id).cloned().map(Box::new);
@@ -336,6 +345,9 @@ pub async fn hydrate_messages(
         }
         if let Some(stickers) = stickers_by_msg.remove(&msg.id) {
             msg.stickers = stickers;
+        }
+        if let Some(attachments) = attachments_by_msg.remove(&msg.id) {
+            msg.attachments = attachments;
         }
         if can_use_threads {
             if (msg.flags & MessageFlags::HAS_THREAD.bits()) != 0 {
@@ -480,13 +492,21 @@ pub async fn create_message(
     can_use_threads: bool,
     is_bot: bool,
     payload: CreateMessageRequest,
+    files: Vec<StagedAttachmentFile>,
 ) -> Result<Message, AppError> {
     let content = payload.content.unwrap_or_default();
     let has_requested_stickers = payload
         .sticker_ids
         .as_ref()
         .is_some_and(|ids| !ids.is_empty());
-    validate_message_content_for_user(state, user_id, &content, has_requested_stickers).await?;
+    let has_requested_attachments = !files.is_empty();
+    validate_message_content_for_user(
+        state,
+        user_id,
+        &content,
+        has_requested_stickers || has_requested_attachments,
+    )
+    .await?;
     let nonce = validate_nonce(payload.nonce)?;
 
     let allowed_create_flags =
@@ -544,7 +564,7 @@ pub async fn create_message(
         payload.sticker_ids,
     )
     .await?;
-    if stickers.is_empty() && content.trim().is_empty() {
+    if stickers.is_empty() && !has_requested_attachments && content.trim().is_empty() {
         return Err(AppError::empty_message());
     }
 
@@ -670,123 +690,160 @@ pub async fn create_message(
     )
     .await?;
 
+    let prepared_attachments = attachment_service::prepare_create_attachments(
+        state,
+        channel_id,
+        user_id,
+        sender_perms,
+        payload.attachments,
+        files,
+    )
+    .await?;
+
     let message_id_num = DISCORD_SNOWFLAKE.generate(None);
     let message_id = message_id_num.to_string();
     let timestamp = Utc::now().timestamp_millis().max(0) as u64;
+    let persisted_targets = prepared_attachments.persisted_targets;
+    let attachment_items = prepared_attachments.items;
 
-    let mut tx = state.db.begin().await?;
+    let tx_res: Result<_, AppError> = async {
+        let mut tx = state.db.begin().await?;
 
-    sqlx::query(
-        r#"
-        INSERT INTO messages (
-            id, channel_id, author_id, content, timestamp, type, flags, mention_everyone,
-            referenced_message_id, referenced_channel_id, referenced_guild_id, reference_type
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        "#,
-    )
-    .bind(&message_id)
-    .bind(channel_id)
-    .bind(user_id)
-    .bind(&content)
-    .bind(timestamp)
-    .bind(msg_kind)
-    .bind(msg_flags)
-    .bind(resolved.mention_everyone)
-    .bind(
-        message_reference
-            .as_ref()
-            .and_then(|r| r.message_id.as_deref()),
-    )
-    .bind(message_reference.as_ref().map(|r| r.channel_id.as_str()))
-    .bind(
-        message_reference
-            .as_ref()
-            .and_then(|r| r.guild_id.as_deref()),
-    )
-    .bind(message_reference.as_ref().map(|r| r.kind))
-    .execute(&mut *tx)
-    .await?;
-
-    mention_service::persist_mentions_tx(
-        &mut tx,
-        &message_id,
-        &resolved.mentions,
-        &resolved.mention_roles,
-        false,
-    )
-    .await?;
-
-    if !stickers.is_empty() {
-        let mut sqb = QueryBuilder::<MySql>::new(
-            "INSERT INTO message_stickers (message_id, sticker_id, position, name, description, tags_json, animated) ",
-        );
-        sqb.push_values(stickers.iter().enumerate(), |mut b, (pos, st)| {
-            b.push_bind(&message_id)
-                .push_bind(&st.id)
-                .push_bind(pos as u8)
-                .push_bind(&st.name)
-                .push_bind(&st.description)
-                .push_bind(serialize_tags_json(&st.tags))
-                .push_bind(st.animated);
-        });
-        sqb.build().execute(&mut *tx).await?;
-    }
-
-    if !suppress_notifications {
-        let parent_id = thread_ctx.as_ref().map(|ctx| ctx.row.parent_id.as_str());
-        mention_service::increment_mention_counts_tx(
-            &mut tx,
-            &meta.guild_id,
-            channel_id,
-            meta.channel_type,
-            parent_id,
-            user_id,
-            &resolved,
-        )
-        .await?;
-    }
-
-    if !is_bot {
-        crate::services::read_state_service::mark_channel_read_on_send_tx(
-            &mut tx,
-            user_id,
-            channel_id,
-            &message_id,
-        )
-        .await?;
-    }
-
-    // Update hot channel row last to minimize exclusive lock duration across mention fan-out.
-    let thread_post_effects = if let Some(ref ctx) = thread_ctx {
-        Some(
-            thread::apply_thread_message_created(
-                &mut tx,
-                ctx,
-                user_id,
-                &message_id,
-                timestamp,
-                is_bot,
-            )
-            .await?,
-        )
-    } else {
         sqlx::query(
-            "UPDATE channels SET last_message_id = ? WHERE id = ? AND (last_message_id IS NULL OR CAST(last_message_id AS UNSIGNED) < ?)",
+            r#"
+            INSERT INTO messages (
+                id, channel_id, author_id, content, timestamp, type, flags, mention_everyone,
+                referenced_message_id, referenced_channel_id, referenced_guild_id, reference_type
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
         )
         .bind(&message_id)
         .bind(channel_id)
-        .bind(message_id_num)
+        .bind(user_id)
+        .bind(&content)
+        .bind(timestamp)
+        .bind(msg_kind)
+        .bind(msg_flags)
+        .bind(resolved.mention_everyone)
+        .bind(
+            message_reference
+                .as_ref()
+                .and_then(|r| r.message_id.as_deref()),
+        )
+        .bind(message_reference.as_ref().map(|r| r.channel_id.as_str()))
+        .bind(
+            message_reference
+                .as_ref()
+                .and_then(|r| r.guild_id.as_deref()),
+        )
+        .bind(message_reference.as_ref().map(|r| r.kind))
         .execute(&mut *tx)
         .await?;
-        None
-    };
 
-    tx.commit().await?;
+        mention_service::persist_mentions_tx(
+            &mut tx,
+            &message_id,
+            &resolved.mentions,
+            &resolved.mention_roles,
+            false,
+        )
+        .await?;
+
+        if !stickers.is_empty() {
+            let mut sqb = QueryBuilder::<MySql>::new(
+                "INSERT INTO message_stickers (message_id, sticker_id, position, name, description, tags_json, animated) ",
+            );
+            sqb.push_values(stickers.iter().enumerate(), |mut b, (pos, st)| {
+                b.push_bind(&message_id)
+                    .push_bind(&st.id)
+                    .push_bind(pos as u8)
+                    .push_bind(&st.name)
+                    .push_bind(&st.description)
+                    .push_bind(serialize_tags_json(&st.tags))
+                    .push_bind(st.animated);
+            });
+            sqb.build().execute(&mut *tx).await?;
+        }
+
+        attachment_service::insert_attachments_tx(
+            &mut tx,
+            &message_id,
+            &attachment_items,
+            timestamp,
+        )
+        .await?;
+
+        if !suppress_notifications {
+            let parent_id = thread_ctx.as_ref().map(|ctx| ctx.row.parent_id.as_str());
+            mention_service::increment_mention_counts_tx(
+                &mut tx,
+                &meta.guild_id,
+                channel_id,
+                meta.channel_type,
+                parent_id,
+                user_id,
+                &resolved,
+            )
+            .await?;
+        }
+
+        if !is_bot {
+            crate::services::read_state_service::mark_channel_read_on_send_tx(
+                &mut tx,
+                user_id,
+                channel_id,
+                &message_id,
+            )
+            .await?;
+        }
+
+        // Update hot channel row last to minimize exclusive lock duration across mention fan-out.
+        let thread_post_effects = if let Some(ref ctx) = thread_ctx {
+            Some(
+                thread::apply_thread_message_created(
+                    &mut tx,
+                    ctx,
+                    user_id,
+                    &message_id,
+                    timestamp,
+                    is_bot,
+                )
+                .await?,
+            )
+        } else {
+            sqlx::query(
+                "UPDATE channels SET last_message_id = ? WHERE id = ? AND (last_message_id IS NULL OR CAST(last_message_id AS UNSIGNED) < ?)",
+            )
+            .bind(&message_id)
+            .bind(channel_id)
+            .bind(message_id_num)
+            .execute(&mut *tx)
+            .await?;
+            None
+        };
+
+        tx.commit().await?;
+        Ok(thread_post_effects)
+    }
+    .await;
+
+    let thread_post_effects = match tx_res {
+        Ok(effects) => effects,
+        Err(err) => {
+            storage_service::delete_attachment_files_tracked(state, persisted_targets).await;
+            return Err(err);
+        }
+    };
 
     let author = match state.hub.get_cached_partial_user(user_id) {
         Some(u) => u,
         None => user::get_partial_user(state, user_id).await?,
     };
+    let public_http_url = state.config.public_http_url.as_str();
+    let attachments: Vec<MessageAttachment> = attachment_items
+        .into_iter()
+        .map(|a| a.into_attachment(public_http_url))
+        .collect();
 
     let msg = Message {
         id: message_id,
@@ -803,7 +860,7 @@ pub async fn create_message(
         mentions: resolved.mentions,
         mention_roles: resolved.mention_roles,
         embeds: vec![],
-        attachments: vec![],
+        attachments,
         stickers,
         message_reference,
         nonce,
@@ -872,6 +929,7 @@ pub async fn edit_message(
     user_id: &str,
     can_use_threads: bool,
     payload: EditMessageRequest,
+    files: Vec<StagedAttachmentFile>,
 ) -> Result<Message, AppError> {
     if validate_snowflake("message_id", message_id).is_err() {
         return Err(AppError::unknown_message());
@@ -923,7 +981,11 @@ pub async fn edit_message(
     }
 
     if target.author_id != user_id {
-        if payload.content.is_some() || payload.allowed_mentions.is_some() {
+        if payload.content.is_some()
+            || payload.allowed_mentions.is_some()
+            || payload.attachments.is_some()
+            || !files.is_empty()
+        {
             return Err(AppError::cannot_edit_other_message());
         }
         if payload.flags.is_none() || !perms.contains(PermissionFlags::MANAGE_MESSAGES) {
@@ -945,17 +1007,7 @@ pub async fn edit_message(
     let content_changed = payload.content.is_some();
     let next_content = match payload.content {
         Some(c) => {
-            let has_stickers = if c.trim().is_empty() {
-                let row: Option<(i32,)> =
-                    sqlx::query_as("SELECT 1 FROM message_stickers WHERE message_id = ? LIMIT 1")
-                        .bind(message_id)
-                        .fetch_optional(&state.db)
-                        .await?;
-                row.is_some()
-            } else {
-                false
-            };
-            validate_message_content_for_user(state, user_id, &c, has_stickers).await?;
+            validate_message_content_for_user(state, user_id, &c, true).await?;
             c
         }
         None => target.content.unwrap_or_default(),
@@ -967,12 +1019,6 @@ pub async fn edit_message(
             (target.flags & !mask) | (req_flags & mask)
         }
         None => target.flags,
-    };
-
-    let next_edited_timestamp = if content_changed {
-        Some(Utc::now().timestamp_millis() as u64)
-    } else {
-        target.edited_timestamp
     };
 
     let reparse_mentions = content_changed || payload.allowed_mentions.is_some();
@@ -1005,35 +1051,120 @@ pub async fn edit_message(
         None
     };
 
+    let attachment_plan = attachment_service::prepare_edit_attachments(
+        state,
+        channel_id,
+        message_id,
+        user_id,
+        perms,
+        payload.attachments,
+        files,
+    )
+    .await?;
+
+    let (items_for_tx, newly_persisted, removed_targets, attachments_changed) =
+        match attachment_plan {
+            EditAttachmentsPlan::Unchanged => (None, Vec::new(), Vec::new(), false),
+            EditAttachmentsPlan::Replaced {
+                items,
+                newly_persisted_targets,
+                removed_targets,
+            } => (Some(items), newly_persisted_targets, removed_targets, true),
+        };
+
+    if next_content.trim().is_empty() && (content_changed || attachments_changed) {
+        let check_res: Result<bool, AppError> = async {
+            let has_attachments = match items_for_tx.as_ref() {
+                Some(items) => !items.is_empty(),
+                None => {
+                    let row: Option<(i32,)> = sqlx::query_as(
+                        "SELECT 1 FROM message_attachments WHERE message_id = ? LIMIT 1",
+                    )
+                    .bind(message_id)
+                    .fetch_optional(&state.db)
+                    .await?;
+                    row.is_some()
+                }
+            };
+            if has_attachments {
+                return Ok(true);
+            }
+            let row: Option<(i32,)> =
+                sqlx::query_as("SELECT 1 FROM message_stickers WHERE message_id = ? LIMIT 1")
+                    .bind(message_id)
+                    .fetch_optional(&state.db)
+                    .await?;
+            Ok(row.is_some())
+        }
+        .await;
+        match check_res {
+            Ok(true) => {}
+            Ok(false) => {
+                storage_service::delete_attachment_files_tracked(state, newly_persisted).await;
+                return Err(AppError::empty_message());
+            }
+            Err(err) => {
+                storage_service::delete_attachment_files_tracked(state, newly_persisted).await;
+                return Err(err);
+            }
+        }
+    }
+
+    let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+    let next_edited_timestamp = if content_changed || attachments_changed {
+        Some(now_ms)
+    } else {
+        target.edited_timestamp
+    };
+
     let next_mention_everyone = resolved_mentions
         .as_ref()
         .map_or(target.mention_everyone, |r| r.mention_everyone);
 
-    let mut tx = state.db.begin().await?;
+    let tx_res: Result<(), AppError> = async {
+        let mut tx = state.db.begin().await?;
 
-    sqlx::query(
-        "UPDATE messages SET content = ?, flags = ?, mention_everyone = ?, edited_timestamp = ? WHERE id = ?",
-    )
-    .bind(&next_content)
-    .bind(next_flags)
-    .bind(next_mention_everyone)
-    .bind(next_edited_timestamp)
-    .bind(message_id)
-    .execute(&mut *tx)
-    .await?;
-
-    if let Some(ref resolved) = resolved_mentions {
-        mention_service::persist_mentions_tx(
-            &mut tx,
-            message_id,
-            &resolved.mentions,
-            &resolved.mention_roles,
-            true,
+        sqlx::query(
+            "UPDATE messages SET content = ?, flags = ?, mention_everyone = ?, edited_timestamp = ? WHERE id = ?",
         )
+        .bind(&next_content)
+        .bind(next_flags)
+        .bind(next_mention_everyone)
+        .bind(next_edited_timestamp)
+        .bind(message_id)
+        .execute(&mut *tx)
         .await?;
+
+        if let Some(ref resolved) = resolved_mentions {
+            mention_service::persist_mentions_tx(
+                &mut tx,
+                message_id,
+                &resolved.mentions,
+                &resolved.mention_roles,
+                true,
+            )
+            .await?;
+        }
+
+        if let Some(ref items) = items_for_tx {
+            sqlx::query("DELETE FROM message_attachments WHERE message_id = ?")
+                .bind(message_id)
+                .execute(&mut *tx)
+                .await?;
+            attachment_service::insert_attachments_tx(&mut tx, message_id, items, now_ms).await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = tx_res {
+        storage_service::delete_attachment_files_tracked(state, newly_persisted).await;
+        return Err(err);
     }
 
-    tx.commit().await?;
+    storage_service::delete_attachment_files_tracked(state, removed_targets).await;
 
     let updated_row = fetch_message_row(state, message_id).await?;
     let updated = hydrate_messages(state, vec![updated_row], user_id, can_use_threads)
@@ -1156,6 +1287,12 @@ pub async fn delete_message(
 
     let mut tx = state.db.begin().await?;
 
+    let attachment_targets = attachment_service::fetch_attachment_targets_for_messages(
+        &mut tx,
+        std::slice::from_ref(&message_id.to_string()),
+    )
+    .await?;
+
     sqlx::query("DELETE FROM messages WHERE id = ?")
         .bind(message_id)
         .execute(&mut *tx)
@@ -1168,6 +1305,8 @@ pub async fn delete_message(
     refresh_channel_last_message_id(&mut tx, channel_id, message_id).await?;
 
     tx.commit().await?;
+
+    storage_service::delete_attachment_files_tracked(state, attachment_targets).await;
 
     let delete_event = MessageDeleteEvent {
         id: message_id,
@@ -1332,6 +1471,9 @@ pub async fn bulk_delete_messages(
         return Ok(());
     }
 
+    let attachment_targets =
+        attachment_service::fetch_attachment_targets_for_messages(&mut tx, &existing_ids).await?;
+
     let mut del_qb = QueryBuilder::<MySql>::new("DELETE FROM messages WHERE channel_id = ");
     del_qb.push_bind(channel_id);
     del_qb.push(" AND id IN (");
@@ -1360,6 +1502,8 @@ pub async fn bulk_delete_messages(
     }
 
     tx.commit().await?;
+
+    storage_service::delete_attachment_files_tracked(state, attachment_targets).await;
 
     let bulk_event = MessageDeleteBulkEvent {
         ids: &existing_ids,

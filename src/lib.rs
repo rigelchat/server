@@ -34,9 +34,11 @@ use tower_http::{
     trace::TraceLayer,
 };
 
+use axum::http::Method;
+
+use crate::constants::limits::{ATTACHMENT_REQUEST_TIMEOUT_SECS, MAX_HTTP_BODY_BYTES};
 use crate::state::AppState;
 
-const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn build_app(state: AppState) -> Router {
@@ -120,10 +122,15 @@ async fn security_and_timeout_middleware(req: Request<Body>, next: Next) -> Resp
     }
 
     let is_gateway = path == "/gateway";
+    let timeout = if is_attachment_streaming_request(&req) {
+        Duration::from_secs(ATTACHMENT_REQUEST_TIMEOUT_SECS)
+    } else {
+        HTTP_REQUEST_TIMEOUT
+    };
     let mut resp = if is_gateway {
         next.run(req).await
     } else {
-        match tokio::time::timeout(HTTP_REQUEST_TIMEOUT, next.run(req)).await {
+        match tokio::time::timeout(timeout, next.run(req)).await {
             Ok(r) => r,
             Err(_) => {
                 return error::AppError::service_unavailable("Request timed out.").into_response();
@@ -194,4 +201,19 @@ async fn admin_sync_handler(
 
     services::admin::live_sync::apply_event(&state, event).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn is_attachment_streaming_request(req: &Request<Body>) -> bool {
+    let path = req.uri().path();
+    if path.starts_with("/media/attachments/") {
+        return true;
+    }
+    let method = req.method();
+    if !matches!(*method, Method::POST | Method::PATCH) {
+        return false;
+    }
+    req.headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"))
 }

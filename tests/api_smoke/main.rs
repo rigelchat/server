@@ -14,6 +14,7 @@ use rigel_server::{
     config::AppConfig,
     gateway::hub::GatewayHub,
     metrics::ServerMetrics,
+    services::storage_service::MediaStorageTracker,
     settings::{RegistrationMode, RuntimeSettings, SettingsStore},
     state::AppState,
 };
@@ -68,6 +69,7 @@ pub(crate) async fn spawn_test_server_with_config(
         config: Arc::new(cfg),
         settings: store.clone(),
         metrics: ServerMetrics::new(),
+        storage: MediaStorageTracker::new(),
         db,
         hub: GatewayHub::new(),
         caches: rigel_server::cache::RuntimeCaches::default(),

@@ -64,6 +64,8 @@ async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
     let json: Value = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
 
     assert_eq!(json["endpoints"]["media"], "http://127.0.0.1:3000/media");
+    assert_eq!(json["features"]["presigned_attachment_uploads"], false);
+    assert_eq!(json["features"]["proxy_attachments_through_api"], false);
     assert_eq!(json["features"]["premium_enabled"], false);
     assert_eq!(json["features"]["stripe_enabled"], false);
     assert_eq!(json["features"]["account_identity"], "username");
@@ -78,6 +80,10 @@ async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
     assert_eq!(default_overrides["avatar_max_size"], 10 * 1024 * 1024);
     assert_eq!(default_overrides["emoji_max_size"], 512 * 1024);
     assert_eq!(default_overrides["sticker_max_size"], 512 * 1024);
+    assert_eq!(
+        default_overrides["max_attachment_file_size"],
+        25 * 1024 * 1024
+    );
     assert_eq!(default_overrides["feature_animated_avatar"], 0);
     assert_eq!(default_overrides["feature_animated_banner"], 0);
     assert_eq!(default_overrides["feature_per_guild_profiles"], 0);
@@ -96,6 +102,7 @@ async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
             && r["filters"]["traits"] == serde_json::json!(["premium"])
             && r["overrides"]["max_message_length"] == 4000
             && r["overrides"]["max_guilds"] == 200
+            && r["overrides"]["max_attachment_file_size"] == 500 * 1024 * 1024
             && r["overrides"]["feature_animated_avatar"] == 1
             && r["overrides"]["feature_per_guild_profiles"] == 1
     }));
@@ -189,6 +196,7 @@ async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
     assert_eq!(min_defaults["avatar_max_size"], 0);
     assert_eq!(min_defaults["emoji_max_size"], 0);
     assert_eq!(min_defaults["sticker_max_size"], 0);
+    assert_eq!(min_defaults["max_attachment_file_size"], 0);
     assert_eq!(min_defaults["feature_animated_avatar"], 0);
     assert_eq!(min_defaults["feature_animated_banner"], 0);
     assert_eq!(min_defaults["feature_per_guild_profiles"], 0);
@@ -619,6 +627,213 @@ async fn media_routes_serve_transforms_etag_and_reject_traversal() {
         .await
         .unwrap();
     assert_eq!(login_res.status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn media_attachment_routes_stream_range_sanitize_and_transform() {
+    let tmp = std::env::temp_dir().join(format!("rigel_att_smoke_{}", uuid::Uuid::new_v4()));
+    let media_dir = tmp.to_string_lossy().into_owned();
+    media_service::ensure_media_dirs(&media_dir).unwrap();
+
+    let png_data_uri = png_128_base64();
+    let png_b64 = png_data_uri.strip_prefix("data:image/png;base64,").unwrap();
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(png_b64)
+        .unwrap();
+
+    let channel_id = "1489002177550843920";
+    let att_img = "1489002177550843921";
+    let att_html = "1489002177550843922";
+    let att_svg = "1489002177550843923";
+    let att_bin = "1489002177550843924";
+
+    for (att_id, bytes) in [
+        (att_img, png_bytes.clone()),
+        (att_html, b"<script>alert(1)</script>".to_vec()),
+        (
+            att_svg,
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>".to_vec(),
+        ),
+        (att_bin, b"0123456789abcdef".to_vec()),
+    ] {
+        media_service::write_media_file(
+            &media_dir,
+            &MediaStorageTarget::Attachment {
+                channel_id,
+                attachment_id: att_id,
+            },
+            Arc::<[u8]>::from(bytes),
+        )
+        .await
+        .unwrap();
+    }
+
+    let cfg = test_config_with_media_dir(vec!["*".to_string()], media_dir);
+    let (base, _) = spawn_test_server_with_config(cfg, test_settings(RegistrationMode::Open)).await;
+    let client = reqwest::Client::new();
+
+    // 1. Safe image streams inline with sandbox CSP and nosniff, supports ETag 304 and image resize
+    let img_url = format!("{base}/media/attachments/{channel_id}/{att_img}/hello%20world.png");
+    let img_res = client.get(&img_url).send().await.unwrap();
+    assert_eq!(img_res.status(), StatusCode::OK);
+    assert_eq!(
+        img_res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert_eq!(
+        img_res
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let csp = img_res
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(csp.contains("sandbox") && csp.contains("default-src 'none'"));
+    let disp = img_res
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(disp.starts_with("inline;"), "disp={disp}");
+    let etag = img_res
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        img_res.bytes().await.unwrap().as_ref(),
+        png_bytes.as_slice()
+    );
+
+    let not_mod = client
+        .get(&img_url)
+        .header("if-none-match", etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+
+    let thumb_res = client
+        .get(format!("{img_url}?width=64&format=webp"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(thumb_res.status(), StatusCode::OK);
+    assert_eq!(
+        thumb_res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/webp")
+    );
+
+    // 2. HTTP Range requests (206 Partial Content and 416 Range Not Satisfiable)
+    let bin_url = format!("{base}/media/attachments/{channel_id}/{att_bin}/data.bin");
+    let range_res = client
+        .get(&bin_url)
+        .header("range", "bytes=0-5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range_res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        range_res
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 0-5/16")
+    );
+    assert_eq!(range_res.bytes().await.unwrap().as_ref(), b"012345");
+
+    let bad_range_res = client
+        .get(&bin_url)
+        .header("range", "bytes=100-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_range_res.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // 3. Active web content (.html / .svg) forces attachment download + octet-stream + sandbox CSP
+    for (att_id, name) in [(att_html, "evil.html"), (att_svg, "icon.svg")] {
+        let res = client
+            .get(format!(
+                "{base}/media/attachments/{channel_id}/{att_id}/{name}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "name={name}");
+        assert_eq!(
+            res.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream"),
+            "name={name}"
+        );
+        let disp = res
+            .headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(disp.starts_with("attachment;"), "name={name} disp={disp}");
+        assert_eq!(
+            res.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+    }
+
+    // 4. Invalid snowflakes, missing attachments, and slash/traversal filenames return 404
+    for bad_path in [
+        format!("/media/attachments/not-a-snowflake/{att_img}/a.png"),
+        format!("/media/attachments/{channel_id}/not-a-snowflake/a.png"),
+        format!("/media/attachments/{channel_id}/999999999999999999/missing.png"),
+        format!("/media/attachments/{channel_id}/{att_img}/bad%2Fname.png"),
+        format!("/media/attachments/{channel_id}/{att_img}/.."),
+    ] {
+        let bad_res = client
+            .get(format!("{base}{bad_path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_res.status(), StatusCode::NOT_FOUND, "path={bad_path}");
+    }
+
+    // 5. Unauthenticated multipart POST /messages fails auth cleanly before touching disk
+    let boundary = "----rigeltestboundary";
+    let multipart_body = format!(
+        "--{boundary}\r\n\
+        Content-Disposition: form-data; name=\"payload_json\"\r\n\
+        Content-Type: application/json\r\n\r\n\
+        {{\"content\":\"unauth\"}}\r\n\
+        --{boundary}\r\n\
+        Content-Disposition: form-data; name=\"files[0]\"; filename=\"hello.txt\"\r\n\
+        Content-Type: text/plain\r\n\r\n\
+        hello\r\n\
+        --{boundary}--\r\n"
+    );
+    let unauth_res = client
+        .post(format!("{base}/api/channels/{channel_id}/messages"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(multipart_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_res.status(), StatusCode::UNAUTHORIZED);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

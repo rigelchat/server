@@ -1,3 +1,5 @@
+use std::io::SeekFrom;
+
 use axum::{
     Router,
     body::Body,
@@ -6,10 +8,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use futures_util::stream;
 use serde::Deserialize;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::AppState;
+use crate::constants::limits::MAX_ASSET_BODY_DUAL_BYTES;
 use crate::error::AppError;
+use crate::services::attachment_service;
 use crate::services::media_service::{
     self, MediaAssetKind, MediaImageFormat, MediaStorageTarget, MediaTransformOptions,
     is_valid_storage_hash, strip_animation_prefix,
@@ -34,6 +40,10 @@ pub fn router() -> Router<AppState> {
         )
         .route("/emojis/{asset}", get(get_emoji))
         .route("/stickers/{asset}", get(get_sticker))
+        .route(
+            "/attachments/{channel_id}/{attachment_id}/{filename}",
+            get(get_attachment),
+        )
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -396,6 +406,240 @@ async fn get_sticker(
     .await
 }
 
+fn validate_attachment_url_filename(raw: &str) -> Result<&str, AppError> {
+    if raw.is_empty()
+        || raw == "."
+        || raw == ".."
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains("..")
+        || raw.chars().any(char::is_control)
+    {
+        return Err(AppError::not_found());
+    }
+    Ok(raw)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedByteRange {
+    Bounds { start: u64, end_inclusive: u64 },
+    Unsatisfiable,
+}
+
+fn parse_http_range_header(raw: &str, total_len: u64) -> Option<ParsedByteRange> {
+    let spec = raw.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') || total_len == 0 {
+        return if total_len == 0 && spec.contains('-') {
+            Some(ParsedByteRange::Unsatisfiable)
+        } else {
+            None
+        };
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return Some(ParsedByteRange::Unsatisfiable);
+        }
+        let take = suffix.min(total_len);
+        return Some(ParsedByteRange::Bounds {
+            start: total_len - take,
+            end_inclusive: total_len - 1,
+        });
+    }
+    let start: u64 = start_s.parse().ok()?;
+    if start >= total_len {
+        return Some(ParsedByteRange::Unsatisfiable);
+    }
+    let end_inclusive = if end_s.is_empty() {
+        total_len - 1
+    } else {
+        let end: u64 = end_s.parse().ok()?;
+        if end < start {
+            return Some(ParsedByteRange::Unsatisfiable);
+        }
+        end.min(total_len - 1)
+    };
+    Some(ParsedByteRange::Bounds {
+        start,
+        end_inclusive,
+    })
+}
+
+async fn get_attachment(
+    State(state): State<AppState>,
+    Path((channel_id, attachment_id, filename)): Path<(String, String, String)>,
+    Query(query): Query<MediaQuery>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    validate_snowflake("channel_id", &channel_id).map_err(|_| AppError::not_found())?;
+    validate_snowflake("attachment_id", &attachment_id).map_err(|_| AppError::not_found())?;
+    let valid_filename = validate_attachment_url_filename(&filename)?;
+    query.reject_invalid_explicit_format()?;
+
+    let target = MediaStorageTarget::Attachment {
+        channel_id: &channel_id,
+        attachment_id: &attachment_id,
+    };
+    let path = media_service::storage_path(&state.config.media_dir, &target)?;
+    let meta = tokio::fs::metadata(&path).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            AppError::not_found()
+        } else {
+            AppError::internal(format!("Failed to stat attachment file: {err}"))
+        }
+    })?;
+    if !meta.is_file() {
+        return Err(AppError::not_found());
+    }
+    let total_len = meta.len();
+
+    let mut file = tokio::fs::File::open(&path).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            AppError::not_found()
+        } else {
+            AppError::internal(format!("Failed to open attachment file: {err}"))
+        }
+    })?;
+    let mut head = [0u8; 8192];
+    let head_len = file
+        .read(&mut head)
+        .await
+        .map_err(|err| AppError::internal(format!("Failed to read attachment header: {err}")))?;
+
+    let wants_transform = query.size.is_some()
+        || query.width.is_some()
+        || query.height.is_some()
+        || query.format.is_some()
+        || query.fmt.is_some();
+    if wants_transform
+        && total_len <= MAX_ASSET_BODY_DUAL_BYTES as u64
+        && media_service::sniff_image_format_bytes(&head[..head_len]).is_some()
+    {
+        let animated = MediaQuery::parse_bool(query.animated.as_deref()).unwrap_or(false);
+        return serve_asset(
+            &state,
+            MediaAssetKind::Attachment,
+            &target,
+            None,
+            animated,
+            &query,
+            &headers,
+        )
+        .await;
+    }
+
+    let (mime, force_download) =
+        attachment_service::detect_serve_mime_and_disposition(&head[..head_len], valid_filename);
+    let download_requested =
+        force_download || MediaQuery::parse_bool(query.download.as_deref()) == Some(true);
+    let etag = format!("\"{attachment_id}-{total_len}\"");
+
+    if headers.get(header::RANGE).is_none() && matches_if_none_match(&headers, &etag) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        let h = resp.headers_mut();
+        if let Ok(val) = HeaderValue::from_str(&etag) {
+            h.insert(header::ETAG, val);
+        }
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+        h.insert(
+            header::HeaderName::from_static("cross-origin-resource-policy"),
+            HeaderValue::from_static("cross-origin"),
+        );
+        return Ok(resp);
+    }
+
+    let range_parsed = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| parse_http_range_header(raw, total_len));
+
+    let (status, start_offset, byte_len) = match range_parsed {
+        Some(ParsedByteRange::Unsatisfiable) => {
+            let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                resp.headers_mut().insert(header::CONTENT_RANGE, val);
+            }
+            return Ok(resp);
+        }
+        Some(ParsedByteRange::Bounds {
+            start,
+            end_inclusive,
+        }) => (
+            StatusCode::PARTIAL_CONTENT,
+            start,
+            end_inclusive - start + 1,
+        ),
+        None => (StatusCode::OK, 0, total_len),
+    };
+
+    file.seek(SeekFrom::Start(start_offset))
+        .await
+        .map_err(|err| AppError::internal(format!("Failed to seek attachment file: {err}")))?;
+
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let body_stream = stream::unfold((file, byte_len), |(mut f, remaining)| async move {
+        if remaining == 0 {
+            return None;
+        }
+        let to_read = CHUNK_SIZE.min(remaining as usize);
+        let mut buf = vec![0u8; to_read];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                let next_rem = remaining.saturating_sub(n as u64);
+                Some((
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)),
+                    (f, next_rem),
+                ))
+            }
+            Err(err) => Some((Err(err), (f, 0))),
+        }
+    });
+
+    let mut resp = Response::new(Body::from_stream(body_stream));
+    *resp.status_mut() = status;
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    h.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("cross-origin"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&byte_len.to_string()) {
+        h.insert(header::CONTENT_LENGTH, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, val);
+    }
+    if status == StatusCode::PARTIAL_CONTENT {
+        let end_inclusive = start_offset + byte_len - 1;
+        if let Ok(val) =
+            HeaderValue::from_str(&format!("bytes {start_offset}-{end_inclusive}/{total_len}"))
+        {
+            h.insert(header::CONTENT_RANGE, val);
+        }
+    }
+    let disp = attachment_service::format_content_disposition(!download_requested, valid_filename);
+    if let Ok(val) = HeaderValue::from_str(&disp) {
+        h.insert(header::CONTENT_DISPOSITION, val);
+    }
+
+    Ok(resp)
+}
+
 async fn serve_asset(
     state: &AppState,
     kind: MediaAssetKind,
@@ -511,5 +755,38 @@ mod tests {
         assert!(parse_snowflake_asset("emoji_id", "..").is_err());
         assert!(parse_snowflake_asset("sticker_id", "abc.gif").is_err());
         assert!(parse_snowflake_asset("emoji_id", "12345.svg").is_err());
+
+        assert_eq!(
+            validate_attachment_url_filename("photo.png").unwrap(),
+            "photo.png"
+        );
+        assert!(validate_attachment_url_filename("..").is_err());
+        assert!(validate_attachment_url_filename("a/b").is_err());
+
+        assert_eq!(
+            parse_http_range_header("bytes=0-9", 100),
+            Some(ParsedByteRange::Bounds {
+                start: 0,
+                end_inclusive: 9
+            })
+        );
+        assert_eq!(
+            parse_http_range_header("bytes=-10", 100),
+            Some(ParsedByteRange::Bounds {
+                start: 90,
+                end_inclusive: 99
+            })
+        );
+        assert_eq!(
+            parse_http_range_header("bytes=50-", 100),
+            Some(ParsedByteRange::Bounds {
+                start: 50,
+                end_inclusive: 99
+            })
+        );
+        assert_eq!(
+            parse_http_range_header("bytes=200-300", 100),
+            Some(ParsedByteRange::Unsatisfiable)
+        );
     }
 }

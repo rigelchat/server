@@ -3,7 +3,12 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::constants::guild::{DISCOVERY_AUTO_APPROVE, DISCOVERY_ENABLED};
-use crate::constants::limits::DISCOVERY_MIN_MEMBER_COUNT;
+use crate::constants::limits::{
+    DEFAULT_ATTACHMENT_MAX_SIZE_MIB, DEFAULT_ATTACHMENT_PREMIUM_MAX_SIZE_MIB,
+    DEFAULT_ATTACHMENT_RETENTION_DAYS, DEFAULT_MEDIA_MAX_STORAGE_MIB,
+    DEFAULT_MEDIA_MIN_FREE_DISK_MIB, DISCOVERY_MIN_MEMBER_COUNT, MAX_ATTACHMENT_RETENTION_DAYS,
+    MAX_ATTACHMENT_SIZE_CONFIG_MIB, MAX_MEDIA_MAX_STORAGE_MIB, MAX_MEDIA_MIN_FREE_DISK_MIB,
+};
 
 pub const MAX_RUNTIME_DISCOVERY_MIN_MEMBERS: u64 = 1_000_000;
 
@@ -144,13 +149,46 @@ pub struct RuntimeCommunitySettings {
 #[serde(default)]
 pub struct RuntimeMediaSettings {
     pub uploads_enabled: bool,
+    pub max_storage_mib: u64,
+    pub min_free_disk_mib: u64,
+    pub attachment_max_size_mib: u64,
+    pub attachment_premium_max_size_mib: u64,
+    pub attachment_retention_days: u64,
 }
 
 impl Default for RuntimeMediaSettings {
     fn default() -> Self {
         Self {
             uploads_enabled: true,
+            max_storage_mib: DEFAULT_MEDIA_MAX_STORAGE_MIB,
+            min_free_disk_mib: DEFAULT_MEDIA_MIN_FREE_DISK_MIB,
+            attachment_max_size_mib: DEFAULT_ATTACHMENT_MAX_SIZE_MIB,
+            attachment_premium_max_size_mib: DEFAULT_ATTACHMENT_PREMIUM_MAX_SIZE_MIB,
+            attachment_retention_days: DEFAULT_ATTACHMENT_RETENTION_DAYS,
         }
+    }
+}
+
+impl RuntimeMediaSettings {
+    pub fn max_storage_bytes(&self) -> Option<u64> {
+        (self.max_storage_mib > 0).then(|| self.max_storage_mib.saturating_mul(1024 * 1024))
+    }
+
+    pub fn min_free_disk_bytes(&self) -> u64 {
+        self.min_free_disk_mib.saturating_mul(1024 * 1024)
+    }
+
+    pub fn attachment_max_size_bytes(&self) -> u64 {
+        self.attachment_max_size_mib
+            .clamp(1, MAX_ATTACHMENT_SIZE_CONFIG_MIB)
+            .saturating_mul(1024 * 1024)
+    }
+
+    pub fn attachment_premium_max_size_bytes(&self) -> u64 {
+        self.attachment_premium_max_size_mib
+            .max(self.attachment_max_size_mib)
+            .clamp(1, MAX_ATTACHMENT_SIZE_CONFIG_MIB)
+            .saturating_mul(1024 * 1024)
     }
 }
 
@@ -206,6 +244,25 @@ impl RuntimeSettings {
             .discovery
             .min_member_count
             .min(MAX_RUNTIME_DISCOVERY_MIN_MEMBERS);
+
+        self.media.max_storage_mib = self.media.max_storage_mib.min(MAX_MEDIA_MAX_STORAGE_MIB);
+        self.media.min_free_disk_mib = self
+            .media
+            .min_free_disk_mib
+            .min(MAX_MEDIA_MIN_FREE_DISK_MIB);
+        self.media.attachment_max_size_mib = self
+            .media
+            .attachment_max_size_mib
+            .clamp(1, MAX_ATTACHMENT_SIZE_CONFIG_MIB);
+        self.media.attachment_premium_max_size_mib = self
+            .media
+            .attachment_premium_max_size_mib
+            .max(self.media.attachment_max_size_mib)
+            .clamp(1, MAX_ATTACHMENT_SIZE_CONFIG_MIB);
+        self.media.attachment_retention_days = self
+            .media
+            .attachment_retention_days
+            .min(MAX_ATTACHMENT_RETENTION_DAYS);
 
         let name: String = self.branding.name.trim().chars().take(100).collect();
         self.branding.name = if name.is_empty() {
@@ -287,6 +344,26 @@ impl RuntimeSettings {
                 "media.uploads_enabled",
                 Some(self.media.uploads_enabled.to_string()),
             ),
+            (
+                "media.max_storage_mib",
+                Some(self.media.max_storage_mib.to_string()),
+            ),
+            (
+                "media.min_free_disk_mib",
+                Some(self.media.min_free_disk_mib.to_string()),
+            ),
+            (
+                "media.attachment_max_size_mib",
+                Some(self.media.attachment_max_size_mib.to_string()),
+            ),
+            (
+                "media.attachment_premium_max_size_mib",
+                Some(self.media.attachment_premium_max_size_mib.to_string()),
+            ),
+            (
+                "media.attachment_retention_days",
+                Some(self.media.attachment_retention_days.to_string()),
+            ),
             ("branding.name", Some(self.branding.name.clone())),
             ("branding.description", self.branding.description.clone()),
             ("branding.image", self.branding.image.clone()),
@@ -359,6 +436,31 @@ impl RuntimeSettings {
                 "media.uploads_enabled" => {
                     if let Some(b) = val.and_then(parse_bool_str) {
                         s.media.uploads_enabled = b;
+                    }
+                }
+                "media.max_storage_mib" => {
+                    if let Some(n) = val.and_then(|v| v.parse::<u64>().ok()) {
+                        s.media.max_storage_mib = n;
+                    }
+                }
+                "media.min_free_disk_mib" => {
+                    if let Some(n) = val.and_then(|v| v.parse::<u64>().ok()) {
+                        s.media.min_free_disk_mib = n;
+                    }
+                }
+                "media.attachment_max_size_mib" => {
+                    if let Some(n) = val.and_then(|v| v.parse::<u64>().ok()) {
+                        s.media.attachment_max_size_mib = n;
+                    }
+                }
+                "media.attachment_premium_max_size_mib" => {
+                    if let Some(n) = val.and_then(|v| v.parse::<u64>().ok()) {
+                        s.media.attachment_premium_max_size_mib = n;
+                    }
+                }
+                "media.attachment_retention_days" => {
+                    if let Some(n) = val.and_then(|v| v.parse::<u64>().ok()) {
+                        s.media.attachment_retention_days = n;
                     }
                 }
                 "branding.name" => {
@@ -487,6 +589,11 @@ mod tests {
         orig.community.guild_creation_policy = GuildCreationPolicy::Everyone;
         orig.community.premium_everyone = true;
         orig.media.uploads_enabled = false;
+        orig.media.max_storage_mib = 10_240;
+        orig.media.min_free_disk_mib = 1_024;
+        orig.media.attachment_max_size_mib = 50;
+        orig.media.attachment_premium_max_size_mib = 250;
+        orig.media.attachment_retention_days = 90;
         orig.branding.name = "Test Instance".to_string();
         orig.branding.description = Some("Hello".to_string());
         orig.branding.color = Some("#112233".to_string());

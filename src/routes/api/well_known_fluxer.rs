@@ -9,8 +9,8 @@ use crate::constants::guild::{
     FEATURE_VERY_LARGE_GUILD,
 };
 use crate::constants::limits::{
-    AVATAR_MAX_BYTES, EMOJI_MAX_BYTES, MAX_ATTACHMENT_SIZE_BYTES,
-    MAX_ATTACHMENT_SIZE_PREMIUM_BYTES, MAX_BIO_LENGTH, MAX_CHANNELS_PER_GUILD, MAX_GUILD_EMOJIS,
+    AVATAR_MAX_BYTES, DEFAULT_ATTACHMENT_MAX_SIZE_MIB, DEFAULT_ATTACHMENT_PREMIUM_MAX_SIZE_MIB,
+    EMOJI_MAX_BYTES, MAX_BIO_LENGTH, MAX_CHANNELS_PER_GUILD, MAX_GUILD_EMOJIS,
     MAX_GUILD_EMOJIS_ANIMATED, MAX_GUILD_EMOJIS_ANIMATED_MORE, MAX_GUILD_EMOJIS_STATIC,
     MAX_GUILD_EMOJIS_STATIC_MORE, MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED,
     MAX_GUILD_MEMBERS_VERY_LARGE_GUILD, MAX_GUILD_STICKERS, MAX_GUILDS_PER_USER,
@@ -19,7 +19,9 @@ use crate::constants::limits::{
 };
 use crate::models::rest::well_known::fluxer;
 use crate::services::entitlement_service::{DEFAULT_PREMIUM_PRODUCT_NAME, TRAIT_PREMIUM};
-use crate::settings::{GuildCreationPolicy, LoginMode, RegistrationMode, TagStyle};
+use crate::settings::{
+    GuildCreationPolicy, LoginMode, RegistrationMode, RuntimeMediaSettings, TagStyle,
+};
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/", get(get_config))
@@ -52,7 +54,7 @@ async fn get_config(State(state): State<AppState>) -> Json<fluxer::InstanceRespo
     let limits = build_limits(
         settings.community.premium_everyone,
         settings.auth.tag_style,
-        settings.media.uploads_enabled,
+        &settings.media,
     );
 
     Json(fluxer::InstanceResponse {
@@ -191,8 +193,9 @@ async fn get_config(State(state): State<AppState>) -> Json<fluxer::InstanceRespo
 pub fn build_limits(
     premium_everyone: bool,
     tag_style: TagStyle,
-    media_uploads_enabled: bool,
+    media: &RuntimeMediaSettings,
 ) -> fluxer::Limits {
+    let media_uploads_enabled = media.uploads_enabled;
     let custom_disc_allowed = i64::from(tag_style == TagStyle::Random);
     let avatar_max = if media_uploads_enabled {
         AVATAR_MAX_BYTES as i64
@@ -209,11 +212,28 @@ pub fn build_limits(
     } else {
         0
     };
-    let tag_suffix = tag_style.as_str();
-    let media_suffix = if media_uploads_enabled {
-        "media"
+    let attachment_default_max = if media_uploads_enabled {
+        media.attachment_max_size_bytes() as i64
     } else {
-        "nomedia"
+        0
+    };
+    let attachment_premium_max = if media_uploads_enabled {
+        media.attachment_premium_max_size_bytes() as i64
+    } else {
+        0
+    };
+    let tag_suffix = tag_style.as_str();
+    let media_suffix = if !media_uploads_enabled {
+        "nomedia".to_string()
+    } else if media.attachment_max_size_mib == DEFAULT_ATTACHMENT_MAX_SIZE_MIB
+        && media.attachment_premium_max_size_mib == DEFAULT_ATTACHMENT_PREMIUM_MAX_SIZE_MIB
+    {
+        "media".to_string()
+    } else {
+        format!(
+            "media_{}_{}",
+            media.attachment_max_size_mib, media.attachment_premium_max_size_mib
+        )
     };
 
     let mut default_overrides = BTreeMap::new();
@@ -250,7 +270,7 @@ pub fn build_limits(
         default_overrides.insert("max_guilds".to_string(), MAX_GUILDS_PREMIUM);
         default_overrides.insert(
             "max_attachment_file_size".to_string(),
-            MAX_ATTACHMENT_SIZE_PREMIUM_BYTES as i64,
+            attachment_premium_max,
         );
         default_overrides.insert(
             "feature_animated_avatar".to_string(),
@@ -298,7 +318,7 @@ pub fn build_limits(
     default_overrides.insert("max_guilds".to_string(), MAX_GUILDS_PER_USER);
     default_overrides.insert(
         "max_attachment_file_size".to_string(),
-        MAX_ATTACHMENT_SIZE_BYTES as i64,
+        attachment_default_max,
     );
     default_overrides.insert("feature_animated_avatar".to_string(), 0);
     default_overrides.insert("feature_animated_banner".to_string(), 0);
@@ -344,7 +364,7 @@ pub fn build_limits(
     premium_overrides.insert("max_guilds".to_string(), MAX_GUILDS_PREMIUM);
     premium_overrides.insert(
         "max_attachment_file_size".to_string(),
-        MAX_ATTACHMENT_SIZE_PREMIUM_BYTES as i64,
+        attachment_premium_max,
     );
     premium_overrides.insert(
         "feature_animated_avatar".to_string(),
@@ -464,7 +484,8 @@ mod tests {
 
     #[test]
     fn well_known_limits_switch_between_targeted_and_global() {
-        let targeted = build_limits(false, TagStyle::None, true);
+        let default_media = RuntimeMediaSettings::default();
+        let targeted = build_limits(false, TagStyle::None, &default_media);
         assert_eq!(targeted.trait_definitions, vec!["premium"]);
         assert_eq!(targeted.rules[0].id, "default");
         assert_eq!(targeted.rules[0].overrides["feature_animated_avatar"], 0);
@@ -505,7 +526,7 @@ mod tests {
         assert!(targeted.rules.iter().any(|r| r.id == "unlimited_stickers"
             && r.overrides["max_guild_stickers"] == MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED));
 
-        let random_tags = build_limits(false, TagStyle::Random, true);
+        let random_tags = build_limits(false, TagStyle::Random, &default_media);
         assert_eq!(
             random_tags.rules[0].overrides["feature_custom_discriminator"],
             0
@@ -515,7 +536,7 @@ mod tests {
             1
         );
 
-        let global = build_limits(true, TagStyle::Random, true);
+        let global = build_limits(true, TagStyle::Random, &default_media);
         assert!(global.trait_definitions.is_empty());
         assert_eq!(global.rules[0].overrides["feature_animated_avatar"], 1);
         assert_eq!(global.rules[0].overrides["feature_animated_banner"], 1);
@@ -532,10 +553,15 @@ mod tests {
             MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED
         );
 
-        let minimal = build_limits(true, TagStyle::None, false);
+        let nomedia = RuntimeMediaSettings {
+            uploads_enabled: false,
+            ..Default::default()
+        };
+        let minimal = build_limits(true, TagStyle::None, &nomedia);
         assert_eq!(minimal.rules[0].overrides["avatar_max_size"], 0);
         assert_eq!(minimal.rules[0].overrides["emoji_max_size"], 0);
         assert_eq!(minimal.rules[0].overrides["sticker_max_size"], 0);
+        assert_eq!(minimal.rules[0].overrides["max_attachment_file_size"], 0);
         assert_eq!(minimal.rules[0].overrides["feature_animated_avatar"], 0);
         assert_eq!(minimal.rules[0].overrides["feature_animated_banner"], 0);
         assert_eq!(minimal.rules[0].overrides["feature_per_guild_profiles"], 0);
@@ -544,5 +570,21 @@ mod tests {
         assert_eq!(minimal.rules[0].overrides["max_guild_emojis_animated"], 0);
         assert_eq!(minimal.rules[0].overrides["max_guild_stickers"], 0);
         assert_eq!(minimal.rules[0].overrides["max_guild_stickers_more"], 0);
+
+        let custom_media = RuntimeMediaSettings {
+            attachment_max_size_mib: 100,
+            attachment_premium_max_size_mib: 1024,
+            ..Default::default()
+        };
+        let custom = build_limits(false, TagStyle::None, &custom_media);
+        assert_eq!(custom.defaults_hash, "targeted_none_media_100_1024");
+        assert_eq!(
+            custom.rules[0].overrides["max_attachment_file_size"],
+            100 * 1024 * 1024
+        );
+        assert_eq!(
+            custom.rules[1].overrides["max_attachment_file_size"],
+            1024 * 1024 * 1024
+        );
     }
 }

@@ -157,6 +157,11 @@ async fn internal_metrics_endpoint_enforces_hmac_token_and_tracks_http_counts() 
     let body: Value = serde_json::from_slice(&ok.bytes().await.unwrap()).unwrap();
     assert!(body["http_requests_total"].as_u64().is_some_and(|n| n >= 1));
     assert_eq!(body["ws_sessions"], 0);
+    assert_eq!(body["media_used_bytes"], 0);
+    assert_eq!(body["media_used_files"], 0);
+    assert!(body["media_quota_bytes"].is_null());
+    assert!(body["disk_total_bytes"].is_null());
+    assert_eq!(body["media_min_free_bytes"], 512 * 1024 * 1024);
 }
 
 #[tokio::test]
@@ -191,11 +196,21 @@ async fn internal_admin_sync_endpoint_enforces_hmac_token() {
     let valid_token = admin_sync_token("test_secret_with_at_least_32_characters_for_hmac").unwrap();
     let ok = client
         .post(format!("{base}{INTERNAL_ADMIN_SYNC_PATH}"))
-        .header(INTERNAL_ADMIN_HEADER, valid_token)
+        .header(INTERNAL_ADMIN_HEADER, &valid_token)
         .header("content-type", "application/json")
         .body(payload)
         .send()
         .await
         .unwrap();
     assert_eq!(ok.status(), StatusCode::NO_CONTENT);
+
+    let storage_sync = client
+        .post(format!("{base}{INTERNAL_ADMIN_SYNC_PATH}"))
+        .header(INTERNAL_ADMIN_HEADER, valid_token)
+        .header("content-type", "application/json")
+        .body(r#"{"op":"refresh_storage_stats"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(storage_sync.status(), StatusCode::NO_CONTENT);
 }
