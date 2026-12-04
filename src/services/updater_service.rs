@@ -15,6 +15,8 @@ const GITHUB_REPO: &str = "rigelchat/server";
 const BIN_NAME: &str = "rigel-server";
 const MAX_UPDATE_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: usize = 4096;
+const MAX_API_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const GITHUB_RELEASES_PER_PAGE: usize = 100;
 
 #[derive(Debug, Clone)]
 pub struct ReleaseAssetInfo {
@@ -42,14 +44,14 @@ pub struct UpdateCheckResult {
     pub update_available: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct GithubAsset {
     name: String,
     browser_download_url: String,
     size: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct GithubRelease {
     tag_name: String,
     html_url: String,
@@ -174,19 +176,23 @@ fn compare_pre(a: &str, b: &str) -> Ordering {
     }
 }
 
-pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
-    let va = parse_semver(a)?;
-    let vb = parse_semver(b)?;
+fn compare_semver(va: &SemVer, vb: &SemVer) -> Ordering {
     let core = (va.major, va.minor, va.patch).cmp(&(vb.major, vb.minor, vb.patch));
     if core != Ordering::Equal {
-        return Some(core);
+        return core;
     }
-    Some(match (&va.pre, &vb.pre) {
+    match (&va.pre, &vb.pre) {
         (None, None) => Ordering::Equal,
         (None, Some(_)) => Ordering::Greater,
         (Some(_), None) => Ordering::Less,
         (Some(pa), Some(pb)) => compare_pre(pa, pb),
-    })
+    }
+}
+
+pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
+    let va = parse_semver(a)?;
+    let vb = parse_semver(b)?;
+    Some(compare_semver(&va, &vb))
 }
 
 fn is_allowed_github_host(host: &str) -> bool {
@@ -306,33 +312,65 @@ pub async fn check_for_updates(include_prerelease: bool) -> Result<UpdateCheckRe
     })
 }
 
+fn is_prerelease_release(release: &GithubRelease) -> bool {
+    release.prerelease || parse_semver(&release.tag_name).is_some_and(|v| v.pre.is_some())
+}
+
+fn compare_github_releases(a: &GithubRelease, b: &GithubRelease) -> Ordering {
+    // GitHub's /releases list is not strictly SemVer-ordered (e.g. alpha.9 can precede alpha.10),
+    // so rank valid SemVer tags explicitly and fall back to published_at for ties or non-SemVer tags.
+    let ver_ord = match (parse_semver(&a.tag_name), parse_semver(&b.tag_name)) {
+        (Some(va), Some(vb)) => compare_semver(&va, &vb),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => Ordering::Equal,
+    };
+    if ver_ord != Ordering::Equal {
+        return ver_ord;
+    }
+    a.published_at.cmp(&b.published_at)
+}
+
+fn select_latest_release(
+    releases: Vec<GithubRelease>,
+    include_prerelease: bool,
+) -> Result<GithubRelease, String> {
+    let mut saw_prerelease = false;
+    let mut best: Option<GithubRelease> = None;
+
+    for release in releases {
+        if release.draft {
+            continue;
+        }
+        if !include_prerelease && is_prerelease_release(&release) {
+            saw_prerelease = true;
+            continue;
+        }
+        let is_newer = match &best {
+            None => true,
+            Some(current) => compare_github_releases(&release, current) == Ordering::Greater,
+        };
+        if is_newer {
+            best = Some(release);
+        }
+    }
+
+    best.ok_or_else(|| {
+        if !include_prerelease && saw_prerelease {
+            "No stable GitHub releases found (pre-releases exist; pass --prerelease or toggle Pre-releases to include them).".to_string()
+        } else {
+            "No published GitHub releases found.".to_string()
+        }
+    })
+}
+
 async fn fetch_github_release(
     client: &reqwest::Client,
     include_prerelease: bool,
 ) -> Result<GithubRelease, String> {
-    if !include_prerelease {
-        let latest_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
-        let resp = client
-            .get(&latest_url)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await
-            .map_err(|e| format!("Failed to reach GitHub Releases API: {e}"))?;
-
-        if resp.status().is_success() {
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("Failed to read GitHub response: {e}"))?;
-            return serde_json::from_slice::<GithubRelease>(&bytes)
-                .map_err(|e| format!("Failed to parse GitHub release JSON: {e}"));
-        }
-        if resp.status() != reqwest::StatusCode::NOT_FOUND {
-            return Err(format!("GitHub API returned status {}", resp.status()));
-        }
-    }
-
-    let list_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=10");
+    let list_url = format!(
+        "https://api.github.com/repos/{GITHUB_REPO}/releases?per_page={GITHUB_RELEASES_PER_PAGE}"
+    );
     let resp = client
         .get(&list_url)
         .header("Accept", "application/vnd.github+json")
@@ -342,17 +380,39 @@ async fn fetch_github_release(
         .error_for_status()
         .map_err(|e| format!("GitHub Releases API error: {e}"))?;
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to read GitHub response: {e}"))?;
+    let bytes = read_bounded_body(resp, MAX_API_RESPONSE_BYTES, "GitHub releases response").await?;
     let releases: Vec<GithubRelease> = serde_json::from_slice(&bytes)
         .map_err(|e| format!("Failed to parse GitHub releases JSON: {e}"))?;
+    let fetched_count = releases.len();
 
-    releases
-        .into_iter()
-        .find(|r| !r.draft && (include_prerelease || !r.prerelease))
-        .ok_or_else(|| "No published GitHub releases found.".to_string())
+    match select_latest_release(releases, include_prerelease) {
+        Ok(best) => Ok(best),
+        Err(err) if !include_prerelease && fetched_count == GITHUB_RELEASES_PER_PAGE => {
+            // If >100 pre-releases exist above the newest stable release, consult /releases/latest.
+            let latest_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+            let resp = client
+                .get(&latest_url)
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await
+                .map_err(|e| format!("Failed to reach GitHub Releases API: {e}"))?;
+
+            if resp.status().is_success() {
+                let bytes =
+                    read_bounded_body(resp, MAX_API_RESPONSE_BYTES, "GitHub release response")
+                        .await?;
+                let release = serde_json::from_slice::<GithubRelease>(&bytes)
+                    .map_err(|e| format!("Failed to parse GitHub release JSON: {e}"))?;
+                if !release.draft && !is_prerelease_release(&release) {
+                    return Ok(release);
+                }
+            } else if resp.status() != reqwest::StatusCode::NOT_FOUND {
+                return Err(format!("GitHub API returned status {}", resp.status()));
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -534,7 +594,75 @@ mod tests {
             compare_versions("0.2.0-rc.2", "v0.2.0-rc.10"),
             Some(Ordering::Less)
         );
+        assert_eq!(
+            compare_versions("0.1.0-alpha.9", "v0.1.0-alpha.10"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_versions("0.1.0-alpha.10+1.ga8e90fa", "v0.1.0-alpha.10"),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_versions("0.1.0-alpha.10+1.ga8e90fa", "v0.1.0-alpha.11"),
+            Some(Ordering::Less)
+        );
         assert_eq!(compare_versions("invalid", "0.1.0"), None);
+    }
+
+    fn make_release(
+        tag_name: &str,
+        draft: bool,
+        prerelease: bool,
+        published_at: Option<&str>,
+    ) -> GithubRelease {
+        GithubRelease {
+            tag_name: tag_name.to_string(),
+            html_url: format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag_name}"),
+            published_at: published_at.map(str::to_string),
+            draft,
+            prerelease,
+            body: None,
+            assets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn selects_highest_semver_release_regardless_of_api_order() {
+        // Reproduce GitHub API returning v0.1.0-alpha.9 before v0.1.0-alpha.10.
+        let releases = vec![
+            make_release("v0.1.0-alpha.9", false, true, Some("2026-12-04T10:31:11Z")),
+            make_release("v0.1.0-alpha.10", false, true, Some("2026-12-04T12:04:45Z")),
+            make_release("v0.1.0-alpha.8", false, true, Some("2026-12-03T22:08:41Z")),
+        ];
+
+        let selected = select_latest_release(releases, true).unwrap();
+        assert_eq!(selected.tag_name, "v0.1.0-alpha.10");
+    }
+
+    #[test]
+    fn filters_drafts_and_prereleases_appropriately() {
+        let releases = vec![
+            make_release("v0.2.0", true, false, Some("2026-12-05T00:00:00Z")),
+            make_release("v0.2.0-alpha.1", false, true, Some("2026-12-04T15:00:00Z")),
+            make_release("v0.1.0", false, false, Some("2026-12-04T14:00:00Z")),
+            make_release("v0.1.0-alpha.10", false, true, Some("2026-12-04T12:00:00Z")),
+        ];
+
+        let stable = select_latest_release(releases.clone(), false).unwrap();
+        assert_eq!(stable.tag_name, "v0.1.0");
+
+        let pre = select_latest_release(releases, true).unwrap();
+        assert_eq!(pre.tag_name, "v0.2.0-alpha.1");
+
+        // Only pre-releases available when stable-only is requested.
+        let only_pre = vec![make_release(
+            "v0.1.0-alpha.10",
+            false,
+            false, // Even if GitHub flag was unset, SemVer pre-release tag is skipped.
+            Some("2026-12-04T12:00:00Z"),
+        )];
+        let err = select_latest_release(only_pre, false).unwrap_err();
+        assert!(err.contains("pre-releases exist"));
     }
 
     #[test]

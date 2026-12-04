@@ -2706,7 +2706,7 @@ dependencies = [
 
 [[package]]
 name = "rigel-server"
-version = "0.1.0"
+version = "0.1.0-alpha.10"
 dependencies = [
  "argon2",
  "axum",
