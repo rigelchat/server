@@ -1,6 +1,9 @@
 use sqlx::mysql::MySqlPool;
 
-use super::helpers::{drop_index_if_exists, ensure_index};
+use super::helpers::{
+    column_charset_and_collation, drop_index_if_exists, ensure_column, ensure_index,
+    validate_sql_identifier,
+};
 use super::{Migration, MigrationFuture};
 
 fn apply_initial_schema(pool: &MySqlPool) -> MigrationFuture<'_> {
@@ -52,6 +55,144 @@ fn apply_username_discriminator_unique(pool: &MySqlPool) -> MigrationFuture<'_> 
     })
 }
 
+const V2_GUILD_STICKERS_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS guild_stickers (
+    id VARCHAR(20) NOT NULL PRIMARY KEY,
+    id_num BIGINT UNSIGNED GENERATED ALWAYS AS (CAST(id AS UNSIGNED)) VIRTUAL,
+    guild_id VARCHAR(20) NOT NULL,
+    name VARCHAR(32) NOT NULL,
+    description VARCHAR(500) NOT NULL DEFAULT '',
+    tags_json TEXT DEFAULT NULL,
+    animated BOOLEAN NOT NULL DEFAULT FALSE,
+    creator_id VARCHAR(20) DEFAULT NULL,
+    created_at BIGINT UNSIGNED NOT NULL,
+    INDEX idx_guild_stickers_guild_idnum (guild_id, id_num),
+    FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE CASCADE,
+    FOREIGN KEY (creator_id) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"#;
+
+const V2_MESSAGE_STICKERS_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS message_stickers (
+    message_id VARCHAR(20) NOT NULL,
+    sticker_id VARCHAR(20) NOT NULL,
+    position TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    name VARCHAR(32) NOT NULL,
+    description VARCHAR(500) NOT NULL DEFAULT '',
+    tags_json TEXT DEFAULT NULL,
+    animated BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (message_id, sticker_id),
+    INDEX idx_message_stickers_sticker (sticker_id),
+    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"#;
+
+const V2_CHECKSUM_INPUTS: &[&str] = &[
+    "ALTER TABLE guilds ADD COLUMN splash VARCHAR(255) DEFAULT NULL AFTER banner_height",
+    "ALTER TABLE guilds ADD COLUMN splash_width INT UNSIGNED DEFAULT NULL AFTER splash",
+    "ALTER TABLE guilds ADD COLUMN splash_height INT UNSIGNED DEFAULT NULL AFTER splash_width",
+    "ALTER TABLE guilds ADD COLUMN splash_card_alignment TINYINT UNSIGNED NOT NULL DEFAULT 0 AFTER splash_height",
+    "ALTER TABLE guilds ADD COLUMN embed_splash VARCHAR(255) DEFAULT NULL AFTER splash_card_alignment",
+    "ALTER TABLE guilds ADD COLUMN embed_splash_width INT UNSIGNED DEFAULT NULL AFTER embed_splash",
+    "ALTER TABLE guilds ADD COLUMN embed_splash_height INT UNSIGNED DEFAULT NULL AFTER embed_splash_width",
+    "ALTER TABLE guild_members ADD COLUMN avatar VARCHAR(255) DEFAULT NULL AFTER nick",
+    "ALTER TABLE guild_members ADD COLUMN banner VARCHAR(255) DEFAULT NULL AFTER avatar",
+    "ALTER TABLE guild_members ADD COLUMN accent_color INT UNSIGNED DEFAULT NULL AFTER banner",
+    V2_GUILD_STICKERS_DDL,
+    V2_MESSAGE_STICKERS_DDL,
+];
+
+fn build_v2_sticker_tables_ddl(
+    (guilds_cs, guilds_coll): (&str, &str),
+    (users_cs, users_coll): (&str, &str),
+    (messages_cs, messages_coll): (&str, &str),
+) -> Result<(String, String), sqlx::Error> {
+    let guilds_cs = validate_sql_identifier(guilds_cs)?;
+    let guilds_coll = validate_sql_identifier(guilds_coll)?;
+    let users_cs = validate_sql_identifier(users_cs)?;
+    let users_coll = validate_sql_identifier(users_coll)?;
+    let messages_cs = validate_sql_identifier(messages_cs)?;
+    let messages_coll = validate_sql_identifier(messages_coll)?;
+
+    // Match parent PK charset/collation so upgraded DBs (e.g. utf8mb4_0900_ai_ci) and fresh v0 DBs
+    // (utf8mb4_unicode_ci) satisfy MySQL 8 foreign-key compatibility (Error 3780).
+    let guild_stickers_ddl = format!(
+        r#"
+CREATE TABLE IF NOT EXISTS guild_stickers (
+    id VARCHAR(20) NOT NULL PRIMARY KEY,
+    id_num BIGINT UNSIGNED GENERATED ALWAYS AS (CAST(id AS UNSIGNED)) VIRTUAL,
+    guild_id VARCHAR(20) CHARACTER SET {guilds_cs} COLLATE {guilds_coll} NOT NULL,
+    name VARCHAR(32) NOT NULL,
+    description VARCHAR(500) NOT NULL DEFAULT '',
+    tags_json TEXT DEFAULT NULL,
+    animated BOOLEAN NOT NULL DEFAULT FALSE,
+    creator_id VARCHAR(20) CHARACTER SET {users_cs} COLLATE {users_coll} DEFAULT NULL,
+    created_at BIGINT UNSIGNED NOT NULL,
+    INDEX idx_guild_stickers_guild_idnum (guild_id, id_num),
+    FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE CASCADE,
+    FOREIGN KEY (creator_id) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET={guilds_cs} COLLATE={guilds_coll}
+"#
+    );
+
+    let message_stickers_ddl = format!(
+        r#"
+CREATE TABLE IF NOT EXISTS message_stickers (
+    message_id VARCHAR(20) CHARACTER SET {messages_cs} COLLATE {messages_coll} NOT NULL,
+    sticker_id VARCHAR(20) CHARACTER SET {guilds_cs} COLLATE {guilds_coll} NOT NULL,
+    position TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    name VARCHAR(32) NOT NULL,
+    description VARCHAR(500) NOT NULL DEFAULT '',
+    tags_json TEXT DEFAULT NULL,
+    animated BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (message_id, sticker_id),
+    INDEX idx_message_stickers_sticker (sticker_id),
+    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET={messages_cs} COLLATE={messages_coll}
+"#
+    );
+
+    Ok((guild_stickers_ddl, message_stickers_ddl))
+}
+
+fn apply_media_stickers_splashes_member_profiles(pool: &MySqlPool) -> MigrationFuture<'_> {
+    Box::pin(async move {
+        for (column, ddl) in [
+            ("splash", V2_CHECKSUM_INPUTS[0]),
+            ("splash_width", V2_CHECKSUM_INPUTS[1]),
+            ("splash_height", V2_CHECKSUM_INPUTS[2]),
+            ("splash_card_alignment", V2_CHECKSUM_INPUTS[3]),
+            ("embed_splash", V2_CHECKSUM_INPUTS[4]),
+            ("embed_splash_width", V2_CHECKSUM_INPUTS[5]),
+            ("embed_splash_height", V2_CHECKSUM_INPUTS[6]),
+        ] {
+            ensure_column(pool, "guilds", column, ddl).await?;
+        }
+
+        for (column, ddl) in [
+            ("avatar", V2_CHECKSUM_INPUTS[7]),
+            ("banner", V2_CHECKSUM_INPUTS[8]),
+            ("accent_color", V2_CHECKSUM_INPUTS[9]),
+        ] {
+            ensure_column(pool, "guild_members", column, ddl).await?;
+        }
+
+        let guilds_coll = column_charset_and_collation(pool, "guilds", "id").await?;
+        let users_coll = column_charset_and_collation(pool, "users", "id").await?;
+        let messages_coll = column_charset_and_collation(pool, "messages", "id").await?;
+        let (guild_stickers_ddl, message_stickers_ddl) = build_v2_sticker_tables_ddl(
+            (&guilds_coll.0, &guilds_coll.1),
+            (&users_coll.0, &users_coll.1),
+            (&messages_coll.0, &messages_coll.1),
+        )?;
+
+        sqlx::query(&guild_stickers_ddl).execute(pool).await?;
+        sqlx::query(&message_stickers_ddl).execute(pool).await?;
+
+        Ok(())
+    })
+}
+
 pub(super) const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 0,
@@ -65,6 +206,12 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         checksum_inputs: V1_CHECKSUM_INPUTS,
         apply: apply_username_discriminator_unique,
     },
+    Migration {
+        version: 2,
+        name: "media_stickers_splashes_member_profiles",
+        checksum_inputs: V2_CHECKSUM_INPUTS,
+        apply: apply_media_stickers_splashes_member_profiles,
+    },
 ];
 
 #[cfg(test)]
@@ -76,16 +223,54 @@ mod tests {
 
     #[test]
     fn registry_starts_at_v0_with_valid_checksum_and_metadata() {
-        assert_eq!(MIGRATIONS.len(), 2);
+        assert_eq!(MIGRATIONS.len(), 3);
         assert_eq!(MIGRATIONS[0].version, 0);
         assert_eq!(MIGRATIONS[0].name, "initial_schema");
         assert_eq!(MIGRATIONS[1].version, 1);
         assert_eq!(MIGRATIONS[1].name, "username_discriminator_unique");
+        assert_eq!(MIGRATIONS[2].version, 2);
+        assert_eq!(
+            MIGRATIONS[2].name,
+            "media_stickers_splashes_member_profiles"
+        );
         let plan = validate_and_plan(MIGRATIONS, &BTreeMap::new()).unwrap();
-        assert_eq!(plan.len(), 2);
+        assert_eq!(plan.len(), 3);
         assert_eq!(plan[0].version, 0);
         assert_eq!(plan[1].version, 1);
+        assert_eq!(plan[2].version, 2);
         assert_eq!(plan[0].checksum().len(), 64);
         assert_eq!(plan[1].checksum().len(), 64);
+        assert_eq!(plan[2].checksum().len(), 64);
+    }
+
+    #[test]
+    fn v2_sticker_ddl_matches_parent_pk_collation() {
+        let (gs, ms) = build_v2_sticker_tables_ddl(
+            ("utf8mb4", "utf8mb4_0900_ai_ci"),
+            ("utf8mb4", "utf8mb4_0900_ai_ci"),
+            ("utf8mb4", "utf8mb4_0900_ai_ci"),
+        )
+        .unwrap();
+        assert!(
+            gs.contains("guild_id VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+        );
+        assert!(
+            gs.contains("creator_id VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+        );
+        assert!(gs.contains("COLLATE=utf8mb4_0900_ai_ci"));
+        assert!(
+            ms.contains("message_id VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+        );
+        assert!(
+            ms.contains("sticker_id VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+        );
+        assert!(
+            build_v2_sticker_tables_ddl(
+                ("utf8mb4", "bad;collation"),
+                ("utf8mb4", "utf8mb4_unicode_ci"),
+                ("utf8mb4", "utf8mb4_unicode_ci"),
+            )
+            .is_err()
+        );
     }
 }

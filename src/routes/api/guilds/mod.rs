@@ -3,9 +3,10 @@ pub mod channels;
 pub mod emojis;
 pub mod members;
 pub mod roles;
+pub mod stickers;
 
 use crate::AppState;
-use crate::constants::limits::{MAX_ASSET_BODY_DUAL_BYTES, MAX_ASSET_BODY_SINGLE_BYTES};
+use crate::constants::limits::{MAX_ASSET_BODY_SINGLE_BYTES, MAX_GUILD_UPDATE_BODY_BYTES};
 use crate::error::AppError;
 use crate::extractors::{AppJson, AuditReason, AuthUser, FluxerFeatures};
 use crate::models::audit_log::GuildAuditLogResponse;
@@ -43,11 +44,12 @@ pub fn router() -> Router<AppState> {
             get(get_guild)
                 .patch(update_guild)
                 .delete(delete_guild)
-                .layer(DefaultBodyLimit::max(MAX_ASSET_BODY_DUAL_BYTES)),
+                .layer(DefaultBodyLimit::max(MAX_GUILD_UPDATE_BODY_BYTES)),
         )
         .route("/{guild_id}/delete", post(delete_guild))
         .nest("/{guild_id}/roles", roles::router())
         .nest("/{guild_id}/emojis", emojis::router())
+        .nest("/{guild_id}/stickers", stickers::router())
         .nest("/{guild_id}/members", members::router())
         .route("/{guild_id}/members-search", post(search_guild_members))
         .route("/{guild_id}/audit-logs", get(list_guild_audit_logs))

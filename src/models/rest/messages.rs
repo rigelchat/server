@@ -32,6 +32,8 @@ pub struct CreateMessageRequest {
     pub nonce: Option<String>,
     pub message_reference: Option<MessageReferenceInput>,
     pub allowed_mentions: Option<AllowedMentionsInput>,
+    #[serde(default, deserialize_with = "deserialize_opt_vec_string_or_int")]
+    pub sticker_ids: Option<Vec<String>>,
     pub flags: Option<u32>,
 }
 

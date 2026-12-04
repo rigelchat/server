@@ -8,8 +8,11 @@ use crate::models::gateway::presence::GatewayPresence;
 use crate::models::guild_member::GatewayGuildMember;
 use crate::models::role::Role;
 use crate::models::serde_helpers::serialize_millis_iso;
+use crate::models::sticker::GuildSticker;
 use crate::models::thread::ThreadResponse;
-use crate::services::entitlement_service::{visible_guild_banner, visible_guild_icon};
+use crate::services::entitlement_service::{
+    visible_guild_banner, visible_guild_embed_splash, visible_guild_icon, visible_guild_splash,
+};
 use crate::settings::RuntimeSettings;
 
 #[derive(Debug, Clone, FromRow)]
@@ -22,6 +25,13 @@ pub struct GuildRow {
     pub banner: Option<String>,
     pub banner_width: Option<u32>,
     pub banner_height: Option<u32>,
+    pub splash: Option<String>,
+    pub splash_width: Option<u32>,
+    pub splash_height: Option<u32>,
+    pub splash_card_alignment: u8,
+    pub embed_splash: Option<String>,
+    pub embed_splash_width: Option<u32>,
+    pub embed_splash_height: Option<u32>,
     pub rules_channel_id: Option<String>,
     pub vanity_url_code: Option<String>,
     pub afk_channel_id: Option<String>,
@@ -77,7 +87,7 @@ pub struct Guild {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub emojis: Option<Vec<GuildEmoji>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub stickers: Option<Vec<serde_json::Value>>,
+    pub stickers: Option<Vec<GuildSticker>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channels: Option<Vec<ChannelResponse>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,6 +116,18 @@ impl Guild {
             g.banner_height,
             &features,
         );
+        let (splash, splash_width, splash_height) = visible_guild_splash(
+            g.splash.as_deref(),
+            g.splash_width,
+            g.splash_height,
+            &features,
+        );
+        let (embed_splash, embed_splash_width, embed_splash_height) = visible_guild_embed_splash(
+            g.embed_splash.as_deref(),
+            g.embed_splash_width,
+            g.embed_splash_height,
+            &features,
+        );
         Self {
             id: g.id,
             name: g.name,
@@ -113,13 +135,13 @@ impl Guild {
             banner,
             banner_width,
             banner_height,
-            splash: None,
-            splash_width: None,
-            splash_height: None,
-            splash_card_alignment: 0,
-            embed_splash: None,
-            embed_splash_width: None,
-            embed_splash_height: None,
+            splash,
+            splash_width,
+            splash_height,
+            splash_card_alignment: g.splash_card_alignment,
+            embed_splash,
+            embed_splash_width,
+            embed_splash_height,
             vanity_url_code: g.vanity_url_code,
             owner_id: g.owner_id,
             system_channel_id: g.system_channel_id,
@@ -163,7 +185,7 @@ pub struct GatewayGuild<M = GatewayGuildMember> {
     pub roles: Vec<Role>,
     pub members: Vec<M>,
     pub emojis: Vec<GuildEmoji>,
-    pub stickers: Vec<serde_json::Value>,
+    pub stickers: Vec<GuildSticker>,
     pub presences: Vec<GatewayPresence>,
     pub voice_states: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -151,6 +151,7 @@ pub const DEFAULT_VOICE_CONNECTION_LIMIT: u32 = 5;
 pub const DEFAULT_PRIMARY_LANGUAGE: &str = "en-US";
 pub const FEATURE_DISCOVERABLE: &str = "DISCOVERABLE";
 pub const FEATURE_BANNER: &str = "BANNER";
+pub const FEATURE_INVITE_SPLASH: &str = "INVITE_SPLASH";
 pub const FEATURE_ANIMATED_ICON: &str = "ANIMATED_ICON";
 pub const FEATURE_ANIMATED_BANNER: &str = "ANIMATED_BANNER";
 pub const FEATURE_AUDIO_BITRATE_128_KBPS: &str = "AUDIO_BITRATE_128_KBPS";
@@ -158,6 +159,7 @@ pub const FEATURE_AUDIO_BITRATE_256_KBPS: &str = "AUDIO_BITRATE_256_KBPS";
 pub const FEATURE_AUDIO_BITRATE_384_KBPS: &str = "AUDIO_BITRATE_384_KBPS";
 pub const FEATURE_MORE_EMOJI: &str = "MORE_EMOJI";
 pub const FEATURE_UNLIMITED_EMOJI: &str = "UNLIMITED_EMOJI";
+pub const FEATURE_UNLIMITED_STICKERS: &str = "UNLIMITED_STICKERS";
 pub const FEATURE_EXPRESSION_PURGE_ALLOWED: &str = "EXPRESSION_PURGE_ALLOWED";
 pub const FEATURE_VERY_LARGE_GUILD: &str = "VERY_LARGE_GUILD";
 pub const FEATURE_VIP_VOICE: &str = "VIP_VOICE";
@@ -177,13 +179,15 @@ bitflags! {
         const EXPRESSION_PURGE_ALLOWED = 1 << 5;
         const VERY_LARGE_GUILD = 1 << 6;
         const VIP_VOICE = 1 << 7;
+        const UNLIMITED_STICKERS = 1 << 8;
     }
 }
 
 impl GuildPerkFlags {
     pub const PREMIUM_MAX: Self = Self::AUDIO_BITRATE_384_KBPS
         .union(Self::MORE_EMOJI)
-        .union(Self::UNLIMITED_EMOJI);
+        .union(Self::UNLIMITED_EMOJI)
+        .union(Self::UNLIMITED_STICKERS);
 
     const FEATURE_MAP: &[(Self, &str)] = &[
         (Self::AUDIO_BITRATE_128_KBPS, FEATURE_AUDIO_BITRATE_128_KBPS),
@@ -191,6 +195,7 @@ impl GuildPerkFlags {
         (Self::AUDIO_BITRATE_384_KBPS, FEATURE_AUDIO_BITRATE_384_KBPS),
         (Self::MORE_EMOJI, FEATURE_MORE_EMOJI),
         (Self::UNLIMITED_EMOJI, FEATURE_UNLIMITED_EMOJI),
+        (Self::UNLIMITED_STICKERS, FEATURE_UNLIMITED_STICKERS),
         (
             Self::EXPRESSION_PURGE_ALLOWED,
             FEATURE_EXPRESSION_PURGE_ALLOWED,
@@ -225,6 +230,7 @@ pub fn effective_guild_features(
 pub fn default_guild_features(discoverable: bool) -> Vec<String> {
     let mut features = vec![
         FEATURE_BANNER.to_string(),
+        FEATURE_INVITE_SPLASH.to_string(),
         FEATURE_ANIMATED_ICON.to_string(),
         FEATURE_ANIMATED_BANNER.to_string(),
     ];

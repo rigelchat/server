@@ -720,11 +720,14 @@ async fn propagate_partial_user_to_guilds(state: &AppState, user_id: &str, parti
         guild_id: String,
         joined_at: u64,
         nick: Option<String>,
+        avatar: Option<String>,
+        banner: Option<String>,
+        accent_color: Option<u32>,
         communication_disabled_until: Option<u64>,
     }
 
     let memberships: Vec<MembershipRow> = sqlx::query_as(
-        "SELECT guild_id, joined_at, nick, communication_disabled_until FROM guild_members WHERE user_id = ?",
+        "SELECT guild_id, joined_at, nick, avatar, banner, accent_color, communication_disabled_until FROM guild_members WHERE user_id = ?",
     )
     .bind(user_id)
     .fetch_all(&state.db)
@@ -734,6 +737,13 @@ async fn propagate_partial_user_to_guilds(state: &AppState, user_id: &str, parti
     if memberships.is_empty() {
         return;
     }
+
+    let settings = state.settings();
+    let entitlement =
+        crate::services::entitlement_service::fetch_user_entitlement(&state.db, &settings, user_id)
+            .await
+            .ok()
+            .flatten();
 
     let role_rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT guild_id, role_id FROM guild_member_roles WHERE user_id = ? AND role_id != guild_id",
@@ -750,6 +760,11 @@ async fn propagate_partial_user_to_guilds(state: &AppState, user_id: &str, parti
 
     for m in memberships {
         let roles = roles_by_guild.remove(&m.guild_id).unwrap_or_default();
+        let (avatar, banner, accent_color) = entitlement
+            .map(|ent| {
+                ent.visible_guild_profile(m.avatar.as_deref(), m.banner.as_deref(), m.accent_color)
+            })
+            .unwrap_or((None, None, None));
         let evt = GuildMemberUpdateEvent {
             guild_id: m.guild_id.clone(),
             member: GuildMemberResponse {
@@ -759,7 +774,8 @@ async fn propagate_partial_user_to_guilds(state: &AppState, user_id: &str, parti
                     roles,
                     m.joined_at,
                     m.communication_disabled_until,
-                ),
+                )
+                .with_guild_profile(avatar, banner, accent_color),
             },
         };
         state

@@ -715,6 +715,12 @@ pub async fn clear_user_profile(
         return Err(AppError::unknown_user());
     }
 
+    let guild_ids: Vec<String> =
+        sqlx::query_scalar("SELECT guild_id FROM guild_members WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+
     sqlx::query(
         "UPDATE users SET global_name = NULL, avatar = NULL, avatar_color = NULL, banner = NULL, banner_color = NULL WHERE id = ?",
     )
@@ -725,9 +731,13 @@ pub async fn clear_user_profile(
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("UPDATE guild_members SET avatar = NULL, banner = NULL, accent_color = NULL WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
 
     tx.commit().await?;
-    crate::services::media_service::delete_user_media_dir(media_dir, user_id).await;
+    crate::services::media_service::delete_user_media_dir(media_dir, user_id, guild_ids).await;
     Ok(())
 }
 
@@ -794,6 +804,12 @@ pub async fn delete_user(db: &MySqlPool, media_dir: &str, user_id: &str) -> Resu
         ));
     }
 
+    let guild_ids: Vec<String> =
+        sqlx::query_scalar("SELECT guild_id FROM guild_members WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+
     let res = sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(user_id)
         .execute(&mut *tx)
@@ -803,7 +819,7 @@ pub async fn delete_user(db: &MySqlPool, media_dir: &str, user_id: &str) -> Resu
     }
 
     tx.commit().await?;
-    crate::services::media_service::delete_user_media_dir(media_dir, user_id).await;
+    crate::services::media_service::delete_user_media_dir(media_dir, user_id, guild_ids).await;
     Ok(())
 }
 

@@ -3,6 +3,7 @@ use sqlx::FromRow;
 
 use crate::constants::message::MessageType;
 use crate::models::serde_helpers::{serialize_millis_iso, serialize_millis_iso_opt};
+use crate::models::sticker::GuildSticker;
 use crate::models::thread::ThreadResponse;
 use crate::models::user::PartialUser;
 use crate::settings::RuntimeSettings;
@@ -90,7 +91,7 @@ pub struct Message {
     pub mention_roles: Vec<String>,
     pub embeds: Vec<serde_json::Value>,
     pub attachments: Vec<serde_json::Value>,
-    pub stickers: Vec<serde_json::Value>,
+    pub stickers: Vec<GuildSticker>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_reference: Option<MessageReference>,
     #[serde(skip_serializing_if = "Option::is_none")]

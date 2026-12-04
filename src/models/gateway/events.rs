@@ -7,6 +7,7 @@ use crate::models::guild_member::{GuildMemberFields, GuildMemberResponse};
 use crate::models::message::Message;
 use crate::models::role::Role;
 use crate::models::serde_helpers::serialize_millis_iso;
+use crate::models::sticker::GuildSticker;
 use crate::models::thread::{ThreadMember, ThreadResponse};
 
 pub type MessageMember = GuildMemberFields;
@@ -233,4 +234,10 @@ pub struct GuildAuditLogEntryCreateEvent {
 pub struct GuildEmojisUpdateEvent<'a> {
     pub guild_id: &'a str,
     pub emojis: &'a [GuildEmoji],
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GuildStickersUpdateEvent<'a> {
+    pub guild_id: &'a str,
+    pub stickers: &'a [GuildSticker],
 }

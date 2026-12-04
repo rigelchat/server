@@ -18,7 +18,8 @@ use crate::models::guild_member::{
     GuildMemberUserRow,
 };
 use crate::models::role::{Role, RolePerm, RoleRow};
-use crate::services::{emoji_service, permission_service};
+use crate::models::sticker::GuildSticker;
+use crate::services::{emoji_service, entitlement_service, permission_service, sticker_service};
 
 #[derive(FromRow)]
 struct GuildRoleBatchRow {
@@ -40,6 +41,9 @@ struct SelfMemberBatchRow {
     guild_id: String,
     joined_at: u64,
     nick: Option<String>,
+    avatar: Option<String>,
+    banner: Option<String>,
+    accent_color: Option<u32>,
     communication_disabled_until: Option<u64>,
 }
 
@@ -49,6 +53,7 @@ struct GuildsBaseData {
     roles_by_guild: HashMap<String, Vec<Role>>,
     role_perms_by_guild: HashMap<String, Vec<RolePerm>>,
     emojis_by_guild: HashMap<String, Vec<GuildEmoji>>,
+    stickers_by_guild: HashMap<String, Vec<GuildSticker>>,
     online_counts: HashMap<String, u64>,
 }
 
@@ -63,6 +68,7 @@ async fn load_guilds_base_data(
             roles_by_guild: HashMap::new(),
             role_perms_by_guild: HashMap::new(),
             emojis_by_guild: HashMap::new(),
+            stickers_by_guild: HashMap::new(),
             online_counts: HashMap::new(),
         });
     }
@@ -85,6 +91,7 @@ async fn load_guilds_base_data(
             roles_by_guild: HashMap::new(),
             role_perms_by_guild: HashMap::new(),
             emojis_by_guild: HashMap::new(),
+            stickers_by_guild: HashMap::new(),
             online_counts: HashMap::new(),
         });
     }
@@ -201,6 +208,8 @@ async fn load_guilds_base_data(
 
     let loaded_guild_ids: Vec<String> = guilds.iter().map(|g| g.id.clone()).collect();
     let emojis_by_guild = emoji_service::fetch_guild_emojis_batch(state, &loaded_guild_ids).await?;
+    let stickers_by_guild =
+        sticker_service::fetch_guild_stickers_batch(state, &loaded_guild_ids).await?;
     let online_counts = state.hub.count_guilds_online(guild_ids);
 
     Ok(GuildsBaseData {
@@ -209,6 +218,7 @@ async fn load_guilds_base_data(
         roles_by_guild,
         role_perms_by_guild,
         emojis_by_guild,
+        stickers_by_guild,
         online_counts,
     })
 }
@@ -225,8 +235,12 @@ pub async fn build_gateway_guilds_batch(
         return Ok(vec![]);
     }
 
+    let settings = state.settings();
+    let self_entitlement =
+        entitlement_service::fetch_user_entitlement(&state.db, &settings, user_id).await?;
+
     let mut mqb = QueryBuilder::<MySql>::new(
-        "SELECT guild_id, joined_at, nick, communication_disabled_until FROM guild_members WHERE user_id = ",
+        "SELECT guild_id, joined_at, nick, avatar, banner, accent_color, communication_disabled_until FROM guild_members WHERE user_id = ",
     );
     mqb.push_bind(user_id);
     mqb.push(" AND guild_id IN (");
@@ -247,6 +261,9 @@ pub async fn build_gateway_guilds_batch(
             GuildMemberRow {
                 joined_at: r.joined_at,
                 nick: r.nick,
+                avatar: r.avatar,
+                banner: r.banner,
+                accent_color: r.accent_color,
                 communication_disabled_until: r.communication_disabled_until,
             },
         );
@@ -325,6 +342,17 @@ pub async fn build_gateway_guilds_batch(
         let member_count = member_counts.get(&guild.id).copied().unwrap_or(1).max(1) as u64;
         let online_count = base.online_counts.get(&guild.id).copied().unwrap_or(0);
         let emojis = base.emojis_by_guild.remove(&guild.id).unwrap_or_default();
+        let stickers = base.stickers_by_guild.remove(&guild.id).unwrap_or_default();
+
+        let (member_avatar, member_banner, member_accent_color) = self_entitlement
+            .map(|ent| {
+                ent.visible_guild_profile(
+                    member.avatar.as_deref(),
+                    member.banner.as_deref(),
+                    member.accent_color,
+                )
+            })
+            .unwrap_or((None, None, None));
 
         out.push(GatewayGuild {
             id: guild.id.clone(),
@@ -342,14 +370,19 @@ pub async fn build_gateway_guilds_batch(
                     member_roles,
                     member.joined_at,
                     member.communication_disabled_until,
+                )
+                .with_guild_profile(
+                    member_avatar,
+                    member_banner,
+                    member_accent_color,
                 ),
             }],
             emojis,
-            stickers: vec![],
+            stickers,
             presences: vec![],
             voice_states: vec![],
             threads,
-            properties: Guild::from_row_with_settings(&state.settings(), guild),
+            properties: Guild::from_row_with_settings(&settings, guild),
         });
     }
 
@@ -510,6 +543,7 @@ async fn build_full_gateway_guilds_batch(
             None
         };
         let emojis = base.emojis_by_guild.remove(&guild.id).unwrap_or_default();
+        let stickers = base.stickers_by_guild.remove(&guild.id).unwrap_or_default();
         let settings = state.settings();
         out.push(GatewayGuild {
             id: guild.id.clone(),
@@ -520,7 +554,7 @@ async fn build_full_gateway_guilds_batch(
             roles,
             members,
             emojis,
-            stickers: vec![],
+            stickers,
             presences,
             voice_states: vec![],
             threads,

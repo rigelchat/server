@@ -16,16 +16,17 @@ use crate::constants::message::MessageType;
 use crate::error::{AppError, ValidationCode};
 use crate::models::audit_log::AuditLogOptions;
 use crate::models::gateway::events::{
-    GatewayMessageEvent, MessageDeleteBulkEvent, MessageDeleteEvent, MessageMember,
+    GatewayMessageEvent, MessageDeleteBulkEvent, MessageDeleteEvent,
 };
 use crate::models::message::{Message, MessageReference, MessageReferenceType, MessageRow};
 use crate::models::rest::messages::{
     BulkDeleteMessagesRequest, CreateMessageRequest, EditMessageRequest, GetMessagesQuery,
 };
+use crate::models::sticker::{GuildSticker, serialize_tags_json};
 use crate::models::user::PartialUser;
 use crate::services::{
     audit_log_service, entitlement_service, member_service, mention_service, permission_service,
-    queries, thread, user,
+    sticker_service, thread, user,
 };
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
 
@@ -63,17 +64,7 @@ struct EditTargetRow {
     content: Option<String>,
 }
 
-fn validate_message_content(content: &str, max_length: usize) -> Result<(), AppError> {
-    if content.trim().is_empty() {
-        return Err(AppError::empty_message());
-    }
-    if content.chars().count() > max_length {
-        return Err(AppError::validation(
-            "content",
-            ValidationCode::ContentExceedsMaxLength,
-            format!("Text must not exceed {max_length} characters."),
-        ));
-    }
+fn validate_message_control_chars(content: &str) -> Result<(), AppError> {
     if content
         .chars()
         .any(|c| c == '\0' || (c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
@@ -85,6 +76,20 @@ fn validate_message_content(content: &str, max_length: usize) -> Result<(), AppE
         ));
     }
     Ok(())
+}
+
+fn validate_message_content(content: &str, max_length: usize) -> Result<(), AppError> {
+    if content.trim().is_empty() {
+        return Err(AppError::empty_message());
+    }
+    if content.chars().count() > max_length {
+        return Err(AppError::validation(
+            "content",
+            ValidationCode::ContentExceedsMaxLength,
+            format!("Text must not exceed {max_length} characters."),
+        ));
+    }
+    validate_message_control_chars(content)
 }
 
 pub(crate) async fn resolve_user_max_message_length(
@@ -107,8 +112,12 @@ async fn validate_message_content_for_user(
     state: &AppState,
     user_id: &str,
     content: &str,
+    allow_empty: bool,
 ) -> Result<(), AppError> {
     if content.trim().is_empty() {
+        if allow_empty {
+            return validate_message_control_chars(content);
+        }
         return Err(AppError::empty_message());
     }
     let max_length =
@@ -155,38 +164,6 @@ async fn get_channel_meta(state: &AppState, channel_id: &str) -> Result<ChannelM
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(AppError::unknown_channel)
-}
-
-async fn fetch_message_member(
-    state: &AppState,
-    guild_id: &str,
-    user_id: &str,
-    preloaded_roles: Option<Vec<String>>,
-) -> Option<MessageMember> {
-    let row: Option<(Option<String>, u64, Option<u64>)> = sqlx::query_as(
-        "SELECT nick, joined_at, communication_disabled_until FROM guild_members WHERE guild_id = ? AND user_id = ?",
-    )
-    .bind(guild_id)
-    .bind(user_id)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-
-    let (nick, joined_at, communication_disabled_until) = row?;
-    let roles = match preloaded_roles {
-        Some(r) => r,
-        None => queries::fetch_member_roles(&state.db, guild_id, user_id)
-            .await
-            .unwrap_or_default(),
-    };
-
-    Some(MessageMember::new(
-        nick,
-        roles,
-        joined_at,
-        communication_disabled_until,
-    ))
 }
 
 async fn fetch_message_row(state: &AppState, message_id: &str) -> Result<MessageRow, AppError> {
@@ -240,6 +217,7 @@ pub async fn hydrate_messages(
 
     let mut mentions_by_msg: HashMap<String, Vec<PartialUser>> = HashMap::new();
     let mut role_mentions_by_msg: HashMap<String, Vec<String>> = HashMap::new();
+    let mut stickers_by_msg: HashMap<String, Vec<GuildSticker>> = HashMap::new();
 
     if !all_msg_ids.is_empty() {
         let mut mqb = QueryBuilder::<MySql>::new(
@@ -298,6 +276,9 @@ pub async fn hydrate_messages(
         for roles in role_mentions_by_msg.values_mut() {
             roles.sort_unstable_by_key(|rid| rid.parse::<u64>().unwrap_or(0));
         }
+
+        stickers_by_msg =
+            sticker_service::fetch_stickers_for_messages_batch(state, &all_msg_ids).await?;
     }
 
     let mut threads_by_msg = if can_use_threads {
@@ -330,6 +311,9 @@ pub async fn hydrate_messages(
         if let Some(roles) = role_mentions_by_msg.get(&msg.id) {
             msg.mention_roles = roles.clone();
         }
+        if let Some(stickers) = stickers_by_msg.get(&msg.id) {
+            msg.stickers = stickers.clone();
+        }
         if can_use_threads {
             if (msg.flags & MessageFlags::HAS_THREAD.bits()) != 0 {
                 msg.thread = threads_by_msg.get(&msg.id).cloned().map(Box::new);
@@ -349,6 +333,9 @@ pub async fn hydrate_messages(
         }
         if let Some(roles) = role_mentions_by_msg.remove(&msg.id) {
             msg.mention_roles = roles;
+        }
+        if let Some(stickers) = stickers_by_msg.remove(&msg.id) {
+            msg.stickers = stickers;
         }
         if can_use_threads {
             if (msg.flags & MessageFlags::HAS_THREAD.bits()) != 0 {
@@ -495,7 +482,11 @@ pub async fn create_message(
     payload: CreateMessageRequest,
 ) -> Result<Message, AppError> {
     let content = payload.content.unwrap_or_default();
-    validate_message_content_for_user(state, user_id, &content).await?;
+    let has_requested_stickers = payload
+        .sticker_ids
+        .as_ref()
+        .is_some_and(|ids| !ids.is_empty());
+    validate_message_content_for_user(state, user_id, &content, has_requested_stickers).await?;
     let nonce = validate_nonce(payload.nonce)?;
 
     let allowed_create_flags =
@@ -544,6 +535,18 @@ pub async fn create_message(
     };
 
     member_service::ensure_not_timed_out(state, &meta.guild_id, user_id, sender_perms).await?;
+
+    let stickers = sticker_service::resolve_message_stickers(
+        state,
+        &meta.guild_id,
+        user_id,
+        sender_perms,
+        payload.sticker_ids,
+    )
+    .await?;
+    if stickers.is_empty() && content.trim().is_empty() {
+        return Err(AppError::empty_message());
+    }
 
     let now_ms = Utc::now().timestamp_millis().max(0) as u64;
     if meta.rate_limit_per_user > 0
@@ -713,6 +716,22 @@ pub async fn create_message(
     )
     .await?;
 
+    if !stickers.is_empty() {
+        let mut sqb = QueryBuilder::<MySql>::new(
+            "INSERT INTO message_stickers (message_id, sticker_id, position, name, description, tags_json, animated) ",
+        );
+        sqb.push_values(stickers.iter().enumerate(), |mut b, (pos, st)| {
+            b.push_bind(&message_id)
+                .push_bind(&st.id)
+                .push_bind(pos as u8)
+                .push_bind(&st.name)
+                .push_bind(&st.description)
+                .push_bind(serialize_tags_json(&st.tags))
+                .push_bind(st.animated);
+        });
+        sqb.build().execute(&mut *tx).await?;
+    }
+
     if !suppress_notifications {
         let parent_id = thread_ctx.as_ref().map(|ctx| ctx.row.parent_id.as_str());
         mention_service::increment_mention_counts_tx(
@@ -785,14 +804,16 @@ pub async fn create_message(
         mention_roles: resolved.mention_roles,
         embeds: vec![],
         attachments: vec![],
-        stickers: vec![],
+        stickers,
         message_reference,
         nonce,
         referenced_message,
         thread: None,
     };
 
-    let member = fetch_message_member(state, &meta.guild_id, user_id, member_roles).await;
+    let member =
+        member_service::fetch_message_member_fields(state, &meta.guild_id, user_id, member_roles)
+            .await;
     let event = GatewayMessageEvent {
         message: msg.clone(),
         channel_type: meta.channel_type,
@@ -924,7 +945,17 @@ pub async fn edit_message(
     let content_changed = payload.content.is_some();
     let next_content = match payload.content {
         Some(c) => {
-            validate_message_content_for_user(state, user_id, &c).await?;
+            let has_stickers = if c.trim().is_empty() {
+                let row: Option<(i32,)> =
+                    sqlx::query_as("SELECT 1 FROM message_stickers WHERE message_id = ? LIMIT 1")
+                        .bind(message_id)
+                        .fetch_optional(&state.db)
+                        .await?;
+                row.is_some()
+            } else {
+                false
+            };
+            validate_message_content_for_user(state, user_id, &c, has_stickers).await?;
             c
         }
         None => target.content.unwrap_or_default(),
@@ -1016,7 +1047,13 @@ pub async fn edit_message(
     } else {
         None
     };
-    let member = fetch_message_member(state, &meta.guild_id, &target.author_id, author_roles).await;
+    let member = member_service::fetch_message_member_fields(
+        state,
+        &meta.guild_id,
+        &target.author_id,
+        author_roles,
+    )
+    .await;
     let event = GatewayMessageEvent {
         message: updated.clone(),
         channel_type: meta.channel_type,

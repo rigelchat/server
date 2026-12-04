@@ -11,13 +11,13 @@ use crate::constants::channel::{ChannelType, OverwriteType};
 use crate::constants::flags::{PermissionFlags, UserFlags};
 use crate::constants::gateway::events;
 use crate::constants::guild::{
-    FEATURE_ANIMATED_BANNER, FEATURE_ANIMATED_ICON, FEATURE_BANNER, SYSTEM_CHANNEL_FLAGS_MASK,
-    VerificationLevel, effective_guild_features,
+    FEATURE_ANIMATED_BANNER, FEATURE_ANIMATED_ICON, FEATURE_BANNER, FEATURE_INVITE_SPLASH,
+    SYSTEM_CHANNEL_FLAGS_MASK, VerificationLevel, effective_guild_features,
 };
 use crate::constants::limits::{
     GUILD_LIST_PERMISSION_LIMIT, MAX_AFK_TIMEOUT, MAX_DEFAULT_MESSAGE_NOTIFICATIONS,
     MAX_EXPLICIT_CONTENT_FILTER, MAX_GUILD_DESCRIPTION_LENGTH, MAX_GUILD_NAME_LENGTH,
-    MAX_GUILDS_PAGE_LIMIT, MAX_VERIFICATION_LEVEL, MIN_AFK_TIMEOUT,
+    MAX_GUILDS_PAGE_LIMIT, MAX_SPLASH_CARD_ALIGNMENT, MAX_VERIFICATION_LEVEL, MIN_AFK_TIMEOUT,
 };
 use crate::error::{AppError, ValidationCode};
 use crate::models::audit_log::AuditLogOptions;
@@ -30,7 +30,7 @@ use crate::services::media_service::{
 };
 use crate::services::{
     audit_log_service, channel, emoji_service, entitlement_service, member_service,
-    permission_service, queries, role,
+    permission_service, queries, role, sticker_service,
 };
 use crate::settings::GuildCreationPolicy;
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
@@ -405,6 +405,7 @@ pub async fn get_guild(
             .await?;
 
     let emojis = emoji_service::fetch_guild_emojis(state, guild_id).await?;
+    let stickers = sticker_service::fetch_guild_stickers(state, guild_id).await?;
 
     let online_count = state.count_guild_online(guild_id).await;
 
@@ -412,7 +413,7 @@ pub async fn get_guild(
     let mut guild = Guild::from_row_with_settings(&settings, base);
     guild.roles = Some(roles);
     guild.emojis = Some(emojis);
-    guild.stickers = Some(vec![]);
+    guild.stickers = Some(stickers);
     guild.channels = Some(channels);
     guild.member_count = Some(member_count.max(1) as u64);
     guild.online_count = Some(online_count);
@@ -469,6 +470,16 @@ pub async fn update_guild(
         None
     };
 
+    if let Some(alignment) = payload.splash_card_alignment
+        && alignment > MAX_SPLASH_CARD_ALIGNMENT
+    {
+        return Err(AppError::validation(
+            "splash_card_alignment",
+            ValidationCode::ValueMustBeIntegerInRange,
+            "Splash card alignment must be between 0 and 2.",
+        ));
+    }
+
     let settings = state.settings();
     media_service::ensure_patch_upload_allowed(
         settings.media.uploads_enabled,
@@ -480,12 +491,32 @@ pub async fn update_guild(
         "banner",
         &payload.banner,
     )?;
+    media_service::ensure_patch_upload_allowed(
+        settings.media.uploads_enabled,
+        "splash",
+        &payload.splash,
+    )?;
+    media_service::ensure_patch_upload_allowed(
+        settings.media.uploads_enabled,
+        "embed_splash",
+        &payload.embed_splash,
+    )?;
     let icon_patch = MediaPatch::parse("icon", &payload.icon, MediaUploadKind::GuildIcon).await?;
     let banner_patch =
         MediaPatch::parse("banner", &payload.banner, MediaUploadKind::GuildBanner).await?;
+    let splash_patch =
+        MediaPatch::parse("splash", &payload.splash, MediaUploadKind::GuildSplash).await?;
+    let embed_splash_patch = MediaPatch::parse(
+        "embed_splash",
+        &payload.embed_splash,
+        MediaUploadKind::GuildEmbedSplash,
+    )
+    .await?;
 
     if matches!(&icon_patch, MediaPatch::Upload(d) if d.animated)
         || matches!(&banner_patch, MediaPatch::Upload(_))
+        || matches!(&splash_patch, MediaPatch::Upload(_))
+        || matches!(&embed_splash_patch, MediaPatch::Upload(_))
     {
         let guild_meta: (bool, u32) =
             sqlx::query_as("SELECT discoverable, feature_flags FROM guilds WHERE id = ?")
@@ -498,42 +529,70 @@ pub async fn update_guild(
             guild_meta.1,
             settings.community.premium_everyone,
         );
-        validate_guild_media_patches(&pre_features, &icon_patch, &banner_patch)?;
+        validate_guild_media_patches(
+            &pre_features,
+            &icon_patch,
+            &banner_patch,
+            &splash_patch,
+            &embed_splash_patch,
+        )?;
     }
 
-    let mut icon_written = false;
-    if let MediaPatch::Upload(ref decoded) = icon_patch {
-        let target = MediaStorageTarget::Icon {
-            guild_id,
-            storage_hash: &decoded.storage_hash,
-        };
-        icon_written =
-            media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await?;
-    }
-
-    let mut banner_written = false;
-    if let MediaPatch::Upload(ref decoded) = banner_patch {
-        let target = MediaStorageTarget::Banner {
-            owner_id: guild_id,
-            storage_hash: &decoded.storage_hash,
-        };
-        match media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await
-        {
-            Ok(written) => banner_written = written,
-            Err(err) => {
-                if icon_written && let MediaPatch::Upload(ref ic) = icon_patch {
-                    media_service::remove_file_best_effort(
-                        media_dir,
-                        &MediaStorageTarget::Icon {
-                            guild_id,
-                            storage_hash: &ic.storage_hash,
-                        },
-                    )
-                    .await;
-                }
-                return Err(err);
+    let mut written_targets: Vec<MediaStorageTarget<'_>> = Vec::new();
+    let write_res: Result<(), AppError> = async {
+        if let MediaPatch::Upload(ref decoded) = icon_patch {
+            let target = MediaStorageTarget::Icon {
+                guild_id,
+                storage_hash: &decoded.storage_hash,
+            };
+            if media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes))
+                .await?
+            {
+                written_targets.push(target);
             }
         }
+        if let MediaPatch::Upload(ref decoded) = banner_patch {
+            let target = MediaStorageTarget::Banner {
+                owner_id: guild_id,
+                storage_hash: &decoded.storage_hash,
+            };
+            if media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes))
+                .await?
+            {
+                written_targets.push(target);
+            }
+        }
+        if let MediaPatch::Upload(ref decoded) = splash_patch {
+            let target = MediaStorageTarget::Splash {
+                guild_id,
+                storage_hash: &decoded.storage_hash,
+            };
+            if media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes))
+                .await?
+            {
+                written_targets.push(target);
+            }
+        }
+        if let MediaPatch::Upload(ref decoded) = embed_splash_patch {
+            let target = MediaStorageTarget::EmbedSplash {
+                guild_id,
+                storage_hash: &decoded.storage_hash,
+            };
+            if media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes))
+                .await?
+            {
+                written_targets.push(target);
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = write_res {
+        for target in &written_targets {
+            media_service::remove_file_best_effort(media_dir, target).await;
+        }
+        return Err(err);
     }
 
     let tx_res: Result<(GuildRow, GuildRow, bool), AppError> = async {
@@ -550,7 +609,13 @@ pub async fn update_guild(
             current.feature_flags,
             settings.community.premium_everyone,
         );
-        validate_guild_media_patches(&tx_features, &icon_patch, &banner_patch)?;
+        validate_guild_media_patches(
+            &tx_features,
+            &icon_patch,
+            &banner_patch,
+            &splash_patch,
+            &embed_splash_patch,
+        )?;
 
         let mut query = QueryBuilder::<MySql>::new("UPDATE guilds SET ");
         let mut sep = query.separated(", ");
@@ -593,6 +658,56 @@ pub async fn update_guild(
                 sep.push("banner_width = ");
                 sep.push_bind_unseparated(Some(decoded.width));
                 sep.push("banner_height = ");
+                sep.push_bind_unseparated(Some(decoded.height));
+                has_updates = true;
+            }
+        }
+
+        match &splash_patch {
+            MediaPatch::Unchanged => {}
+            MediaPatch::Clear => {
+                sep.push("splash = ");
+                sep.push_bind_unseparated(Option::<String>::None);
+                sep.push("splash_width = ");
+                sep.push_bind_unseparated(Option::<u32>::None);
+                sep.push("splash_height = ");
+                sep.push_bind_unseparated(Option::<u32>::None);
+                has_updates = true;
+            }
+            MediaPatch::Upload(decoded) => {
+                sep.push("splash = ");
+                sep.push_bind_unseparated(Some(decoded.asset_hash.as_str()));
+                sep.push("splash_width = ");
+                sep.push_bind_unseparated(Some(decoded.width));
+                sep.push("splash_height = ");
+                sep.push_bind_unseparated(Some(decoded.height));
+                has_updates = true;
+            }
+        }
+
+        if let Some(alignment) = payload.splash_card_alignment {
+            sep.push("splash_card_alignment = ");
+            sep.push_bind_unseparated(alignment);
+            has_updates = true;
+        }
+
+        match &embed_splash_patch {
+            MediaPatch::Unchanged => {}
+            MediaPatch::Clear => {
+                sep.push("embed_splash = ");
+                sep.push_bind_unseparated(Option::<String>::None);
+                sep.push("embed_splash_width = ");
+                sep.push_bind_unseparated(Option::<u32>::None);
+                sep.push("embed_splash_height = ");
+                sep.push_bind_unseparated(Option::<u32>::None);
+                has_updates = true;
+            }
+            MediaPatch::Upload(decoded) => {
+                sep.push("embed_splash = ");
+                sep.push_bind_unseparated(Some(decoded.asset_hash.as_str()));
+                sep.push("embed_splash_width = ");
+                sep.push_bind_unseparated(Some(decoded.width));
+                sep.push("embed_splash_height = ");
                 sep.push_bind_unseparated(Some(decoded.height));
                 has_updates = true;
             }
@@ -840,25 +955,8 @@ pub async fn update_guild(
     let (current, updated_base, changed) = match tx_res {
         Ok(val) => val,
         Err(err) => {
-            if icon_written && let MediaPatch::Upload(ref decoded) = icon_patch {
-                media_service::remove_file_best_effort(
-                    media_dir,
-                    &MediaStorageTarget::Icon {
-                        guild_id,
-                        storage_hash: &decoded.storage_hash,
-                    },
-                )
-                .await;
-            }
-            if banner_written && let MediaPatch::Upload(ref decoded) = banner_patch {
-                media_service::remove_file_best_effort(
-                    media_dir,
-                    &MediaStorageTarget::Banner {
-                        owner_id: guild_id,
-                        storage_hash: &decoded.storage_hash,
-                    },
-                )
-                .await;
+            for target in &written_targets {
+                media_service::remove_file_best_effort(media_dir, target).await;
             }
             return Err(err);
         }
@@ -905,6 +1003,42 @@ pub async fn update_guild(
         .await;
     }
 
+    if !matches!(splash_patch, MediaPatch::Unchanged) {
+        let old_target = current
+            .splash
+            .as_deref()
+            .map(strip_animation_prefix)
+            .map(|h| MediaStorageTarget::Splash {
+                guild_id,
+                storage_hash: h,
+            });
+        media_service::delete_asset_file_if_replaced(
+            media_dir,
+            old_target,
+            current.splash.as_deref(),
+            splash_patch.new_hash(),
+        )
+        .await;
+    }
+
+    if !matches!(embed_splash_patch, MediaPatch::Unchanged) {
+        let old_target = current
+            .embed_splash
+            .as_deref()
+            .map(strip_animation_prefix)
+            .map(|h| MediaStorageTarget::EmbedSplash {
+                guild_id,
+                storage_hash: h,
+            });
+        media_service::delete_asset_file_if_replaced(
+            media_dir,
+            old_target,
+            current.embed_splash.as_deref(),
+            embed_splash_patch.new_hash(),
+        )
+        .await;
+    }
+
     let prev_snapshot = guild_audit_snapshot(&Guild::from_row_with_settings(&settings, current));
     let updated = Guild::from_row_with_settings(&settings, updated_base);
     state
@@ -943,6 +1077,12 @@ fn guild_audit_snapshot(guild: &Guild) -> Vec<(&'static str, Value)> {
         ("vanity_url_code", opt_str(&guild.vanity_url_code)),
         ("icon_hash", opt_str(&guild.icon)),
         ("banner_hash", opt_str(&guild.banner)),
+        ("splash_hash", opt_str(&guild.splash)),
+        (
+            "splash_card_alignment",
+            Value::from(guild.splash_card_alignment),
+        ),
+        ("embed_splash_hash", opt_str(&guild.embed_splash)),
         ("verification_level", Value::from(guild.verification_level)),
         ("nsfw", Value::Bool(guild.nsfw)),
         (
@@ -975,6 +1115,8 @@ pub async fn delete_guild(state: &AppState, guild_id: &str, user_id: &str) -> Re
     }
 
     let emoji_ids = emoji_service::fetch_guild_emoji_ids(&state.db, guild_id).await;
+    let sticker_ids = sticker_service::fetch_guild_sticker_ids(&state.db, guild_id).await;
+    let role_ids = role::fetch_guild_role_ids(&state.db, guild_id).await;
 
     let res = sqlx::query("DELETE FROM guilds WHERE id = ?")
         .bind(guild_id)
@@ -985,7 +1127,14 @@ pub async fn delete_guild(state: &AppState, guild_id: &str, user_id: &str) -> Re
         return Err(AppError::unknown_guild());
     }
 
-    media_service::delete_guild_media_assets(&state.config.media_dir, guild_id, emoji_ids).await;
+    media_service::delete_guild_media_assets(
+        &state.config.media_dir,
+        guild_id,
+        emoji_ids,
+        sticker_ids,
+        role_ids,
+    )
+    .await;
 
     state
         .dispatch_guild(
@@ -1142,6 +1291,8 @@ fn validate_guild_media_patches(
     features: &[String],
     icon_patch: &MediaPatch,
     banner_patch: &MediaPatch,
+    splash_patch: &MediaPatch,
+    embed_splash_patch: &MediaPatch,
 ) -> Result<(), AppError> {
     if let MediaPatch::Upload(decoded) = icon_patch {
         validate_guild_icon_upload(features, decoded.animated)?;
@@ -1162,5 +1313,106 @@ fn validate_guild_media_patches(
             ));
         }
     }
+    for (field, patch) in [
+        ("splash", splash_patch),
+        ("embed_splash", embed_splash_patch),
+    ] {
+        if let MediaPatch::Upload(decoded) = patch {
+            if !features.iter().any(|f| f == FEATURE_INVITE_SPLASH) {
+                return Err(AppError::validation(
+                    field,
+                    ValidationCode::GuildSplashRequiresFeature,
+                    "Community splash requires the INVITE_SPLASH feature.",
+                ));
+            }
+            if decoded.animated && !features.iter().any(|f| f == FEATURE_ANIMATED_BANNER) {
+                return Err(AppError::validation(
+                    field,
+                    ValidationCode::AnimatedGuildBannerRequiresFeature,
+                    "Animated community splash requires the ANIMATED_BANNER feature.",
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::media_service::{DecodedMedia, MediaImageFormat};
+
+    fn sample_media(animated: bool) -> DecodedMedia {
+        DecodedMedia {
+            bytes: Arc::from(vec![1u8, 2, 3]),
+            format: if animated {
+                MediaImageFormat::Gif
+            } else {
+                MediaImageFormat::Png
+            },
+            animated,
+            width: 480,
+            height: 270,
+            asset_hash: if animated {
+                "a_0123abcd".to_string()
+            } else {
+                "0123abcd".to_string()
+            },
+            storage_hash: "0123abcd".to_string(),
+            dominant_color: 0,
+        }
+    }
+
+    #[test]
+    fn validates_splash_and_embed_splash_feature_gates() {
+        let static_patch = MediaPatch::Upload(sample_media(false));
+        let anim_patch = MediaPatch::Upload(sample_media(true));
+        let unchanged = MediaPatch::Unchanged;
+
+        assert!(
+            validate_guild_media_patches(&[], &unchanged, &unchanged, &static_patch, &unchanged)
+                .is_err()
+        );
+        assert!(
+            validate_guild_media_patches(&[], &unchanged, &unchanged, &unchanged, &static_patch)
+                .is_err()
+        );
+
+        let splash_only = vec![FEATURE_INVITE_SPLASH.to_string()];
+        assert!(
+            validate_guild_media_patches(
+                &splash_only,
+                &unchanged,
+                &unchanged,
+                &static_patch,
+                &static_patch,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_guild_media_patches(
+                &splash_only,
+                &unchanged,
+                &unchanged,
+                &anim_patch,
+                &unchanged,
+            )
+            .is_err()
+        );
+
+        let splash_anim = vec![
+            FEATURE_INVITE_SPLASH.to_string(),
+            FEATURE_ANIMATED_BANNER.to_string(),
+        ];
+        assert!(
+            validate_guild_media_patches(
+                &splash_anim,
+                &unchanged,
+                &unchanged,
+                &anim_patch,
+                &anim_patch,
+            )
+            .is_ok()
+        );
+    }
 }

@@ -77,19 +77,18 @@ async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
     let default_overrides = &json["limits"]["rules"][0]["overrides"];
     assert_eq!(default_overrides["avatar_max_size"], 10 * 1024 * 1024);
     assert_eq!(default_overrides["emoji_max_size"], 512 * 1024);
+    assert_eq!(default_overrides["sticker_max_size"], 512 * 1024);
     assert_eq!(default_overrides["feature_animated_avatar"], 0);
     assert_eq!(default_overrides["feature_animated_banner"], 0);
+    assert_eq!(default_overrides["feature_per_guild_profiles"], 0);
     assert_eq!(default_overrides["feature_custom_discriminator"], 0);
     assert_eq!(default_overrides["max_message_length"], 2000);
     assert_eq!(default_overrides["max_guilds"], 100);
     assert_eq!(default_overrides["max_guild_emojis"], 500);
     assert_eq!(default_overrides["max_guild_emojis_static"], 250);
     assert_eq!(default_overrides["max_guild_emojis_animated"], 250);
-    assert!(
-        default_overrides
-            .get("feature_per_guild_profiles")
-            .is_none()
-    );
+    assert_eq!(default_overrides["max_guild_stickers"], 500);
+    assert_eq!(default_overrides["max_guild_stickers_more"], 500);
 
     let rules = json["limits"]["rules"].as_array().unwrap();
     assert!(rules.iter().any(|r| {
@@ -98,6 +97,7 @@ async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
             && r["overrides"]["max_message_length"] == 4000
             && r["overrides"]["max_guilds"] == 200
             && r["overrides"]["feature_animated_avatar"] == 1
+            && r["overrides"]["feature_per_guild_profiles"] == 1
     }));
     assert!(rules.iter().any(|r| {
         r["id"] == "more_emoji"
@@ -108,6 +108,12 @@ async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
         r["id"] == "unlimited_emoji"
             && r["filters"]["guildFeatures"] == serde_json::json!(["UNLIMITED_EMOJI"])
             && r["overrides"]["max_guild_emojis"] == 999_999
+    }));
+    assert!(rules.iter().any(|r| {
+        r["id"] == "unlimited_stickers"
+            && r["filters"]["guildFeatures"] == serde_json::json!(["UNLIMITED_STICKERS"])
+            && r["overrides"]["max_guild_stickers"] == 999_999
+            && r["overrides"]["max_guild_stickers_more"] == 999_999
     }));
     assert!(rules.iter().any(|r| {
         r["id"] == "very_large_guild"
@@ -136,10 +142,12 @@ async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
     let global_defaults = &global_json["limits"]["rules"][0]["overrides"];
     assert_eq!(global_defaults["feature_animated_avatar"], 1);
     assert_eq!(global_defaults["feature_animated_banner"], 1);
+    assert_eq!(global_defaults["feature_per_guild_profiles"], 1);
     assert_eq!(global_defaults["feature_custom_discriminator"], 0);
     assert_eq!(global_defaults["max_message_length"], 4000);
     assert_eq!(global_defaults["max_guilds"], 200);
     assert_eq!(global_defaults["max_guild_emojis"], 999_999);
+    assert_eq!(global_defaults["max_guild_stickers"], 999_999);
 
     // 2b. Flip `auth.tag_style = random` with targeted perks -> custom discriminator gated by premium
     let mut random_tags = test_settings(RegistrationMode::Open);
@@ -180,11 +188,15 @@ async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
     let min_defaults = &min_json["limits"]["rules"][0]["overrides"];
     assert_eq!(min_defaults["avatar_max_size"], 0);
     assert_eq!(min_defaults["emoji_max_size"], 0);
+    assert_eq!(min_defaults["sticker_max_size"], 0);
     assert_eq!(min_defaults["feature_animated_avatar"], 0);
     assert_eq!(min_defaults["feature_animated_banner"], 0);
+    assert_eq!(min_defaults["feature_per_guild_profiles"], 0);
     assert_eq!(min_defaults["max_guild_emojis"], 0);
     assert_eq!(min_defaults["max_guild_emojis_static"], 0);
     assert_eq!(min_defaults["max_guild_emojis_animated"], 0);
+    assert_eq!(min_defaults["max_guild_stickers"], 0);
+    assert_eq!(min_defaults["max_guild_stickers_more"], 0);
 
     // 3. Built-in static badge icons are served from /static/badges/
     for badge_name in ["staff", "premium"] {
@@ -220,10 +232,16 @@ async fn media_routes_serve_transforms_etag_and_reject_traversal() {
         decode_and_validate_upload("emoji", &animated_gif_base64(), MediaUploadKind::Emoji)
             .await
             .unwrap();
+    let role_media =
+        decode_and_validate_upload("icon", &png_128_base64(), MediaUploadKind::RoleIcon)
+            .await
+            .unwrap();
 
     let user_id = "1489002177550843906";
     let guild_id = "1489002177550843907";
     let emoji_id = "1489002177550843908";
+    let role_id = "1489002177550843909";
+    let sticker_id = "1489002177550843910";
 
     media_service::write_media_file(
         &media_dir,
@@ -257,7 +275,66 @@ async fn media_routes_serve_transforms_etag_and_reject_traversal() {
     .unwrap();
     media_service::write_media_file(
         &media_dir,
+        &MediaStorageTarget::Splash {
+            guild_id,
+            storage_hash: &png_media.storage_hash,
+        },
+        Arc::clone(&png_media.bytes),
+    )
+    .await
+    .unwrap();
+    media_service::write_media_file(
+        &media_dir,
+        &MediaStorageTarget::EmbedSplash {
+            guild_id,
+            storage_hash: &png_media.storage_hash,
+        },
+        Arc::clone(&png_media.bytes),
+    )
+    .await
+    .unwrap();
+    media_service::write_media_file(
+        &media_dir,
+        &MediaStorageTarget::RoleIcon {
+            role_id,
+            storage_hash: &role_media.storage_hash,
+        },
+        Arc::clone(&role_media.bytes),
+    )
+    .await
+    .unwrap();
+    media_service::write_media_file(
+        &media_dir,
+        &MediaStorageTarget::MemberAvatar {
+            guild_id,
+            user_id,
+            storage_hash: &png_media.storage_hash,
+        },
+        Arc::clone(&png_media.bytes),
+    )
+    .await
+    .unwrap();
+    media_service::write_media_file(
+        &media_dir,
+        &MediaStorageTarget::MemberBanner {
+            guild_id,
+            user_id,
+            storage_hash: &png_media.storage_hash,
+        },
+        Arc::clone(&png_media.bytes),
+    )
+    .await
+    .unwrap();
+    media_service::write_media_file(
+        &media_dir,
         &MediaStorageTarget::Emoji { emoji_id },
+        Arc::clone(&gif_media.bytes),
+    )
+    .await
+    .unwrap();
+    media_service::write_media_file(
+        &media_dir,
+        &MediaStorageTarget::Sticker { sticker_id },
         Arc::clone(&gif_media.bytes),
     )
     .await
@@ -395,12 +472,131 @@ async fn media_routes_serve_transforms_etag_and_reject_traversal() {
         Some("image/gif")
     );
 
+    // 4b. Splashes, role icons, member avatars/banners, and stickers
+    let splash_res = client
+        .get(format!(
+            "{base}/media/splashes/{guild_id}/{}.webp?download=true",
+            png_media.asset_hash
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(splash_res.status(), StatusCode::OK);
+    assert_eq!(
+        splash_res
+            .headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"splash.webp\"")
+    );
+
+    let embed_splash_res = client
+        .get(format!(
+            "{base}/media/embed-splashes/{guild_id}/{}.webp?download=true",
+            png_media.asset_hash
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(embed_splash_res.status(), StatusCode::OK);
+    assert_eq!(
+        embed_splash_res
+            .headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"embed_splash.webp\"")
+    );
+
+    let role_icon_res = client
+        .get(format!(
+            "{base}/media/role-icons/{role_id}/{}.webp?size=64&animated=true",
+            role_media.asset_hash
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(role_icon_res.status(), StatusCode::OK);
+    assert_eq!(
+        role_icon_res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/webp")
+    );
+
+    let member_avatar_res = client
+        .get(format!(
+            "{base}/media/guilds/{guild_id}/users/{user_id}/avatars/{}.webp?size=64",
+            png_media.asset_hash
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(member_avatar_res.status(), StatusCode::OK);
+    assert_eq!(
+        member_avatar_res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/webp")
+    );
+
+    let member_banner_res = client
+        .get(format!(
+            "{base}/media/guilds/{guild_id}/users/{user_id}/banners/{}.webp",
+            png_media.asset_hash
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(member_banner_res.status(), StatusCode::OK);
+    assert_eq!(
+        member_banner_res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/webp")
+    );
+
+    let sticker_static = client
+        .get(format!("{base}/media/stickers/{sticker_id}.webp"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sticker_static.status(), StatusCode::OK);
+    assert_eq!(
+        sticker_static
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/webp")
+    );
+
+    let sticker_anim = client
+        .get(format!(
+            "{base}/media/stickers/{sticker_id}.webp?animated=true"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sticker_anim.status(), StatusCode::OK);
+    assert_eq!(
+        sticker_anim
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/gif")
+    );
+
     // 5. Invalid format, missing asset, and path traversal return 404
     for bad_path in [
         format!("/media/avatars/{user_id}/{}.svg", png_media.asset_hash),
         "/media/avatars/not-a-snowflake/0123abcd.webp".to_string(),
         format!("/media/avatars/{user_id}/../secret.webp"),
         "/media/emojis/999999999999999999.webp".to_string(),
+        "/media/stickers/999999999999999999.webp".to_string(),
+        "/media/role-icons/not-a-snowflake/0123abcd.webp".to_string(),
+        format!("/media/guilds/{guild_id}/users/not-a-snowflake/avatars/0123abcd.webp"),
     ] {
         let bad_res = client
             .get(format!("{base}{bad_path}"))

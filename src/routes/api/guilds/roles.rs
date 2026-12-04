@@ -6,6 +6,7 @@ use axum::{
 };
 
 use crate::AppState;
+use crate::constants::limits::MAX_ASSET_BODY_SINGLE_BYTES;
 use crate::error::AppError;
 use crate::extractors::{AppJson, AuditReason, AuthUser, FluxerFeatures};
 use crate::models::rest::roles::{
@@ -13,6 +14,7 @@ use crate::models::rest::roles::{
 };
 use crate::models::role::Role;
 use crate::services::role;
+use axum::extract::DefaultBodyLimit;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -20,13 +22,19 @@ pub fn router() -> Router<AppState> {
             "/",
             get(get_roles)
                 .post(create_role)
-                .patch(modify_role_positions),
+                .patch(modify_role_positions)
+                .layer(DefaultBodyLimit::max(MAX_ASSET_BODY_SINGLE_BYTES)),
         )
         .route(
             "/hoist-positions",
             patch(modify_role_hoist_positions).delete(reset_role_hoist_positions),
         )
-        .route("/{role_id}", patch(update_role).delete(delete_role))
+        .route(
+            "/{role_id}",
+            patch(update_role)
+                .delete(delete_role)
+                .layer(DefaultBodyLimit::max(MAX_ASSET_BODY_SINGLE_BYTES)),
+        )
 }
 
 async fn get_roles(

@@ -87,6 +87,11 @@ pub struct UpdateGuildRequest {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub banner: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub splash: Option<Option<String>>,
+    pub splash_card_alignment: Option<u8>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub embed_splash: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub description: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub system_channel_id: Option<Option<String>>,
@@ -116,6 +121,12 @@ pub struct UpdateCurrentMemberRequest {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub nick: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub avatar: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub banner: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub accent_color: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub communication_disabled_until: Option<Option<TimestampInput>>,
 }
 
@@ -123,6 +134,12 @@ pub struct UpdateCurrentMemberRequest {
 pub struct UpdateGuildMemberRequest {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub nick: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub avatar: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub banner: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub accent_color: Option<Option<u32>>,
     pub roles: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub communication_disabled_until: Option<Option<TimestampInput>>,

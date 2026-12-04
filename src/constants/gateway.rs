@@ -185,6 +185,7 @@ pub mod events {
     pub const GUILD_ROLE_UPDATE_BULK: &str = "GUILD_ROLE_UPDATE_BULK";
     pub const GUILD_ROLE_DELETE: &str = "GUILD_ROLE_DELETE";
     pub const GUILD_EMOJIS_UPDATE: &str = "GUILD_EMOJIS_UPDATE";
+    pub const GUILD_STICKERS_UPDATE: &str = "GUILD_STICKERS_UPDATE";
     pub const GUILD_MEMBER_ADD: &str = "GUILD_MEMBER_ADD";
     pub const GUILD_MEMBER_UPDATE: &str = "GUILD_MEMBER_UPDATE";
     pub const GUILD_MEMBER_REMOVE: &str = "GUILD_MEMBER_REMOVE";

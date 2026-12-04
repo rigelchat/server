@@ -19,7 +19,9 @@ use crate::models::invite::{InviteChannel, InviteGuild, InviteMetadata, InviteRe
 use crate::models::rest::invites::CreateInviteRequest;
 use crate::models::serde_helpers::millis_to_iso;
 use crate::models::user::PartialUser;
-use crate::services::entitlement_service::{visible_guild_banner, visible_guild_icon};
+use crate::services::entitlement_service::{
+    visible_guild_banner, visible_guild_embed_splash, visible_guild_icon, visible_guild_splash,
+};
 use crate::services::{audit_log_service, member_service, permission_service, thread};
 use crate::settings::RuntimeSettings;
 
@@ -29,6 +31,10 @@ const SELECT_INVITE_COLS: &str = r#"
         i.uses, i.max_uses, i.created_at, i.expires_at,
         g.name AS guild_name, g.icon AS guild_icon, g.banner AS guild_banner,
         g.banner_width AS guild_banner_width, g.banner_height AS guild_banner_height,
+        g.splash AS guild_splash, g.splash_width AS guild_splash_width,
+        g.splash_height AS guild_splash_height, g.splash_card_alignment AS guild_splash_card_alignment,
+        g.embed_splash AS guild_embed_splash, g.embed_splash_width AS guild_embed_splash_width,
+        g.embed_splash_height AS guild_embed_splash_height,
         g.description AS guild_description, g.discoverable AS guild_discoverable,
         g.feature_flags AS guild_feature_flags,
         c.name AS channel_name, c.type AS channel_type,
@@ -57,6 +63,13 @@ struct InviteRow {
     guild_banner: Option<String>,
     guild_banner_width: Option<u32>,
     guild_banner_height: Option<u32>,
+    guild_splash: Option<String>,
+    guild_splash_width: Option<u32>,
+    guild_splash_height: Option<u32>,
+    guild_splash_card_alignment: u8,
+    guild_embed_splash: Option<String>,
+    guild_embed_splash_width: Option<u32>,
+    guild_embed_splash_height: Option<u32>,
     guild_description: Option<String>,
     guild_discoverable: bool,
     guild_feature_flags: u32,
@@ -92,6 +105,19 @@ impl InviteRow {
             self.guild_banner_height,
             &features,
         );
+        let (guild_splash, guild_splash_width, guild_splash_height) = visible_guild_splash(
+            self.guild_splash.as_deref(),
+            self.guild_splash_width,
+            self.guild_splash_height,
+            &features,
+        );
+        let (guild_embed_splash, guild_embed_splash_width, guild_embed_splash_height) =
+            visible_guild_embed_splash(
+                self.guild_embed_splash.as_deref(),
+                self.guild_embed_splash_width,
+                self.guild_embed_splash_height,
+                &features,
+            );
         InviteResponse {
             code: self.code,
             kind: InviteType::Guild,
@@ -102,13 +128,13 @@ impl InviteRow {
                 banner: guild_banner,
                 banner_width: guild_banner_width,
                 banner_height: guild_banner_height,
-                splash: None,
-                splash_width: None,
-                splash_height: None,
-                splash_card_alignment: 0,
-                embed_splash: None,
-                embed_splash_width: None,
-                embed_splash_height: None,
+                splash: guild_splash,
+                splash_width: guild_splash_width,
+                splash_height: guild_splash_height,
+                splash_card_alignment: self.guild_splash_card_alignment,
+                embed_splash: guild_embed_splash,
+                embed_splash_width: guild_embed_splash_width,
+                embed_splash_height: guild_embed_splash_height,
                 features,
                 badge_ids: vec![],
                 description: self.guild_description,

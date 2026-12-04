@@ -28,6 +28,7 @@ use crate::models::rest::discovery::{
     DiscoverySearchQuery, DiscoveryStatusResponse, EditDiscoveryApplicationRequest,
     GuildDiscoveryResponse,
 };
+use crate::services::entitlement_service::visible_guild_splash;
 use crate::services::permission_service;
 use crate::utils::snowflake::validate_snowflake;
 use crate::utils::validation::reject_control_chars;
@@ -59,6 +60,7 @@ struct LegacyDiscoverableGuildRow {
     name: String,
     icon: Option<String>,
     banner: Option<String>,
+    splash: Option<String>,
     description: Option<String>,
     member_count: i64,
     feature_flags: u32,
@@ -545,7 +547,7 @@ pub async fn get_discoverable_guilds(
     let rows = sqlx::query_as::<_, LegacyDiscoverableGuildRow>(
         r#"
         SELECT
-            g.id, g.name, g.icon, g.banner,
+            g.id, g.name, g.icon, g.banner, g.splash,
             COALESCE(da.description, g.description) AS description,
             (SELECT COUNT(*) FROM guild_members gm WHERE gm.guild_id = g.id) AS member_count,
             g.feature_flags
@@ -567,19 +569,21 @@ pub async fn get_discoverable_guilds(
         .into_iter()
         .map(|row| {
             let presence_count = online_counts.get(&row.id).copied().unwrap_or(0);
+            let features = effective_guild_features(
+                true,
+                row.feature_flags,
+                settings.community.premium_everyone,
+            );
+            let (splash, _, _) = visible_guild_splash(row.splash.as_deref(), None, None, &features);
             RestDiscoverableGuild {
                 id: row.id,
                 name: row.name,
                 description: row.description,
                 icon: row.icon,
                 banner: row.banner,
-                splash: None,
+                splash,
                 discovery_splash: None,
-                features: effective_guild_features(
-                    true,
-                    row.feature_flags,
-                    settings.community.premium_everyone,
-                ),
+                features,
                 approximate_presence_count: presence_count,
                 approximate_member_count: row.member_count.max(0) as u64,
                 premium_subscription_count: 0,

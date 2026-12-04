@@ -4,6 +4,7 @@ use sqlx::FromRow;
 
 use crate::models::serde_helpers::{millis_to_iso, serialize_millis_iso};
 use crate::models::user::PartialUser;
+use crate::services::entitlement_service::UserEntitlement;
 use crate::settings::RuntimeSettings;
 
 pub fn is_timeout_active(until_ms: Option<u64>, now_ms: u64) -> bool {
@@ -14,6 +15,9 @@ pub fn is_timeout_active(until_ms: Option<u64>, now_ms: u64) -> bool {
 pub struct GuildMemberRow {
     pub joined_at: u64,
     pub nick: Option<String>,
+    pub avatar: Option<String>,
+    pub banner: Option<String>,
+    pub accent_color: Option<u32>,
     pub communication_disabled_until: Option<u64>,
 }
 
@@ -28,6 +32,9 @@ pub struct GuildMemberUserRow {
     pub user_id: String,
     pub joined_at: u64,
     pub nick: Option<String>,
+    pub member_avatar: Option<String>,
+    pub member_banner: Option<String>,
+    pub member_accent_color: Option<u32>,
     pub communication_disabled_until: Option<u64>,
     pub username: String,
     pub discriminator: String,
@@ -42,7 +49,9 @@ pub struct GuildMemberUserRow {
 impl GuildMemberUserRow {
     pub const SELECT_FROM: &'static str = r#"
         SELECT
-            gm.user_id, gm.joined_at, gm.nick, gm.communication_disabled_until,
+            gm.user_id, gm.joined_at, gm.nick,
+            gm.avatar AS member_avatar, gm.banner AS member_banner, gm.accent_color AS member_accent_color,
+            gm.communication_disabled_until,
             u.username, u.discriminator, u.global_name, u.avatar, u.avatar_color, u.bot, u.public_flags, u.premium_flags
         FROM guild_members gm
         INNER JOIN users u ON u.id = gm.user_id
@@ -70,9 +79,17 @@ impl GuildMemberUserRow {
         let joined_at = self.joined_at;
         let nick = self.nick.clone();
         let communication_disabled_until = self.communication_disabled_until;
+        let entitlement = UserEntitlement::resolve(settings, self.bot, self.premium_flags);
+        let (member_avatar, member_banner, member_accent_color) = entitlement
+            .visible_guild_profile(
+                self.member_avatar.as_deref(),
+                self.member_banner.as_deref(),
+                self.member_accent_color,
+            );
         GuildMemberResponse {
             user: self.into_partial_user_with_settings(settings),
-            member: GuildMemberFields::new(nick, roles, joined_at, communication_disabled_until),
+            member: GuildMemberFields::new(nick, roles, joined_at, communication_disabled_until)
+                .with_guild_profile(member_avatar, member_banner, member_accent_color),
         }
     }
 }
@@ -115,6 +132,18 @@ impl GuildMemberFields {
             deaf: false,
             communication_disabled_until: communication_disabled_until.map(millis_to_iso),
         }
+    }
+
+    pub fn with_guild_profile(
+        mut self,
+        avatar: Option<String>,
+        banner: Option<String>,
+        accent_color: Option<u32>,
+    ) -> Self {
+        self.avatar = avatar;
+        self.banner = banner;
+        self.accent_color = accent_color;
+        self
     }
 }
 

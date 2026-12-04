@@ -2,7 +2,7 @@
 
 use sqlx::mysql::MySqlPool;
 
-fn validate_sql_identifier(ident: &str) -> Result<&str, sqlx::Error> {
+pub(super) fn validate_sql_identifier(ident: &str) -> Result<&str, sqlx::Error> {
     if ident.is_empty() || ident.len() > 64 {
         return Err(sqlx::Error::Protocol(format!(
             "Invalid SQL identifier length: '{ident}'"
@@ -151,6 +151,35 @@ pub(super) async fn ensure_foreign_key(
         sqlx::query(alter_sql).execute(pool).await?;
     }
     Ok(())
+}
+
+pub(super) async fn column_charset_and_collation(
+    pool: &MySqlPool,
+    table: &str,
+    column_name: &str,
+) -> Result<(String, String), sqlx::Error> {
+    let raw: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        r#"
+        SELECT CHARACTER_SET_NAME, COLLATION_NAME
+        FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = ?
+          AND COLUMN_NAME = ?
+        LIMIT 1
+        "#,
+    )
+    .bind(table)
+    .bind(column_name)
+    .fetch_optional(pool)
+    .await?;
+
+    let (charset, collation) = match raw {
+        Some((Some(cs), Some(coll))) => (cs, coll),
+        _ => ("utf8mb4".to_string(), "utf8mb4_unicode_ci".to_string()),
+    };
+    validate_sql_identifier(&charset)?;
+    validate_sql_identifier(&collation)?;
+    Ok((charset, collation))
 }
 
 pub(super) async fn drop_foreign_key_if_exists(

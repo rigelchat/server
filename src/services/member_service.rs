@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -18,13 +19,19 @@ use crate::models::gateway::events::{
     GuildDeleteEvent, GuildMemberAddEvent, GuildMemberRemoveEvent, GuildMemberRemoveUser,
     GuildMemberUpdateEvent, ThreadMembersUpdateEvent,
 };
-use crate::models::guild_member::{GuildMemberResponse, GuildMemberUserRow, is_timeout_active};
+use crate::models::guild_member::{
+    GuildMemberFields, GuildMemberResponse, GuildMemberUserRow, is_timeout_active,
+};
 use crate::models::rest::guilds::{UpdateCurrentMemberRequest, UpdateGuildMemberRequest};
 use crate::models::serde_helpers::{TimestampInput, millis_to_iso};
+use crate::services::media_service::{
+    self, MediaPatch, MediaStorageTarget, MediaUploadKind, strip_animation_prefix,
+};
 use crate::services::{
     audit_log_service, entitlement_service, guild, permission_service, queries, role,
 };
 use crate::utils::snowflake::validate_snowflake;
+use crate::utils::validation::validate_color_opt;
 
 pub async fn is_member_conn(
     conn: &mut MySqlConnection,
@@ -374,6 +381,7 @@ pub async fn after_member_removed(
     user_id: &str,
     removed_threads: Vec<RemovedThreadMember>,
 ) {
+    media_service::delete_member_media_dir(&state.config.media_dir, guild_id, user_id).await;
     state.remove_user_guild(user_id, guild_id).await;
     crate::gateway::handlers::lazy_request::refresh_guild_member_lists(state, guild_id).await;
 
@@ -776,6 +784,282 @@ pub async fn ensure_not_timed_out(
     ensure_not_timed_out_conn(&mut conn, guild_id, user_id, perms).await
 }
 
+struct PreparedMemberProfilePatch {
+    avatar: MediaPatch,
+    banner: MediaPatch,
+    accent_color: Option<Option<u32>>,
+    avatar_written: bool,
+    banner_written: bool,
+}
+
+impl PreparedMemberProfilePatch {
+    fn has_any_change_request(&self) -> bool {
+        !matches!(self.avatar, MediaPatch::Unchanged)
+            || !matches!(self.banner, MediaPatch::Unchanged)
+            || self.accent_color.is_some()
+    }
+
+    fn has_self_perk_modification(&self) -> bool {
+        matches!(self.avatar, MediaPatch::Upload(_))
+            || matches!(self.banner, MediaPatch::Upload(_))
+            || matches!(self.accent_color, Some(Some(_)))
+    }
+}
+
+async fn prepare_member_profile_patch(
+    state: &AppState,
+    guild_id: &str,
+    target_user_id: &str,
+    is_self: bool,
+    avatar_input: &Option<Option<String>>,
+    banner_input: &Option<Option<String>>,
+    accent_color: Option<Option<u32>>,
+) -> Result<PreparedMemberProfilePatch, AppError> {
+    let settings = state.settings();
+    let uploads_enabled = settings.media.uploads_enabled;
+    media_service::ensure_patch_upload_allowed(uploads_enabled, "avatar", avatar_input)?;
+    media_service::ensure_patch_upload_allowed(uploads_enabled, "banner", banner_input)?;
+    if let Some(color_opt) = accent_color {
+        validate_color_opt("accent_color", color_opt)?;
+    }
+
+    let has_non_empty_avatar = matches!(avatar_input, Some(Some(raw)) if !raw.trim().is_empty());
+    let has_non_empty_banner = matches!(banner_input, Some(Some(raw)) if !raw.trim().is_empty());
+    let has_set_accent = matches!(accent_color, Some(Some(_)));
+
+    if !is_self {
+        if has_non_empty_avatar || has_non_empty_banner || has_set_accent {
+            return Err(AppError::missing_permissions());
+        }
+        return Ok(PreparedMemberProfilePatch {
+            avatar: MediaPatch::parse("avatar", avatar_input, MediaUploadKind::MemberAvatar)
+                .await?,
+            banner: MediaPatch::parse("banner", banner_input, MediaUploadKind::MemberBanner)
+                .await?,
+            accent_color,
+            avatar_written: false,
+            banner_written: false,
+        });
+    }
+
+    if has_non_empty_avatar || has_non_empty_banner || has_set_accent {
+        let pre_entitlement =
+            entitlement_service::fetch_user_entitlement(&state.db, &settings, target_user_id)
+                .await?
+                .ok_or_else(AppError::unknown_user)?;
+        if !pre_entitlement.per_guild_profiles {
+            let field = if has_non_empty_avatar {
+                "avatar"
+            } else if has_non_empty_banner {
+                "banner"
+            } else {
+                "accent_color"
+            };
+            return Err(AppError::validation(
+                field,
+                ValidationCode::PerGuildProfilesRequirePremium,
+                "Per-guild profiles require premium.",
+            ));
+        }
+    }
+
+    let avatar = MediaPatch::parse("avatar", avatar_input, MediaUploadKind::MemberAvatar).await?;
+    let banner = MediaPatch::parse("banner", banner_input, MediaUploadKind::MemberBanner).await?;
+
+    let media_dir = state.config.media_dir.as_str();
+    let mut avatar_written = false;
+    if let MediaPatch::Upload(ref decoded) = avatar {
+        let target = MediaStorageTarget::MemberAvatar {
+            guild_id,
+            user_id: target_user_id,
+            storage_hash: &decoded.storage_hash,
+        };
+        avatar_written =
+            media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await?;
+    }
+
+    let mut banner_written = false;
+    if let MediaPatch::Upload(ref decoded) = banner {
+        let target = MediaStorageTarget::MemberBanner {
+            guild_id,
+            user_id: target_user_id,
+            storage_hash: &decoded.storage_hash,
+        };
+        match media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await
+        {
+            Ok(written) => banner_written = written,
+            Err(err) => {
+                if avatar_written && let MediaPatch::Upload(ref av) = avatar {
+                    media_service::remove_file_best_effort(
+                        media_dir,
+                        &MediaStorageTarget::MemberAvatar {
+                            guild_id,
+                            user_id: target_user_id,
+                            storage_hash: &av.storage_hash,
+                        },
+                    )
+                    .await;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(PreparedMemberProfilePatch {
+        avatar,
+        banner,
+        accent_color,
+        avatar_written,
+        banner_written,
+    })
+}
+
+async fn cleanup_written_member_media(
+    media_dir: &str,
+    guild_id: &str,
+    user_id: &str,
+    patch: &PreparedMemberProfilePatch,
+) {
+    if patch.avatar_written
+        && let MediaPatch::Upload(ref decoded) = patch.avatar
+    {
+        media_service::remove_file_best_effort(
+            media_dir,
+            &MediaStorageTarget::MemberAvatar {
+                guild_id,
+                user_id,
+                storage_hash: &decoded.storage_hash,
+            },
+        )
+        .await;
+    }
+    if patch.banner_written
+        && let MediaPatch::Upload(ref decoded) = patch.banner
+    {
+        media_service::remove_file_best_effort(
+            media_dir,
+            &MediaStorageTarget::MemberBanner {
+                guild_id,
+                user_id,
+                storage_hash: &decoded.storage_hash,
+            },
+        )
+        .await;
+    }
+}
+
+async fn delete_replaced_member_media(
+    media_dir: &str,
+    guild_id: &str,
+    user_id: &str,
+    old_avatar: Option<&str>,
+    old_banner: Option<&str>,
+    patch: &PreparedMemberProfilePatch,
+) {
+    if !matches!(patch.avatar, MediaPatch::Unchanged) {
+        let old_target =
+            old_avatar
+                .map(strip_animation_prefix)
+                .map(|h| MediaStorageTarget::MemberAvatar {
+                    guild_id,
+                    user_id,
+                    storage_hash: h,
+                });
+        media_service::delete_asset_file_if_replaced(
+            media_dir,
+            old_target,
+            old_avatar,
+            patch.avatar.new_hash(),
+        )
+        .await;
+    }
+    if !matches!(patch.banner, MediaPatch::Unchanged) {
+        let old_target =
+            old_banner
+                .map(strip_animation_prefix)
+                .map(|h| MediaStorageTarget::MemberBanner {
+                    guild_id,
+                    user_id,
+                    storage_hash: h,
+                });
+        media_service::delete_asset_file_if_replaced(
+            media_dir,
+            old_target,
+            old_banner,
+            patch.banner.new_hash(),
+        )
+        .await;
+    }
+}
+
+async fn verify_tx_per_guild_profiles(
+    conn: &mut MySqlConnection,
+    settings: &crate::settings::RuntimeSettings,
+    user_id: &str,
+    patch: &PreparedMemberProfilePatch,
+) -> Result<(), AppError> {
+    if !patch.has_self_perk_modification() {
+        return Ok(());
+    }
+    let user_row: Option<(bool, u32)> =
+        sqlx::query_as("SELECT bot, premium_flags FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((is_bot, premium_flags)) = user_row else {
+        return Err(AppError::unknown_user());
+    };
+    let entitlement =
+        entitlement_service::UserEntitlement::resolve(settings, is_bot, premium_flags);
+    if !entitlement.per_guild_profiles {
+        let field = if matches!(patch.avatar, MediaPatch::Upload(_)) {
+            "avatar"
+        } else if matches!(patch.banner, MediaPatch::Upload(_)) {
+            "banner"
+        } else {
+            "accent_color"
+        };
+        return Err(AppError::validation(
+            field,
+            ValidationCode::PerGuildProfilesRequirePremium,
+            "Per-guild profiles require premium.",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_next_member_profile(
+    current_avatar: Option<&str>,
+    current_banner: Option<&str>,
+    current_accent_color: Option<u32>,
+    patch: &PreparedMemberProfilePatch,
+) -> (Option<String>, Option<String>, Option<u32>) {
+    let next_avatar = match &patch.avatar {
+        MediaPatch::Unchanged => current_avatar.map(str::to_string),
+        MediaPatch::Clear => None,
+        MediaPatch::Upload(decoded) => Some(decoded.asset_hash.clone()),
+    };
+    let next_banner = match &patch.banner {
+        MediaPatch::Unchanged => current_banner.map(str::to_string),
+        MediaPatch::Clear => None,
+        MediaPatch::Upload(decoded) => Some(decoded.asset_hash.clone()),
+    };
+    let next_accent_color = match patch.accent_color {
+        None => current_accent_color,
+        Some(color) => color,
+    };
+    (next_avatar, next_banner, next_accent_color)
+}
+
+#[derive(sqlx::FromRow)]
+struct MemberLockRow {
+    nick: Option<String>,
+    avatar: Option<String>,
+    banner: Option<String>,
+    accent_color: Option<u32>,
+    communication_disabled_until: Option<u64>,
+}
+
 pub async fn update_current_member(
     state: &AppState,
     guild_id: &str,
@@ -788,49 +1072,165 @@ pub async fn update_current_member(
         return Err(AppError::missing_permissions());
     }
 
-    let mut changed = false;
-    let mut prev_nick: Option<String> = None;
-    let mut updated_nick: Option<String> = None;
-    if let Some(nick_opt) = payload.nick {
-        let next_nick = normalize_nick_opt(nick_opt.as_deref())?;
-        let row: Option<(Option<String>, Option<u64>)> = sqlx::query_as(
-            "SELECT nick, communication_disabled_until FROM guild_members WHERE guild_id = ? AND user_id = ?",
+    let next_nick_req = match payload.nick {
+        Some(nick_opt) => Some(normalize_nick_opt(nick_opt.as_deref())?),
+        None => None,
+    };
+    let profile_patch = prepare_member_profile_patch(
+        state,
+        guild_id,
+        user_id,
+        true,
+        &payload.avatar,
+        &payload.banner,
+        payload.accent_color,
+    )
+    .await?;
+
+    let settings = state.settings();
+    if next_nick_req.is_none() && !profile_patch.has_any_change_request() {
+        return fetch_member_response(state, guild_id, user_id).await;
+    }
+
+    struct CurrentMemberTxOutcome {
+        member: GuildMemberResponse,
+        changed: bool,
+        prev_nick: Option<String>,
+        prev_avatar: Option<String>,
+        prev_banner: Option<String>,
+        prev_accent: Option<u32>,
+        updated_nick: Option<String>,
+        updated_avatar: Option<String>,
+        updated_banner: Option<String>,
+        updated_accent: Option<u32>,
+    }
+
+    let media_dir = state.config.media_dir.as_str();
+    let res: Result<CurrentMemberTxOutcome, AppError> = async {
+        let mut tx = state.db.begin().await?;
+        verify_tx_per_guild_profiles(&mut tx, &settings, user_id, &profile_patch).await?;
+
+        let current = sqlx::query_as::<_, MemberLockRow>(
+            "SELECT nick, avatar, banner, accent_color, communication_disabled_until FROM guild_members WHERE guild_id = ? AND user_id = ? FOR UPDATE",
         )
         .bind(guild_id)
         .bind(user_id)
-        .fetch_optional(&state.db)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::unknown_member)?;
 
-        let Some((current_nick, current_timeout)) = row else {
-            return Err(AppError::unknown_member());
-        };
+        let mut changed = false;
+        let mut final_nick = current.nick.clone();
+        let mut final_avatar = current.avatar.clone();
+        let mut final_banner = current.banner.clone();
+        let mut final_accent = current.accent_color;
 
-        if perms.contains(PermissionFlags::CHANGE_NICKNAME) {
-            let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let check_not_timed_out = || -> Result<(), AppError> {
             if !perms.contains(PermissionFlags::ADMINISTRATOR)
-                && is_timeout_active(current_timeout, now_ms)
+                && is_timeout_active(current.communication_disabled_until, now_ms)
             {
                 return Err(AppError::communication_disabled());
             }
-            if current_nick != next_nick {
+            Ok(())
+        };
+
+        if let Some(next_nick) = next_nick_req
+            && perms.contains(PermissionFlags::CHANGE_NICKNAME)
+        {
+            check_not_timed_out()?;
+            if current.nick != next_nick {
                 sqlx::query("UPDATE guild_members SET nick = ? WHERE guild_id = ? AND user_id = ?")
                     .bind(&next_nick)
                     .bind(guild_id)
                     .bind(user_id)
-                    .execute(&state.db)
+                    .execute(&mut *tx)
                     .await?;
-                prev_nick = current_nick;
-                updated_nick = next_nick;
+                final_nick = next_nick;
                 changed = true;
             }
         }
-    }
 
-    let member = fetch_member_response(state, guild_id, user_id).await?;
-    if changed {
-        let prev_snap = member_nick_audit_snapshot(user_id, prev_nick.as_deref());
-        let next_snap = member_nick_audit_snapshot(user_id, updated_nick.as_deref());
-        dispatch_member_update(state, guild_id, member.clone()).await;
+        if profile_patch.has_any_change_request() {
+            check_not_timed_out()?;
+            let (next_avatar, next_banner, next_accent) = resolve_next_member_profile(
+                current.avatar.as_deref(),
+                current.banner.as_deref(),
+                current.accent_color,
+                &profile_patch,
+            );
+            if next_avatar != current.avatar
+                || next_banner != current.banner
+                || next_accent != current.accent_color
+            {
+                sqlx::query(
+                    "UPDATE guild_members SET avatar = ?, banner = ?, accent_color = ? WHERE guild_id = ? AND user_id = ?",
+                )
+                .bind(&next_avatar)
+                .bind(&next_banner)
+                .bind(next_accent)
+                .bind(guild_id)
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+                final_avatar = next_avatar;
+                final_banner = next_banner;
+                final_accent = next_accent;
+                changed = true;
+            }
+        }
+
+        let member = fetch_member_response_tx(&mut tx, &settings, guild_id, user_id).await?;
+        tx.commit().await?;
+        Ok(CurrentMemberTxOutcome {
+            member,
+            changed,
+            prev_nick: current.nick,
+            prev_avatar: current.avatar,
+            prev_banner: current.banner,
+            prev_accent: current.accent_color,
+            updated_nick: final_nick,
+            updated_avatar: final_avatar,
+            updated_banner: final_banner,
+            updated_accent: final_accent,
+        })
+    }
+    .await;
+
+    let outcome = match res {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            cleanup_written_member_media(media_dir, guild_id, user_id, &profile_patch).await;
+            return Err(err);
+        }
+    };
+
+    delete_replaced_member_media(
+        media_dir,
+        guild_id,
+        user_id,
+        outcome.prev_avatar.as_deref(),
+        outcome.prev_banner.as_deref(),
+        &profile_patch,
+    )
+    .await;
+
+    if outcome.changed {
+        let prev_snap = member_current_audit_snapshot(
+            user_id,
+            outcome.prev_nick.as_deref(),
+            outcome.prev_avatar.as_deref(),
+            outcome.prev_banner.as_deref(),
+            outcome.prev_accent,
+        );
+        let next_snap = member_current_audit_snapshot(
+            user_id,
+            outcome.updated_nick.as_deref(),
+            outcome.updated_avatar.as_deref(),
+            outcome.updated_banner.as_deref(),
+            outcome.updated_accent,
+        );
+        dispatch_member_update(state, guild_id, outcome.member.clone()).await;
         audit_log_service::record_best_effort(
             state,
             audit_log_service::RecordAuditLog {
@@ -848,15 +1248,33 @@ pub async fn update_current_member(
         )
         .await;
     }
-    Ok(member)
+    Ok(outcome.member)
 }
 
-fn member_nick_audit_snapshot(user_id: &str, nick: Option<&str>) -> Vec<(&'static str, Value)> {
+fn member_current_audit_snapshot(
+    user_id: &str,
+    nick: Option<&str>,
+    avatar: Option<&str>,
+    banner: Option<&str>,
+    accent_color: Option<u32>,
+) -> Vec<(&'static str, Value)> {
     vec![
         ("user_id", Value::String(user_id.to_string())),
         (
             "nick",
             nick.map_or(Value::Null, |n| Value::String(n.to_string())),
+        ),
+        (
+            "avatar",
+            avatar.map_or(Value::Null, |a| Value::String(a.to_string())),
+        ),
+        (
+            "banner",
+            banner.map_or(Value::Null, |b| Value::String(b.to_string())),
+        ),
+        (
+            "accent_color",
+            accent_color.map_or(Value::Null, |c| Value::Number(c.into())),
         ),
     ]
 }
@@ -873,9 +1291,13 @@ fn member_roles_audit_snapshot(user_id: &str, roles: &[String]) -> Vec<(&'static
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn member_full_audit_snapshot(
     user_id: &str,
     nick: Option<&str>,
+    avatar: Option<&str>,
+    banner: Option<&str>,
+    accent_color: Option<u32>,
     roles: &[String],
     timeout_ms: Option<u64>,
 ) -> Vec<(&'static str, Value)> {
@@ -888,6 +1310,18 @@ fn member_full_audit_snapshot(
             nick.map_or(Value::Null, |n| Value::String(n.to_string())),
         ),
         (
+            "avatar",
+            avatar.map_or(Value::Null, |a| Value::String(a.to_string())),
+        ),
+        (
+            "banner",
+            banner.map_or(Value::Null, |b| Value::String(b.to_string())),
+        ),
+        (
+            "accent_color",
+            accent_color.map_or(Value::Null, |c| Value::Number(c.into())),
+        ),
+        (
             "roles",
             Value::Array(sorted.into_iter().map(Value::String).collect()),
         ),
@@ -896,6 +1330,44 @@ fn member_full_audit_snapshot(
             timeout_ms.map_or(Value::Null, |ts| Value::String(millis_to_iso(ts))),
         ),
     ]
+}
+
+async fn ensure_actor_outranks_target_tx(
+    conn: &mut MySqlConnection,
+    guild_id: &str,
+    actor_id: &str,
+    target_user_id: &str,
+    owner_id: &str,
+    cached_actor_highest: &mut Option<u32>,
+    cached_target_highest: &mut Option<u32>,
+) -> Result<(), AppError> {
+    if actor_id == owner_id {
+        return Ok(());
+    }
+    if target_user_id == owner_id {
+        return Err(AppError::missing_permissions());
+    }
+    let actor_highest = match *cached_actor_highest {
+        Some(pos) => pos,
+        None => {
+            let pos = role::highest_member_role_position(&mut *conn, guild_id, actor_id).await?;
+            *cached_actor_highest = Some(pos);
+            pos
+        }
+    };
+    let target_highest = match *cached_target_highest {
+        Some(pos) => pos,
+        None => {
+            let pos =
+                role::highest_member_role_position(&mut *conn, guild_id, target_user_id).await?;
+            *cached_target_highest = Some(pos);
+            pos
+        }
+    };
+    if actor_highest <= target_highest {
+        return Err(AppError::missing_permissions());
+    }
+    Ok(())
 }
 
 pub async fn update_member(
@@ -934,47 +1406,95 @@ pub async fn update_member(
         return Err(AppError::missing_permissions());
     }
 
-    let mut tx = state.db.begin().await?;
-
-    let owner_id: String = sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ?")
-        .bind(guild_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(AppError::unknown_guild)?;
-
-    let current_row = sqlx::query_as::<_, (Option<String>, Option<u64>)>(
-        "SELECT nick, communication_disabled_until FROM guild_members WHERE guild_id = ? AND user_id = ? FOR UPDATE",
+    let is_self = target_user_id == actor_id;
+    let profile_patch = prepare_member_profile_patch(
+        state,
+        guild_id,
+        target_user_id,
+        is_self,
+        &payload.avatar,
+        &payload.banner,
+        payload.accent_color,
     )
-    .bind(guild_id)
-    .bind(target_user_id)
-    .fetch_optional(&mut *tx)
     .await?;
 
-    let Some((current_nick, current_timeout)) = current_row else {
-        return Err(AppError::unknown_member());
-    };
-    let initial_roles = queries::fetch_member_roles(&mut *tx, guild_id, target_user_id).await?;
-    let mut final_nick = current_nick.clone();
-    let mut final_timeout = current_timeout;
-    let mut final_roles = initial_roles.clone();
+    let settings = state.settings();
+    let media_dir = state.config.media_dir.as_str();
     let timeout_requested = next_timeout_req.is_some();
 
-    let mut changed = false;
-    let is_owner = actor_id == owner_id;
-    let mut cached_actor_highest: Option<u32> = None;
-    let mut cached_target_highest: Option<u32> = None;
+    let res: Result<_, AppError> = async {
+        let mut tx = state.db.begin().await?;
 
-    if let Some(next_nick) = next_nick_req {
-        if target_user_id == actor_id {
-            if actor_perms.contains(PermissionFlags::CHANGE_NICKNAME)
-                || actor_perms.contains(PermissionFlags::MANAGE_NICKNAMES)
-            {
-                if !actor_perms.contains(PermissionFlags::ADMINISTRATOR)
-                    && is_timeout_active(current_timeout, now_ms)
+        let owner_id: String = sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ?")
+            .bind(guild_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::unknown_guild)?;
+
+        let current_row = sqlx::query_as::<_, MemberLockRow>(
+            "SELECT nick, avatar, banner, accent_color, communication_disabled_until FROM guild_members WHERE guild_id = ? AND user_id = ? FOR UPDATE",
+        )
+        .bind(guild_id)
+        .bind(target_user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::unknown_member)?;
+
+        if is_self {
+            verify_tx_per_guild_profiles(&mut tx, &settings, target_user_id, &profile_patch).await?;
+        }
+
+        let initial_roles = queries::fetch_member_roles(&mut *tx, guild_id, target_user_id).await?;
+        let mut final_nick = current_row.nick.clone();
+        let mut final_avatar = current_row.avatar.clone();
+        let mut final_banner = current_row.banner.clone();
+        let mut final_accent = current_row.accent_color;
+        let mut final_timeout = current_row.communication_disabled_until;
+        let mut final_roles = initial_roles.clone();
+
+        let mut changed = false;
+        let is_owner = actor_id == owner_id;
+        let mut cached_actor_highest: Option<u32> = None;
+        let mut cached_target_highest: Option<u32> = None;
+
+        if let Some(next_nick) = next_nick_req {
+            if is_self {
+                if actor_perms.contains(PermissionFlags::CHANGE_NICKNAME)
+                    || actor_perms.contains(PermissionFlags::MANAGE_NICKNAMES)
                 {
-                    return Err(AppError::communication_disabled());
+                    if !actor_perms.contains(PermissionFlags::ADMINISTRATOR)
+                        && is_timeout_active(current_row.communication_disabled_until, now_ms)
+                    {
+                        return Err(AppError::communication_disabled());
+                    }
+                    if current_row.nick != next_nick {
+                        sqlx::query(
+                            "UPDATE guild_members SET nick = ? WHERE guild_id = ? AND user_id = ?",
+                        )
+                        .bind(&next_nick)
+                        .bind(guild_id)
+                        .bind(target_user_id)
+                        .execute(&mut *tx)
+                        .await?;
+                        final_nick = next_nick;
+                        changed = true;
+                    }
                 }
-                if current_nick != next_nick {
+            } else {
+                if !actor_perms.contains(PermissionFlags::MANAGE_NICKNAMES) {
+                    return Err(AppError::missing_permissions());
+                }
+                ensure_actor_outranks_target_tx(
+                    &mut tx,
+                    guild_id,
+                    actor_id,
+                    target_user_id,
+                    &owner_id,
+                    &mut cached_actor_highest,
+                    &mut cached_target_highest,
+                )
+                .await?;
+                if current_row.nick != next_nick {
                     sqlx::query(
                         "UPDATE guild_members SET nick = ? WHERE guild_id = ? AND user_id = ?",
                     )
@@ -987,179 +1507,238 @@ pub async fn update_member(
                     changed = true;
                 }
             }
-        } else {
-            if !actor_perms.contains(PermissionFlags::MANAGE_NICKNAMES) {
-                return Err(AppError::missing_permissions());
-            }
-            if !is_owner {
-                if target_user_id == owner_id {
-                    return Err(AppError::missing_permissions());
-                }
-                let actor_highest =
-                    role::highest_member_role_position(&mut *tx, guild_id, actor_id).await?;
-                cached_actor_highest = Some(actor_highest);
-                let target_highest =
-                    role::highest_member_role_position(&mut *tx, guild_id, target_user_id).await?;
-                cached_target_highest = Some(target_highest);
-                if actor_highest <= target_highest {
-                    return Err(AppError::missing_permissions());
-                }
-            }
-            if current_nick != next_nick {
-                sqlx::query("UPDATE guild_members SET nick = ? WHERE guild_id = ? AND user_id = ?")
-                    .bind(&next_nick)
-                    .bind(guild_id)
-                    .bind(target_user_id)
-                    .execute(&mut *tx)
-                    .await?;
-                final_nick = next_nick;
-                changed = true;
-            }
         }
-    }
 
-    if let Some(next_timeout) = next_timeout_req {
-        let target_perms =
-            permission_service::compute_guild_permissions_conn(&mut tx, guild_id, target_user_id)
+        if profile_patch.has_any_change_request() {
+            if is_self {
+                if !actor_perms.contains(PermissionFlags::ADMINISTRATOR)
+                    && is_timeout_active(current_row.communication_disabled_until, now_ms)
+                {
+                    return Err(AppError::communication_disabled());
+                }
+            } else {
+                if !actor_perms.contains(PermissionFlags::MANAGE_NICKNAMES) {
+                    return Err(AppError::missing_permissions());
+                }
+                ensure_actor_outranks_target_tx(
+                    &mut tx,
+                    guild_id,
+                    actor_id,
+                    target_user_id,
+                    &owner_id,
+                    &mut cached_actor_highest,
+                    &mut cached_target_highest,
+                )
                 .await?;
-        if target_perms.contains(PermissionFlags::ADMINISTRATOR) {
-            return Err(AppError::missing_permissions());
-        }
-        if !is_owner {
-            let actor_highest = match cached_actor_highest {
-                Some(pos) => pos,
-                None => {
-                    let pos =
-                        role::highest_member_role_position(&mut *tx, guild_id, actor_id).await?;
-                    cached_actor_highest = Some(pos);
-                    pos
-                }
-            };
-            let target_highest = match cached_target_highest {
-                Some(pos) => pos,
-                None => {
-                    role::highest_member_role_position(&mut *tx, guild_id, target_user_id).await?
-                }
-            };
-            if actor_highest <= target_highest {
-                return Err(AppError::missing_permissions());
-            }
-        }
-
-        if current_timeout != next_timeout {
-            sqlx::query(
-                "UPDATE guild_members SET communication_disabled_until = ? WHERE guild_id = ? AND user_id = ?",
-            )
-            .bind(next_timeout)
-            .bind(guild_id)
-            .bind(target_user_id)
-            .execute(&mut *tx)
-            .await?;
-            final_timeout = next_timeout;
-            changed = true;
-        }
-    }
-
-    if let Some(raw_roles) = payload.roles {
-        if !actor_perms.contains(PermissionFlags::MANAGE_ROLES) {
-            return Err(AppError::missing_permissions());
-        }
-        if raw_roles.len() > MAX_GUILD_ROLES as usize {
-            return Err(AppError::validation(
-                "roles",
-                ValidationCode::InvalidFormat,
-                "Too many roles specified.",
-            ));
-        }
-        if raw_roles.iter().any(|r| r == guild_id) {
-            return Err(AppError::validation(
-                "roles",
-                ValidationCode::InvalidRoleId,
-                "Cannot assign the @everyone role.",
-            ));
-        }
-
-        let guild_roles = sqlx::query_as::<_, (String, u32)>(
-            "SELECT id, position FROM roles WHERE guild_id = ? AND id != ?",
-        )
-        .bind(guild_id)
-        .bind(guild_id)
-        .fetch_all(&mut *tx)
-        .await?;
-        let role_pos_by_id: HashMap<String, u32> = guild_roles.into_iter().collect();
-
-        let mut seen = HashSet::new();
-        let mut next_roles = Vec::new();
-        for rid in raw_roles {
-            if role_pos_by_id.contains_key(&rid) && seen.insert(rid.clone()) {
-                next_roles.push(rid);
-            }
-        }
-
-        let current_roles: Vec<String> = sqlx::query_scalar(
-            "SELECT role_id FROM guild_member_roles WHERE guild_id = ? AND user_id = ? AND role_id != ?",
-        )
-        .bind(guild_id)
-        .bind(target_user_id)
-        .bind(guild_id)
-        .fetch_all(&mut *tx)
-        .await?;
-        let current_set: HashSet<String> = current_roles.into_iter().collect();
-
-        if seen != current_set {
-            if !is_owner {
-                let actor_highest = match cached_actor_highest {
-                    Some(pos) => pos,
-                    None => {
-                        role::highest_member_role_position(&mut *tx, guild_id, actor_id).await?
-                    }
-                };
-                for rid in seen.symmetric_difference(&current_set) {
-                    let allowed = role_pos_by_id
-                        .get(rid)
-                        .is_some_and(|&pos| actor_highest > pos);
-                    if !allowed {
-                        return Err(AppError::missing_permissions());
-                    }
-                }
             }
 
-            sqlx::query("DELETE FROM guild_member_roles WHERE guild_id = ? AND user_id = ?")
+            let (next_avatar, next_banner, next_accent) = resolve_next_member_profile(
+                current_row.avatar.as_deref(),
+                current_row.banner.as_deref(),
+                current_row.accent_color,
+                &profile_patch,
+            );
+            if next_avatar != current_row.avatar
+                || next_banner != current_row.banner
+                || next_accent != current_row.accent_color
+            {
+                sqlx::query(
+                    "UPDATE guild_members SET avatar = ?, banner = ?, accent_color = ? WHERE guild_id = ? AND user_id = ?",
+                )
+                .bind(&next_avatar)
+                .bind(&next_banner)
+                .bind(next_accent)
                 .bind(guild_id)
                 .bind(target_user_id)
                 .execute(&mut *tx)
                 .await?;
-
-            for chunk in next_roles.chunks(500) {
-                let mut qb = QueryBuilder::<MySql>::new(
-                    "INSERT INTO guild_member_roles (guild_id, user_id, role_id) ",
-                );
-                qb.push_values(chunk, |mut b, rid| {
-                    b.push_bind(guild_id)
-                        .push_bind(target_user_id)
-                        .push_bind(rid);
-                });
-                qb.build().execute(&mut *tx).await?;
+                final_avatar = next_avatar;
+                final_banner = next_banner;
+                final_accent = next_accent;
+                changed = true;
             }
-            final_roles = next_roles;
-            changed = true;
         }
-    }
 
-    let settings = state.settings();
-    let member = fetch_member_response_tx(&mut tx, &settings, guild_id, target_user_id).await?;
-    tx.commit().await?;
+        if let Some(next_timeout) = next_timeout_req {
+            let target_perms =
+                permission_service::compute_guild_permissions_conn(&mut tx, guild_id, target_user_id)
+                    .await?;
+            if target_perms.contains(PermissionFlags::ADMINISTRATOR) {
+                return Err(AppError::missing_permissions());
+            }
+            ensure_actor_outranks_target_tx(
+                &mut tx,
+                guild_id,
+                actor_id,
+                target_user_id,
+                &owner_id,
+                &mut cached_actor_highest,
+                &mut cached_target_highest,
+            )
+            .await?;
+
+            if current_row.communication_disabled_until != next_timeout {
+                sqlx::query(
+                    "UPDATE guild_members SET communication_disabled_until = ? WHERE guild_id = ? AND user_id = ?",
+                )
+                .bind(next_timeout)
+                .bind(guild_id)
+                .bind(target_user_id)
+                .execute(&mut *tx)
+                .await?;
+                final_timeout = next_timeout;
+                changed = true;
+            }
+        }
+
+        if let Some(raw_roles) = payload.roles {
+            if !actor_perms.contains(PermissionFlags::MANAGE_ROLES) {
+                return Err(AppError::missing_permissions());
+            }
+            if raw_roles.len() > MAX_GUILD_ROLES as usize {
+                return Err(AppError::validation(
+                    "roles",
+                    ValidationCode::InvalidFormat,
+                    "Too many roles specified.",
+                ));
+            }
+            if raw_roles.iter().any(|r| r == guild_id) {
+                return Err(AppError::validation(
+                    "roles",
+                    ValidationCode::InvalidRoleId,
+                    "Cannot assign the @everyone role.",
+                ));
+            }
+
+            let guild_roles = sqlx::query_as::<_, (String, u32)>(
+                "SELECT id, position FROM roles WHERE guild_id = ? AND id != ?",
+            )
+            .bind(guild_id)
+            .bind(guild_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let role_pos_by_id: HashMap<String, u32> = guild_roles.into_iter().collect();
+
+            let mut seen = HashSet::new();
+            let mut next_roles = Vec::new();
+            for rid in raw_roles {
+                if role_pos_by_id.contains_key(&rid) && seen.insert(rid.clone()) {
+                    next_roles.push(rid);
+                }
+            }
+
+            let current_roles: Vec<String> = sqlx::query_scalar(
+                "SELECT role_id FROM guild_member_roles WHERE guild_id = ? AND user_id = ? AND role_id != ?",
+            )
+            .bind(guild_id)
+            .bind(target_user_id)
+            .bind(guild_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let current_set: HashSet<String> = current_roles.into_iter().collect();
+
+            if seen != current_set {
+                if !is_owner {
+                    let actor_highest = match cached_actor_highest {
+                        Some(pos) => pos,
+                        None => {
+                            role::highest_member_role_position(&mut *tx, guild_id, actor_id).await?
+                        }
+                    };
+                    for rid in seen.symmetric_difference(&current_set) {
+                        let allowed = role_pos_by_id
+                            .get(rid)
+                            .is_some_and(|&pos| actor_highest > pos);
+                        if !allowed {
+                            return Err(AppError::missing_permissions());
+                        }
+                    }
+                }
+
+                sqlx::query("DELETE FROM guild_member_roles WHERE guild_id = ? AND user_id = ?")
+                    .bind(guild_id)
+                    .bind(target_user_id)
+                    .execute(&mut *tx)
+                    .await?;
+
+                for chunk in next_roles.chunks(500) {
+                    let mut qb = QueryBuilder::<MySql>::new(
+                        "INSERT INTO guild_member_roles (guild_id, user_id, role_id) ",
+                    );
+                    qb.push_values(chunk, |mut b, rid| {
+                        b.push_bind(guild_id)
+                            .push_bind(target_user_id)
+                            .push_bind(rid);
+                    });
+                    qb.build().execute(&mut *tx).await?;
+                }
+                final_roles = next_roles;
+                changed = true;
+            }
+        }
+
+        let member = fetch_member_response_tx(&mut tx, &settings, guild_id, target_user_id).await?;
+        tx.commit().await?;
+        Ok((
+            member,
+            changed,
+            current_row,
+            initial_roles,
+            final_nick,
+            final_avatar,
+            final_banner,
+            final_accent,
+            final_roles,
+            final_timeout,
+        ))
+    }
+    .await;
+
+    let (
+        member,
+        changed,
+        current_row,
+        initial_roles,
+        final_nick,
+        final_avatar,
+        final_banner,
+        final_accent,
+        final_roles,
+        final_timeout,
+    ) = match res {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            cleanup_written_member_media(media_dir, guild_id, target_user_id, &profile_patch).await;
+            return Err(err);
+        }
+    };
+
+    delete_replaced_member_media(
+        media_dir,
+        guild_id,
+        target_user_id,
+        current_row.avatar.as_deref(),
+        current_row.banner.as_deref(),
+        &profile_patch,
+    )
+    .await;
 
     if changed {
         let prev_snap = member_full_audit_snapshot(
             target_user_id,
-            current_nick.as_deref(),
+            current_row.nick.as_deref(),
+            current_row.avatar.as_deref(),
+            current_row.banner.as_deref(),
+            current_row.accent_color,
             &initial_roles,
-            current_timeout,
+            current_row.communication_disabled_until,
         );
         let next_snap = member_full_audit_snapshot(
             target_user_id,
             final_nick.as_deref(),
+            final_avatar.as_deref(),
+            final_banner.as_deref(),
+            final_accent,
             &final_roles,
             final_timeout,
         );
@@ -1320,6 +1899,66 @@ async fn fetch_member_response_conn(
     Ok(row.into_member_response_with_settings(settings, roles))
 }
 
+pub async fn fetch_message_member_fields(
+    state: &AppState,
+    guild_id: &str,
+    user_id: &str,
+    preloaded_roles: Option<Vec<String>>,
+) -> Option<GuildMemberFields> {
+    #[derive(sqlx::FromRow)]
+    struct MessageMemberRow {
+        joined_at: u64,
+        nick: Option<String>,
+        avatar: Option<String>,
+        banner: Option<String>,
+        accent_color: Option<u32>,
+        communication_disabled_until: Option<u64>,
+        bot: bool,
+        premium_flags: u32,
+    }
+
+    let row: Option<MessageMemberRow> = sqlx::query_as(
+        r#"
+        SELECT gm.joined_at, gm.nick, gm.avatar, gm.banner, gm.accent_color,
+               gm.communication_disabled_until, u.bot, u.premium_flags
+        FROM guild_members gm
+        INNER JOIN users u ON u.id = gm.user_id
+        WHERE gm.guild_id = ? AND gm.user_id = ?
+        "#,
+    )
+    .bind(guild_id)
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+
+    let row = row?;
+    let roles = match preloaded_roles {
+        Some(r) => r,
+        None => queries::fetch_member_roles(&state.db, guild_id, user_id)
+            .await
+            .unwrap_or_default(),
+    };
+    let settings = state.settings();
+    let entitlement =
+        entitlement_service::UserEntitlement::resolve(&settings, row.bot, row.premium_flags);
+    let (avatar, banner, accent_color) = entitlement.visible_guild_profile(
+        row.avatar.as_deref(),
+        row.banner.as_deref(),
+        row.accent_color,
+    );
+    Some(
+        GuildMemberFields::new(
+            row.nick,
+            roles,
+            row.joined_at,
+            row.communication_disabled_until,
+        )
+        .with_guild_profile(avatar, banner, accent_color),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1364,5 +2003,38 @@ mod tests {
         let too_far =
             crate::models::serde_helpers::millis_to_iso(now_ms + MAX_TIMEOUT_DURATION_MS + 1_000);
         assert!(parse_timeout_input(Some(TimestampInput::Iso(too_far)), now_ms).is_err());
+    }
+
+    #[test]
+    fn resolves_member_profile_patch_transitions() {
+        let patch = PreparedMemberProfilePatch {
+            avatar: MediaPatch::Clear,
+            banner: MediaPatch::Unchanged,
+            accent_color: Some(Some(0x336699)),
+            avatar_written: false,
+            banner_written: false,
+        };
+        let (av, bn, ac) =
+            resolve_next_member_profile(Some("old_av"), Some("old_bn"), Some(0x111111), &patch);
+        assert_eq!(av, None);
+        assert_eq!(bn.as_deref(), Some("old_bn"));
+        assert_eq!(ac, Some(0x336699));
+
+        let clear_color = PreparedMemberProfilePatch {
+            avatar: MediaPatch::Unchanged,
+            banner: MediaPatch::Clear,
+            accent_color: Some(None),
+            avatar_written: false,
+            banner_written: false,
+        };
+        let (av2, bn2, ac2) = resolve_next_member_profile(
+            Some("old_av"),
+            Some("old_bn"),
+            Some(0x111111),
+            &clear_color,
+        );
+        assert_eq!(av2.as_deref(), Some("old_av"));
+        assert_eq!(bn2, None);
+        assert_eq!(ac2, None);
     }
 }

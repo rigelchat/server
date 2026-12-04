@@ -76,6 +76,12 @@ pub enum BucketKind {
     GuildEmojiUpdate,
     GuildEmojiDelete,
     EmojiMetadataRead,
+    GuildStickerList,
+    GuildStickerCreate,
+    GuildStickerBulkCreate,
+    GuildStickerUpdate,
+    GuildStickerDelete,
+    StickerMetadataRead,
     ApiWrite,
     ApiRead,
 }
@@ -121,6 +127,12 @@ impl BucketKind {
             Self::GuildEmojiUpdate => (20, Duration::from_secs(10)),
             Self::GuildEmojiDelete => (10, Duration::from_secs(30)),
             Self::EmojiMetadataRead => (60, Duration::from_secs(10)),
+            Self::GuildStickerList => (60, Duration::from_secs(10)),
+            Self::GuildStickerCreate => (10, Duration::from_secs(30)),
+            Self::GuildStickerBulkCreate => (6, Duration::from_secs(60)),
+            Self::GuildStickerUpdate => (20, Duration::from_secs(10)),
+            Self::GuildStickerDelete => (10, Duration::from_secs(30)),
+            Self::StickerMetadataRead => (60, Duration::from_secs(10)),
             Self::ApiWrite => (60, Duration::from_secs(10)),
             Self::ApiRead => (120, Duration::from_secs(10)),
         }
@@ -166,6 +178,12 @@ impl BucketKind {
             Self::GuildEmojiUpdate => "0000000000000024",
             Self::GuildEmojiDelete => "0000000000000025",
             Self::EmojiMetadataRead => "0000000000000026",
+            Self::GuildStickerList => "0000000000000027",
+            Self::GuildStickerCreate => "0000000000000028",
+            Self::GuildStickerBulkCreate => "0000000000000029",
+            Self::GuildStickerUpdate => "000000000000002a",
+            Self::GuildStickerDelete => "000000000000002b",
+            Self::StickerMetadataRead => "000000000000002c",
         }
     }
 }
@@ -688,6 +706,27 @@ fn classify_route<'a>(method: &Method, path: &'a str) -> Option<(BucketKind, Opt
         (&Method::GET, ["emojis", _, "metadata" | "source"]) => {
             return Some((BucketKind::EmojiMetadataRead, None));
         }
+        (&Method::GET, ["guilds", guild_id, "stickers"]) => {
+            return Some((BucketKind::GuildStickerList, Some(guild_id)));
+        }
+        (
+            &Method::POST,
+            ["guilds", guild_id, "stickers"] | ["guilds", guild_id, "stickers", "clone"],
+        ) => {
+            return Some((BucketKind::GuildStickerCreate, Some(guild_id)));
+        }
+        (&Method::POST, ["guilds", guild_id, "stickers", "bulk"]) => {
+            return Some((BucketKind::GuildStickerBulkCreate, Some(guild_id)));
+        }
+        (&Method::PATCH, ["guilds", guild_id, "stickers", _]) => {
+            return Some((BucketKind::GuildStickerUpdate, Some(guild_id)));
+        }
+        (&Method::DELETE, ["guilds", guild_id, "stickers", _]) => {
+            return Some((BucketKind::GuildStickerDelete, Some(guild_id)));
+        }
+        (&Method::GET, ["stickers", _, "metadata" | "source"]) => {
+            return Some((BucketKind::StickerMetadataRead, None));
+        }
         _ => {}
     }
 
@@ -1070,6 +1109,38 @@ mod tests {
         assert_eq!(
             classify_route(&Method::GET, "/api/v9/emojis/555/source"),
             Some((BucketKind::EmojiMetadataRead, None))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/guilds/333/stickers"),
+            Some((BucketKind::GuildStickerList, Some("333")))
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/v9/guilds/333/stickers"),
+            Some((BucketKind::GuildStickerCreate, Some("333")))
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/guilds/333/stickers/bulk"),
+            Some((BucketKind::GuildStickerBulkCreate, Some("333")))
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/guilds/333/stickers/clone"),
+            Some((BucketKind::GuildStickerCreate, Some("333")))
+        );
+        assert_eq!(
+            classify_route(&Method::PATCH, "/api/guilds/333/stickers/555"),
+            Some((BucketKind::GuildStickerUpdate, Some("333")))
+        );
+        assert_eq!(
+            classify_route(&Method::DELETE, "/api/guilds/333/stickers/555"),
+            Some((BucketKind::GuildStickerDelete, Some("333")))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/stickers/555/metadata"),
+            Some((BucketKind::StickerMetadataRead, None))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/v9/stickers/555/source"),
+            Some((BucketKind::StickerMetadataRead, None))
         );
         assert_eq!(
             classify_route(&Method::GET, "/media/avatars/333/0123abcd.webp"),

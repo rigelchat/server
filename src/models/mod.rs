@@ -11,5 +11,6 @@ pub mod read_state;
 pub mod rest;
 pub mod role;
 pub mod serde_helpers;
+pub mod sticker;
 pub mod thread;
 pub mod user;

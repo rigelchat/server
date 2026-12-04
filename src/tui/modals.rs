@@ -51,6 +51,11 @@ pub const GUILD_FEATURE_ITEMS: &[(GuildPerkFlags, &str, &str)] = &[
         "Unlimited guild emoji slots",
     ),
     (
+        GuildPerkFlags::UNLIMITED_STICKERS,
+        "UNLIMITED_STICKERS",
+        "Unlimited guild sticker slots",
+    ),
+    (
         GuildPerkFlags::EXPRESSION_PURGE_ALLOWED,
         "EXPRESSION_PURGE_ALLOWED",
         "Allow bulk expression purge",

@@ -8,6 +8,7 @@ mod guilds;
 mod invites;
 mod ping;
 mod read_states;
+mod stickers;
 mod users;
 pub mod well_known_fluxer;
 
@@ -22,6 +23,7 @@ pub fn router() -> Router<AppState> {
         .nest("/discoverable-guilds", discoverable_guilds::router())
         .nest("/discovery", discovery::router())
         .nest("/emojis", emojis::router())
+        .nest("/stickers", stickers::router())
         .nest("/gateway", gateway::router())
         .nest("/guilds", guilds::router())
         .nest("/ping", ping::router())

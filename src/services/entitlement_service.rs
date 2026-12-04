@@ -7,14 +7,14 @@ use crate::constants::flags::{PremiumFlags, UserFlags, UserPremiumType};
 use crate::constants::guild::{
     FEATURE_ANIMATED_BANNER, FEATURE_ANIMATED_ICON, FEATURE_AUDIO_BITRATE_128_KBPS,
     FEATURE_AUDIO_BITRATE_256_KBPS, FEATURE_AUDIO_BITRATE_384_KBPS, FEATURE_BANNER,
-    FEATURE_MORE_EMOJI, FEATURE_UNLIMITED_EMOJI,
+    FEATURE_INVITE_SPLASH, FEATURE_MORE_EMOJI, FEATURE_UNLIMITED_EMOJI, FEATURE_UNLIMITED_STICKERS,
 };
 use crate::constants::limits::{
     MAX_ATTACHMENT_SIZE_BYTES, MAX_ATTACHMENT_SIZE_PREMIUM_BYTES, MAX_GUILD_EMOJIS,
     MAX_GUILD_EMOJIS_ANIMATED, MAX_GUILD_EMOJIS_ANIMATED_MORE, MAX_GUILD_EMOJIS_STATIC,
-    MAX_GUILD_EMOJIS_STATIC_MORE, MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED, MAX_GUILDS_PER_USER,
-    MAX_GUILDS_PREMIUM, MAX_HIDDEN_PROFILE_BADGES, MAX_MESSAGE_LENGTH, MAX_MESSAGE_LENGTH_PREMIUM,
-    MAX_VOICE_BITRATE_STANDARD,
+    MAX_GUILD_EMOJIS_STATIC_MORE, MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED, MAX_GUILD_STICKERS,
+    MAX_GUILDS_PER_USER, MAX_GUILDS_PREMIUM, MAX_HIDDEN_PROFILE_BADGES, MAX_MESSAGE_LENGTH,
+    MAX_MESSAGE_LENGTH_PREMIUM, MAX_VOICE_BITRATE_STANDARD,
 };
 use crate::error::{AppError, ValidationCode};
 use crate::models::rest::users::{OwnProfileBadge, ProfileBadge};
@@ -50,6 +50,7 @@ pub struct UserEntitlement {
     pub is_bot: bool,
     pub animated_avatar: bool,
     pub animated_banner: bool,
+    pub per_guild_profiles: bool,
     pub custom_discriminator: bool,
     pub max_message_length: usize,
     pub max_guilds: i64,
@@ -71,6 +72,7 @@ impl UserEntitlement {
             is_bot,
             animated_avatar: is_premium,
             animated_banner: is_premium,
+            per_guild_profiles: is_premium,
             custom_discriminator: settings.auth.tag_style == TagStyle::Random && has_tag_grant,
             max_message_length: if is_premium {
                 MAX_MESSAGE_LENGTH_PREMIUM
@@ -126,6 +128,24 @@ impl UserEntitlement {
             (banner.map(str::to_string), banner_color)
         } else {
             (None, None)
+        }
+    }
+
+    /// Suppress per-guild member avatar, banner, and accent color when per-guild profiles are not unlocked.
+    pub fn visible_guild_profile(
+        &self,
+        avatar: Option<&str>,
+        banner: Option<&str>,
+        accent_color: Option<u32>,
+    ) -> (Option<String>, Option<String>, Option<u32>) {
+        if self.per_guild_profiles {
+            (
+                self.visible_avatar(avatar),
+                banner.map(str::to_string),
+                accent_color,
+            )
+        } else {
+            (None, None, None)
         }
     }
 }
@@ -397,6 +417,15 @@ pub fn guild_emoji_limits_for_features(features: &[String]) -> (i64, i64, i64) {
     )
 }
 
+/// Resolve the maximum guild sticker slots for a feature set.
+pub fn guild_sticker_limit_for_features(features: &[String]) -> i64 {
+    if features.iter().any(|f| f == FEATURE_UNLIMITED_STICKERS) {
+        MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED
+    } else {
+        MAX_GUILD_STICKERS
+    }
+}
+
 /// Strip animated `a_` prefix from guild icon hashes when `ANIMATED_ICON` is absent.
 pub fn visible_guild_icon(icon: Option<&str>, features: &[String]) -> Option<String> {
     let hash = icon?;
@@ -407,17 +436,17 @@ pub fn visible_guild_icon(icon: Option<&str>, features: &[String]) -> Option<Str
     }
 }
 
-/// Suppress or strip animated guild banners when `BANNER` / `ANIMATED_BANNER` are absent.
-pub fn visible_guild_banner(
-    banner: Option<&str>,
-    banner_width: Option<u32>,
-    banner_height: Option<u32>,
+fn visible_guild_sized_asset(
+    hash: Option<&str>,
+    width: Option<u32>,
+    height: Option<u32>,
+    required_feature: &str,
     features: &[String],
 ) -> (Option<String>, Option<u32>, Option<u32>) {
-    let Some(hash) = banner else {
+    let Some(hash) = hash else {
         return (None, None, None);
     };
-    if !features.iter().any(|f| f == FEATURE_BANNER) {
+    if !features.iter().any(|f| f == required_feature) {
         return (None, None, None);
     }
     let visible_hash = if features.iter().any(|f| f == FEATURE_ANIMATED_BANNER) {
@@ -425,7 +454,55 @@ pub fn visible_guild_banner(
     } else {
         strip_animation_prefix(hash).to_string()
     };
-    (Some(visible_hash), banner_width, banner_height)
+    (Some(visible_hash), width, height)
+}
+
+/// Suppress or strip animated guild banners when `BANNER` / `ANIMATED_BANNER` are absent.
+pub fn visible_guild_banner(
+    banner: Option<&str>,
+    banner_width: Option<u32>,
+    banner_height: Option<u32>,
+    features: &[String],
+) -> (Option<String>, Option<u32>, Option<u32>) {
+    visible_guild_sized_asset(
+        banner,
+        banner_width,
+        banner_height,
+        FEATURE_BANNER,
+        features,
+    )
+}
+
+/// Suppress or strip animated guild splashes when `INVITE_SPLASH` / `ANIMATED_BANNER` are absent.
+pub fn visible_guild_splash(
+    splash: Option<&str>,
+    splash_width: Option<u32>,
+    splash_height: Option<u32>,
+    features: &[String],
+) -> (Option<String>, Option<u32>, Option<u32>) {
+    visible_guild_sized_asset(
+        splash,
+        splash_width,
+        splash_height,
+        FEATURE_INVITE_SPLASH,
+        features,
+    )
+}
+
+/// Suppress or strip animated guild embed splashes when `INVITE_SPLASH` / `ANIMATED_BANNER` are absent.
+pub fn visible_guild_embed_splash(
+    embed_splash: Option<&str>,
+    embed_splash_width: Option<u32>,
+    embed_splash_height: Option<u32>,
+    features: &[String],
+) -> (Option<String>, Option<u32>, Option<u32>) {
+    visible_guild_sized_asset(
+        embed_splash,
+        embed_splash_width,
+        embed_splash_height,
+        FEATURE_INVITE_SPLASH,
+        features,
+    )
 }
 
 #[cfg(test)]
@@ -572,6 +649,57 @@ mod tests {
                 MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED,
                 MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED
             )
+        );
+        assert_eq!(guild_sticker_limit_for_features(&base), MAX_GUILD_STICKERS);
+        assert_eq!(
+            guild_sticker_limit_for_features(&global),
+            MAX_GUILD_EXPRESSION_SLOTS_UNLIMITED
+        );
+    }
+
+    #[test]
+    fn resolves_member_profile_and_guild_splash_visibility() {
+        let settings = RuntimeSettings::default();
+        let free = UserEntitlement::resolve(&settings, false, 0);
+        assert!(!free.per_guild_profiles);
+        assert_eq!(
+            free.visible_guild_profile(Some("a_123"), Some("456"), Some(0x112233)),
+            (None, None, None)
+        );
+
+        let premium =
+            UserEntitlement::resolve(&settings, false, PremiumFlags::ENABLED_OVERRIDE.bits());
+        assert!(premium.per_guild_profiles);
+        assert_eq!(
+            premium.visible_guild_profile(Some("a_123"), Some("456"), Some(0x112233)),
+            (
+                Some("a_123".to_string()),
+                Some("456".to_string()),
+                Some(0x112233)
+            )
+        );
+
+        let no_features: Vec<String> = Vec::new();
+        assert_eq!(
+            visible_guild_splash(Some("splash01"), Some(1280), Some(720), &no_features),
+            (None, None, None)
+        );
+        assert_eq!(
+            visible_guild_embed_splash(Some("embed01"), Some(1280), Some(720), &no_features),
+            (None, None, None)
+        );
+
+        let with_splash = vec![
+            FEATURE_INVITE_SPLASH.to_string(),
+            FEATURE_BANNER.to_string(),
+        ];
+        assert_eq!(
+            visible_guild_splash(Some("splash01"), Some(1280), Some(720), &with_splash),
+            (Some("splash01".to_string()), Some(1280), Some(720))
+        );
+        assert_eq!(
+            visible_guild_embed_splash(Some("embed01"), Some(1280), Some(720), &with_splash),
+            (Some("embed01".to_string()), Some(1280), Some(720))
         );
     }
 }

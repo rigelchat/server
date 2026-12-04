@@ -1,11 +1,12 @@
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     routing::{get, put},
 };
 
 use crate::AppState;
+use crate::constants::limits::MAX_ASSET_BODY_DUAL_BYTES;
 use crate::error::AppError;
 use crate::extractors::{AppJson, AuditReason, AuthUser};
 use crate::models::guild_member::GuildMemberResponse;
@@ -17,10 +18,18 @@ use crate::services::member_service;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(get_members))
-        .route("/@me", get(get_current_member).patch(update_current_member))
+        .route(
+            "/@me",
+            get(get_current_member)
+                .patch(update_current_member)
+                .layer(DefaultBodyLimit::max(MAX_ASSET_BODY_DUAL_BYTES)),
+        )
         .route(
             "/{user_id}",
-            get(get_member).patch(update_member).delete(remove_member),
+            get(get_member)
+                .patch(update_member)
+                .delete(remove_member)
+                .layer(DefaultBodyLimit::max(MAX_ASSET_BODY_DUAL_BYTES)),
         )
         .route(
             "/{user_id}/roles/{role_id}",

@@ -20,6 +20,7 @@ use crate::constants::limits::{
     AVATAR_MAX_BYTES, EMOJI_MAX_BYTES, MAX_ANIMATED_GIF_RESIZE_FRAMES,
     MAX_IMAGE_DECODE_ALLOC_BYTES, MAX_IMAGE_UPLOAD_DIMENSION, MEDIA_BANNER_MAX_DIMENSION,
     MEDIA_EMOJI_MAX_DIMENSION, MEDIA_ICON_MAX_DIMENSION, MEDIA_MIN_LADDER_SIZE,
+    MEDIA_STICKER_MAX_DIMENSION, STICKER_MAX_BYTES,
 };
 use crate::error::{AppError, ValidationCode};
 use crate::utils::snowflake::validate_snowflake;
@@ -38,16 +39,29 @@ pub enum MediaUploadKind {
     UserBanner,
     GuildIcon,
     GuildBanner,
+    GuildSplash,
+    GuildEmbedSplash,
+    RoleIcon,
+    MemberAvatar,
+    MemberBanner,
     Emoji,
+    Sticker,
 }
 
 impl MediaUploadKind {
     pub const fn max_bytes(self) -> usize {
         match self {
             Self::Emoji => EMOJI_MAX_BYTES,
-            Self::Avatar | Self::UserBanner | Self::GuildIcon | Self::GuildBanner => {
-                AVATAR_MAX_BYTES
-            }
+            Self::Sticker => STICKER_MAX_BYTES,
+            Self::Avatar
+            | Self::UserBanner
+            | Self::GuildIcon
+            | Self::GuildBanner
+            | Self::GuildSplash
+            | Self::GuildEmbedSplash
+            | Self::RoleIcon
+            | Self::MemberAvatar
+            | Self::MemberBanner => AVATAR_MAX_BYTES,
         }
     }
 }
@@ -56,16 +70,21 @@ impl MediaUploadKind {
 pub enum MediaAssetKind {
     Avatar,
     Icon,
+    RoleIcon,
     Banner,
+    Splash,
+    EmbedSplash,
     Emoji,
+    Sticker,
 }
 
 impl MediaAssetKind {
     pub const fn max_dimension(self) -> u32 {
         match self {
-            Self::Avatar | Self::Icon => MEDIA_ICON_MAX_DIMENSION,
-            Self::Banner => MEDIA_BANNER_MAX_DIMENSION,
+            Self::Avatar | Self::Icon | Self::RoleIcon => MEDIA_ICON_MAX_DIMENSION,
+            Self::Banner | Self::Splash | Self::EmbedSplash => MEDIA_BANNER_MAX_DIMENSION,
             Self::Emoji => MEDIA_EMOJI_MAX_DIMENSION,
+            Self::Sticker => MEDIA_STICKER_MAX_DIMENSION,
         }
     }
 
@@ -73,8 +92,12 @@ impl MediaAssetKind {
         match self {
             Self::Avatar => "avatar",
             Self::Icon => "icon",
+            Self::RoleIcon => "role_icon",
             Self::Banner => "banner",
+            Self::Splash => "splash",
+            Self::EmbedSplash => "embed_splash",
             Self::Emoji => "emoji",
+            Self::Sticker => "sticker",
         }
     }
 }
@@ -209,8 +232,33 @@ pub enum MediaStorageTarget<'a> {
         guild_id: &'a str,
         storage_hash: &'a str,
     },
+    Splash {
+        guild_id: &'a str,
+        storage_hash: &'a str,
+    },
+    EmbedSplash {
+        guild_id: &'a str,
+        storage_hash: &'a str,
+    },
+    RoleIcon {
+        role_id: &'a str,
+        storage_hash: &'a str,
+    },
+    MemberAvatar {
+        guild_id: &'a str,
+        user_id: &'a str,
+        storage_hash: &'a str,
+    },
+    MemberBanner {
+        guild_id: &'a str,
+        user_id: &'a str,
+        storage_hash: &'a str,
+    },
     Emoji {
         emoji_id: &'a str,
+    },
+    Sticker {
+        sticker_id: &'a str,
     },
 }
 
@@ -234,7 +282,17 @@ pub struct ServedMedia {
 
 pub fn ensure_media_dirs(media_dir: &str) -> std::io::Result<()> {
     let root = Path::new(media_dir);
-    for sub in ["avatars", "banners", "icons", "emojis"] {
+    for sub in [
+        "avatars",
+        "banners",
+        "icons",
+        "splashes",
+        "embed-splashes",
+        "role-icons",
+        "guilds",
+        "emojis",
+        "stickers",
+    ] {
         std::fs::create_dir_all(root.join(sub))?;
     }
     Ok(())
@@ -289,6 +347,14 @@ fn decode_and_validate_upload_sync(
         MediaImageFormat::Gif => decode_gif_first_frame(field, &bytes)?,
         MediaImageFormat::Webp => decode_webp_first_frame(field, &bytes)?,
     };
+
+    if kind == MediaUploadKind::RoleIcon && animated {
+        return Err(AppError::validation(
+            field,
+            ValidationCode::InvalidImageFormat,
+            "Role icons cannot be animated.",
+        ));
+    }
 
     let digest: [u8; 16] = Md5::digest(&bytes).into();
     let storage_hash = format!(
@@ -684,42 +750,90 @@ fn extract_dominant_color(img: &DynamicImage) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
+fn hashed_owner_path(
+    root: &Path,
+    subdir: &str,
+    field: &'static str,
+    owner_id: &str,
+    storage_hash: &str,
+) -> Result<PathBuf, AppError> {
+    validate_snowflake(field, owner_id)?;
+    if !is_valid_storage_hash(storage_hash) {
+        return Err(AppError::not_found());
+    }
+    Ok(root.join(subdir).join(owner_id).join(storage_hash))
+}
+
 pub fn storage_path(media_dir: &str, target: &MediaStorageTarget<'_>) -> Result<PathBuf, AppError> {
     let root = Path::new(media_dir);
     match target {
         MediaStorageTarget::Avatar {
             user_id,
             storage_hash,
+        } => hashed_owner_path(root, "avatars", "user_id", user_id, storage_hash),
+        MediaStorageTarget::Banner {
+            owner_id,
+            storage_hash,
+        } => hashed_owner_path(root, "banners", "owner_id", owner_id, storage_hash),
+        MediaStorageTarget::Icon {
+            guild_id,
+            storage_hash,
+        } => hashed_owner_path(root, "icons", "guild_id", guild_id, storage_hash),
+        MediaStorageTarget::Splash {
+            guild_id,
+            storage_hash,
+        } => hashed_owner_path(root, "splashes", "guild_id", guild_id, storage_hash),
+        MediaStorageTarget::EmbedSplash {
+            guild_id,
+            storage_hash,
+        } => hashed_owner_path(root, "embed-splashes", "guild_id", guild_id, storage_hash),
+        MediaStorageTarget::RoleIcon {
+            role_id,
+            storage_hash,
+        } => hashed_owner_path(root, "role-icons", "role_id", role_id, storage_hash),
+        MediaStorageTarget::MemberAvatar {
+            guild_id,
+            user_id,
+            storage_hash,
         } => {
+            validate_snowflake("guild_id", guild_id)?;
             validate_snowflake("user_id", user_id)?;
             if !is_valid_storage_hash(storage_hash) {
                 return Err(AppError::not_found());
             }
-            Ok(root.join("avatars").join(user_id).join(storage_hash))
+            Ok(root
+                .join("guilds")
+                .join(guild_id)
+                .join("users")
+                .join(user_id)
+                .join("avatars")
+                .join(storage_hash))
         }
-        MediaStorageTarget::Banner {
-            owner_id,
-            storage_hash,
-        } => {
-            validate_snowflake("owner_id", owner_id)?;
-            if !is_valid_storage_hash(storage_hash) {
-                return Err(AppError::not_found());
-            }
-            Ok(root.join("banners").join(owner_id).join(storage_hash))
-        }
-        MediaStorageTarget::Icon {
+        MediaStorageTarget::MemberBanner {
             guild_id,
+            user_id,
             storage_hash,
         } => {
             validate_snowflake("guild_id", guild_id)?;
+            validate_snowflake("user_id", user_id)?;
             if !is_valid_storage_hash(storage_hash) {
                 return Err(AppError::not_found());
             }
-            Ok(root.join("icons").join(guild_id).join(storage_hash))
+            Ok(root
+                .join("guilds")
+                .join(guild_id)
+                .join("users")
+                .join(user_id)
+                .join("banners")
+                .join(storage_hash))
         }
         MediaStorageTarget::Emoji { emoji_id } => {
             validate_snowflake("emoji_id", emoji_id)?;
             Ok(root.join("emojis").join(emoji_id))
+        }
+        MediaStorageTarget::Sticker { sticker_id } => {
+            validate_snowflake("sticker_id", sticker_id)?;
+            Ok(root.join("stickers").join(sticker_id))
         }
     }
 }
@@ -803,6 +917,37 @@ pub async fn delete_asset_file_if_replaced(
     }
 }
 
+async fn clone_media_file_inner(
+    src_path: PathBuf,
+    dst_path: PathBuf,
+    not_found_err: fn() -> AppError,
+    source_label: &'static str,
+) -> Result<(bool, Vec<u8>), AppError> {
+    let _permit = MEDIA_CPU_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|_| AppError::internal("Media semaphore closed"))?;
+
+    tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&src_path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                not_found_err()
+            } else {
+                AppError::internal(format!("Failed to read source {source_label} file: {err}"))
+            }
+        })?;
+        let animated = match sniff_supported_format("source_id", &bytes)? {
+            MediaImageFormat::Gif => decode_gif_first_frame("source_id", &bytes)?.1,
+            MediaImageFormat::Webp => decode_webp_first_frame("source_id", &bytes)?.1,
+            MediaImageFormat::Png | MediaImageFormat::Jpeg => false,
+        };
+        write_file_atomic(&dst_path, &bytes)?;
+        Ok((animated, bytes))
+    })
+    .await
+    .map_err(|err| AppError::internal(format!("Media clone task panicked: {err}")))?
+}
+
 pub async fn clone_emoji_file(
     media_dir: &str,
     src_emoji_id: &str,
@@ -820,62 +965,150 @@ pub async fn clone_emoji_file(
             emoji_id: dst_emoji_id,
         },
     )?;
-
-    let _permit = MEDIA_CPU_SEMAPHORE
-        .acquire()
-        .await
-        .map_err(|_| AppError::internal("Media semaphore closed"))?;
-
-    tokio::task::spawn_blocking(move || {
-        let bytes = std::fs::read(&src_path).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                AppError::unknown_emoji()
-            } else {
-                AppError::internal(format!("Failed to read source emoji file: {err}"))
-            }
-        })?;
-        let animated = match sniff_supported_format("source_emoji_id", &bytes)? {
-            MediaImageFormat::Gif => decode_gif_first_frame("source_emoji_id", &bytes)?.1,
-            MediaImageFormat::Webp => decode_webp_first_frame("source_emoji_id", &bytes)?.1,
-            MediaImageFormat::Png | MediaImageFormat::Jpeg => false,
-        };
-        write_file_atomic(&dst_path, &bytes)?;
-        Ok((animated, bytes))
-    })
-    .await
-    .map_err(|err| AppError::internal(format!("Emoji clone task panicked: {err}")))?
+    clone_media_file_inner(src_path, dst_path, AppError::unknown_emoji, "emoji").await
 }
 
-pub async fn delete_user_media_dir(media_dir: &str, user_id: &str) {
+pub async fn clone_sticker_file(
+    media_dir: &str,
+    src_sticker_id: &str,
+    dst_sticker_id: &str,
+) -> Result<(bool, Vec<u8>), AppError> {
+    let src_path = storage_path(
+        media_dir,
+        &MediaStorageTarget::Sticker {
+            sticker_id: src_sticker_id,
+        },
+    )?;
+    let dst_path = storage_path(
+        media_dir,
+        &MediaStorageTarget::Sticker {
+            sticker_id: dst_sticker_id,
+        },
+    )?;
+    clone_media_file_inner(src_path, dst_path, AppError::unknown_sticker, "sticker").await
+}
+
+pub async fn clone_role_icon_file(
+    media_dir: &str,
+    src_role_id: &str,
+    dst_role_id: &str,
+    storage_hash: &str,
+) -> Result<bool, AppError> {
+    let src_path = storage_path(
+        media_dir,
+        &MediaStorageTarget::RoleIcon {
+            role_id: src_role_id,
+            storage_hash,
+        },
+    )?;
+    let dst_path = storage_path(
+        media_dir,
+        &MediaStorageTarget::RoleIcon {
+            role_id: dst_role_id,
+            storage_hash,
+        },
+    )?;
+    let _ = clone_media_file_inner(src_path, dst_path, AppError::not_found, "role icon").await?;
+    Ok(true)
+}
+
+pub async fn delete_user_media_dir(media_dir: &str, user_id: &str, guild_ids: Vec<String>) {
     if validate_snowflake("user_id", user_id).is_err() {
         return;
     }
-    let avatar_dir = Path::new(media_dir).join("avatars").join(user_id);
-    let banner_dir = Path::new(media_dir).join("banners").join(user_id);
+    let root = PathBuf::from(media_dir);
+    let avatar_dir = root.join("avatars").join(user_id);
+    let banner_dir = root.join("banners").join(user_id);
+    let valid_guild_ids: Vec<String> = guild_ids
+        .into_iter()
+        .filter(|gid| validate_snowflake("guild_id", gid).is_ok())
+        .collect();
+    let uid = user_id.to_string();
     let _ = tokio::task::spawn_blocking(move || {
         let _ = std::fs::remove_dir_all(avatar_dir);
         let _ = std::fs::remove_dir_all(banner_dir);
+        for gid in valid_guild_ids {
+            let member_dir = root.join("guilds").join(gid).join("users").join(&uid);
+            let _ = std::fs::remove_dir_all(member_dir);
+        }
     })
     .await;
 }
 
-pub async fn delete_guild_media_assets(media_dir: &str, guild_id: &str, emoji_ids: Vec<String>) {
+pub async fn delete_member_media_dir(media_dir: &str, guild_id: &str, user_id: &str) {
+    if validate_snowflake("guild_id", guild_id).is_err()
+        || validate_snowflake("user_id", user_id).is_err()
+    {
+        return;
+    }
+    let member_dir = Path::new(media_dir)
+        .join("guilds")
+        .join(guild_id)
+        .join("users")
+        .join(user_id);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::remove_dir_all(member_dir);
+    })
+    .await;
+}
+
+pub async fn delete_role_icon_dir(media_dir: &str, role_id: &str) {
+    if validate_snowflake("role_id", role_id).is_err() {
+        return;
+    }
+    let dir = Path::new(media_dir).join("role-icons").join(role_id);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::remove_dir_all(dir);
+    })
+    .await;
+}
+
+pub async fn delete_guild_media_assets(
+    media_dir: &str,
+    guild_id: &str,
+    emoji_ids: Vec<String>,
+    sticker_ids: Vec<String>,
+    role_ids: Vec<String>,
+) {
     if validate_snowflake("guild_id", guild_id).is_err() {
         return;
     }
-    let icon_dir = Path::new(media_dir).join("icons").join(guild_id);
-    let banner_dir = Path::new(media_dir).join("banners").join(guild_id);
-    let emoji_root = Path::new(media_dir).join("emojis");
+    let root = Path::new(media_dir);
+    let icon_dir = root.join("icons").join(guild_id);
+    let banner_dir = root.join("banners").join(guild_id);
+    let splash_dir = root.join("splashes").join(guild_id);
+    let embed_splash_dir = root.join("embed-splashes").join(guild_id);
+    let guild_members_dir = root.join("guilds").join(guild_id);
+    let emoji_root = root.join("emojis");
+    let sticker_root = root.join("stickers");
+    let role_icon_root = root.join("role-icons");
     let valid_emoji_ids: HashSet<String> = emoji_ids
         .into_iter()
         .filter(|id| validate_snowflake("emoji_id", id).is_ok())
+        .collect();
+    let valid_sticker_ids: HashSet<String> = sticker_ids
+        .into_iter()
+        .filter(|id| validate_snowflake("sticker_id", id).is_ok())
+        .collect();
+    let valid_role_ids: HashSet<String> = role_ids
+        .into_iter()
+        .filter(|id| validate_snowflake("role_id", id).is_ok())
         .collect();
 
     let _ = tokio::task::spawn_blocking(move || {
         let _ = std::fs::remove_dir_all(icon_dir);
         let _ = std::fs::remove_dir_all(banner_dir);
+        let _ = std::fs::remove_dir_all(splash_dir);
+        let _ = std::fs::remove_dir_all(embed_splash_dir);
+        let _ = std::fs::remove_dir_all(guild_members_dir);
         for emoji_id in valid_emoji_ids {
             let _ = std::fs::remove_file(emoji_root.join(emoji_id));
+        }
+        for sticker_id in valid_sticker_ids {
+            let _ = std::fs::remove_file(sticker_root.join(sticker_id));
+        }
+        for role_id in valid_role_ids {
+            let _ = std::fs::remove_dir_all(role_icon_root.join(role_id));
         }
     })
     .await;
@@ -883,6 +1116,10 @@ pub async fn delete_guild_media_assets(media_dir: &str, guild_id: &str, emoji_id
 
 pub async fn delete_emoji_file(media_dir: &str, emoji_id: &str) {
     remove_file_best_effort(media_dir, &MediaStorageTarget::Emoji { emoji_id }).await;
+}
+
+pub async fn delete_sticker_file(media_dir: &str, sticker_id: &str) {
+    remove_file_best_effort(media_dir, &MediaStorageTarget::Sticker { sticker_id }).await;
 }
 
 pub async fn serve_media(
@@ -1261,5 +1498,89 @@ mod tests {
         assert!(
             ensure_patch_upload_allowed(false, "avatar", &Some(Some("  ".to_string()))).is_ok()
         );
+    }
+
+    #[test]
+    fn validates_and_stores_role_icons_stickers_splashes_and_member_media() {
+        let gif_b64 = base64::engine::general_purpose::STANDARD.encode(tiny_animated_gif_bytes());
+        assert!(
+            decode_and_validate_upload_sync("icon", &gif_b64, MediaUploadKind::RoleIcon).is_err()
+        );
+
+        let mut png_128 = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            128,
+            128,
+            image::Rgba([20, 120, 220, 255]),
+        ))
+        .write_to(&mut Cursor::new(&mut png_128), image::ImageFormat::Png)
+        .unwrap();
+        let png_128_b64 = base64::engine::general_purpose::STANDARD.encode(&png_128);
+
+        let role_decoded =
+            decode_and_validate_upload_sync("icon", &png_128_b64, MediaUploadKind::RoleIcon)
+                .unwrap();
+        assert!(!role_decoded.animated);
+
+        let sticker_decoded =
+            decode_and_validate_upload_sync("image", &gif_b64, MediaUploadKind::Sticker).unwrap();
+        assert!(sticker_decoded.animated);
+        assert!(sticker_decoded.width <= MEDIA_STICKER_MAX_DIMENSION);
+        assert!(sticker_decoded.height <= MEDIA_STICKER_MAX_DIMENSION);
+
+        let member_av =
+            decode_and_validate_upload_sync("avatar", &gif_b64, MediaUploadKind::MemberAvatar)
+                .unwrap();
+        assert!(member_av.animated);
+
+        let mut banner_480 = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            480,
+            270,
+            image::Rgba([10, 40, 90, 255]),
+        ))
+        .write_to(&mut Cursor::new(&mut banner_480), image::ImageFormat::Png)
+        .unwrap();
+        let banner_b64 = base64::engine::general_purpose::STANDARD.encode(&banner_480);
+
+        let splash =
+            decode_and_validate_upload_sync("splash", &banner_b64, MediaUploadKind::GuildSplash)
+                .unwrap();
+        assert_eq!((splash.width, splash.height), (480, 270));
+        let embed_splash = decode_and_validate_upload_sync(
+            "embed_splash",
+            &banner_b64,
+            MediaUploadKind::GuildEmbedSplash,
+        )
+        .unwrap();
+        assert_eq!((embed_splash.width, embed_splash.height), (480, 270));
+
+        let tmp = std::env::temp_dir().join(format!("rigel_new_media_{}", uuid::Uuid::new_v4()));
+        let media_dir = tmp.to_string_lossy().into_owned();
+        ensure_media_dirs(&media_dir).unwrap();
+
+        let p_sticker = storage_path(
+            &media_dir,
+            &MediaStorageTarget::Sticker {
+                sticker_id: "1489002177550843911",
+            },
+        )
+        .unwrap();
+        let p_member_av = storage_path(
+            &media_dir,
+            &MediaStorageTarget::MemberAvatar {
+                guild_id: "1489002177550843907",
+                user_id: "1489002177550843906",
+                storage_hash: "0123abcd",
+            },
+        )
+        .unwrap();
+        assert!(p_sticker.ends_with("stickers/1489002177550843911"));
+        assert!(
+            p_member_av
+                .ends_with("guilds/1489002177550843907/users/1489002177550843906/avatars/0123abcd")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

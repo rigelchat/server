@@ -347,6 +347,8 @@ pub async fn list_guilds_page(
 
 pub async fn delete_guild(db: &MySqlPool, media_dir: &str, guild_id: &str) -> Result<(), AppError> {
     let emoji_ids = crate::services::emoji_service::fetch_guild_emoji_ids(db, guild_id).await;
+    let sticker_ids = crate::services::sticker_service::fetch_guild_sticker_ids(db, guild_id).await;
+    let role_ids = crate::services::role::fetch_guild_role_ids(db, guild_id).await;
     let res = sqlx::query("DELETE FROM guilds WHERE id = ?")
         .bind(guild_id)
         .execute(db)
@@ -354,7 +356,14 @@ pub async fn delete_guild(db: &MySqlPool, media_dir: &str, guild_id: &str) -> Re
     if res.rows_affected() == 0 {
         return Err(AppError::unknown_guild());
     }
-    crate::services::media_service::delete_guild_media_assets(media_dir, guild_id, emoji_ids).await;
+    crate::services::media_service::delete_guild_media_assets(
+        media_dir,
+        guild_id,
+        emoji_ids,
+        sticker_ids,
+        role_ids,
+    )
+    .await;
     Ok(())
 }
 
@@ -452,7 +461,12 @@ pub async fn transfer_ownership(
     Ok(())
 }
 
-pub async fn kick_member(db: &MySqlPool, guild_id: &str, user_id: &str) -> Result<(), AppError> {
+pub async fn kick_member(
+    db: &MySqlPool,
+    media_dir: &str,
+    guild_id: &str,
+    user_id: &str,
+) -> Result<(), AppError> {
     let mut tx = db.begin().await?;
     let owner_id: Option<String> =
         sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ? FOR UPDATE")
@@ -477,6 +491,7 @@ pub async fn kick_member(db: &MySqlPool, guild_id: &str, user_id: &str) -> Resul
     }
 
     tx.commit().await?;
+    crate::services::media_service::delete_member_media_dir(media_dir, guild_id, user_id).await;
     audit_log_service::record_admin_best_effort(
         db,
         audit_log_service::RecordAuditLog {
@@ -495,6 +510,7 @@ pub async fn kick_member(db: &MySqlPool, guild_id: &str, user_id: &str) -> Resul
 
 pub async fn ban_member(
     db: &MySqlPool,
+    media_dir: &str,
     guild_id: &str,
     user_id: &str,
     reason: Option<&str>,
@@ -545,6 +561,7 @@ pub async fn ban_member(
     .await?;
 
     tx.commit().await?;
+    crate::services::media_service::delete_member_media_dir(media_dir, guild_id, user_id).await;
 
     let snap = ban_service::ban_audit_snapshot(user_id, "0", now, None, clean_reason.as_deref());
     audit_log_service::record_admin_best_effort(

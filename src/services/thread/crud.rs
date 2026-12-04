@@ -14,12 +14,13 @@ use crate::constants::message::MessageType;
 use crate::error::{AppError, ValidationCode};
 use crate::models::audit_log::AuditLogOptions;
 use crate::models::gateway::events::{GatewayMessageEvent, ThreadCreateEvent, ThreadDeleteEvent};
-use crate::models::guild_member::GuildMemberFields;
 use crate::models::message::{Message, MessageRow};
 use crate::models::rest::channels::UpdateChannelRequest;
 use crate::models::rest::threads::{StartThreadFromMessageRequest, StartThreadRequest};
 use crate::models::thread::{ForumPostResponse, StartThreadResponse, ThreadResponse, ThreadRow};
-use crate::services::{audit_log_service, message_service, permission_service, queries, user};
+use crate::services::{
+    audit_log_service, member_service, message_service, permission_service, user,
+};
 use crate::utils::snowflake::DISCORD_SNOWFLAKE;
 
 use super::helpers::{
@@ -27,33 +28,6 @@ use super::helpers::{
     fetch_thread_row, hydrate_thread, sync_thread_applied_tags, validate_and_prepare_applied_tags,
     validate_auto_archive_duration_val, validate_thread_name, validate_thread_rate_limit,
 };
-
-async fn fetch_message_member_fields(
-    state: &AppState,
-    guild_id: &str,
-    user_id: &str,
-) -> Option<GuildMemberFields> {
-    let row: Option<(Option<String>, u64, Option<u64>)> = sqlx::query_as(
-        "SELECT nick, joined_at, communication_disabled_until FROM guild_members WHERE guild_id = ? AND user_id = ?",
-    )
-    .bind(guild_id)
-    .bind(user_id)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-
-    let (nick, joined_at, communication_disabled_until) = row?;
-    let roles = queries::fetch_member_roles(&state.db, guild_id, user_id)
-        .await
-        .unwrap_or_default();
-    Some(GuildMemberFields::new(
-        nick,
-        roles,
-        joined_at,
-        communication_disabled_until,
-    ))
-}
 
 pub async fn get_thread(
     state: &AppState,
@@ -287,8 +261,13 @@ pub async fn start_thread_from_message(
     if let Some(mut updated_source_msg) = hydrated_src.pop() {
         updated_source_msg.flags = new_msg_flags;
         updated_source_msg.thread = Some(Box::new(thread.clone()));
-        let member =
-            fetch_message_member_fields(state, &guild_id, &updated_source_msg.author.id).await;
+        let member = member_service::fetch_message_member_fields(
+            state,
+            &guild_id,
+            &updated_source_msg.author.id,
+            None,
+        )
+        .await;
         permission_service::dispatch_channel_with_ctx(
             state,
             &guild_id,
@@ -331,7 +310,8 @@ pub async fn start_thread_from_message(
             referenced_message: None,
             thread: Some(Box::new(thread.clone())),
         };
-        let actor_member = fetch_message_member_fields(state, &guild_id, user_id).await;
+        let actor_member =
+            member_service::fetch_message_member_fields(state, &guild_id, user_id, None).await;
         permission_service::dispatch_channel_with_ctx(
             state,
             &guild_id,
@@ -765,23 +745,9 @@ pub async fn start_thread(
             referenced_message: None,
             thread: None,
         };
-        let member = match member_roles {
-            Some(roles) => {
-                let row: Option<(Option<String>, u64, Option<u64>)> = sqlx::query_as(
-                    "SELECT nick, joined_at, communication_disabled_until FROM guild_members WHERE guild_id = ? AND user_id = ?",
-                )
-                .bind(&guild_id)
-                .bind(user_id)
-                .fetch_optional(&state.db)
-                .await
-                .ok()
-                .flatten();
-                row.map(|(nick, joined_at, until)| {
-                    GuildMemberFields::new(nick, roles, joined_at, until)
-                })
-            }
-            None => fetch_message_member_fields(state, &guild_id, user_id).await,
-        };
+        let member =
+            member_service::fetch_message_member_fields(state, &guild_id, user_id, member_roles)
+                .await;
         permission_service::dispatch_channel_with_ctx(
             state,
             &guild_id,
@@ -852,7 +818,8 @@ pub async fn start_thread(
             referenced_message: None,
             thread: Some(Box::new(thread.clone())),
         };
-        let actor_member = fetch_message_member_fields(state, &guild_id, user_id).await;
+        let actor_member =
+            member_service::fetch_message_member_fields(state, &guild_id, user_id, None).await;
         permission_service::dispatch_channel_with_ctx(
             state,
             &guild_id,

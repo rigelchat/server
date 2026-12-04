@@ -46,6 +46,7 @@ pub fn parse_audit_log_reason(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+#[allow(dead_code)]
 pub fn validate_asset_opt(field: &str, value: Option<&str>) -> Result<Option<String>, AppError> {
     let Some(trimmed) = value.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);

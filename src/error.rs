@@ -28,6 +28,7 @@ pub enum ApiErrorCode {
     UnknownMember,
     UnknownForumTag,
     UnknownEmoji,
+    UnknownSticker,
     UnknownThreadMember,
     UnknownBan,
     InvalidChannelType,
@@ -46,6 +47,7 @@ pub enum ApiErrorCode {
     UnknownRole,
     MaxGuildRoles,
     MaxEmojis,
+    MaxStickers,
     GuildTemplateInvalid,
     MaxForumTags,
     ForumTagNamesMustBeUnique,
@@ -94,6 +96,7 @@ impl ApiErrorCode {
             Self::UnknownMember => "UNKNOWN_MEMBER",
             Self::UnknownForumTag => "UNKNOWN_FORUM_TAG",
             Self::UnknownEmoji => "UNKNOWN_EMOJI",
+            Self::UnknownSticker => "UNKNOWN_STICKER",
             Self::UnknownThreadMember => "UNKNOWN_THREAD_MEMBER",
             Self::UnknownBan => "UNKNOWN_BAN",
             Self::InvalidChannelType => "INVALID_CHANNEL_TYPE",
@@ -112,6 +115,7 @@ impl ApiErrorCode {
             Self::UnknownRole => "UNKNOWN_ROLE",
             Self::MaxGuildRoles => "MAX_GUILD_ROLES",
             Self::MaxEmojis => "MAX_EMOJIS",
+            Self::MaxStickers => "MAX_STICKERS",
             Self::GuildTemplateInvalid => "GUILD_TEMPLATE_INVALID",
             Self::MaxForumTags => "MAX_FORUM_TAGS",
             Self::ForumTagNamesMustBeUnique => "FORUM_TAG_NAMES_MUST_BE_UNIQUE",
@@ -200,6 +204,8 @@ pub enum ValidationCode {
     CustomDiscriminatorRequiresPremium,
     GuildBannerRequiresFeature,
     AnimatedGuildBannerRequiresFeature,
+    GuildSplashRequiresFeature,
+    PerGuildProfilesRequirePremium,
     MediaUploadsDisabled,
 }
 
@@ -266,6 +272,8 @@ impl ValidationCode {
             Self::CustomDiscriminatorRequiresPremium => "CUSTOM_DISCRIMINATOR_REQUIRES_PREMIUM",
             Self::GuildBannerRequiresFeature => "GUILD_BANNER_REQUIRES_FEATURE",
             Self::AnimatedGuildBannerRequiresFeature => "ANIMATED_GUILD_BANNER_REQUIRES_FEATURE",
+            Self::GuildSplashRequiresFeature => "GUILD_SPLASH_REQUIRES_FEATURE",
+            Self::PerGuildProfilesRequirePremium => "PER_GUILD_PROFILES_REQUIRE_PREMIUM",
             Self::MediaUploadsDisabled => "MEDIA_UPLOADS_DISABLED",
         }
     }
@@ -457,6 +465,14 @@ impl AppError {
         )
     }
 
+    pub fn max_stickers() -> Self {
+        Self::coded(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::MaxStickers,
+            "Maximum number of stickers reached for this community.",
+        )
+    }
+
     pub fn unknown_member() -> Self {
         Self::coded(
             StatusCode::NOT_FOUND,
@@ -610,6 +626,14 @@ impl AppError {
             StatusCode::NOT_FOUND,
             ApiErrorCode::UnknownEmoji,
             "Unknown emoji",
+        )
+    }
+
+    pub fn unknown_sticker() -> Self {
+        Self::coded(
+            StatusCode::NOT_FOUND,
+            ApiErrorCode::UnknownSticker,
+            "Unknown sticker",
         )
     }
 

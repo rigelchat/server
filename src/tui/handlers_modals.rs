@@ -397,7 +397,15 @@ impl App {
                 guild_id,
                 user_id,
                 username,
-            } => match admin::guilds::ban_member(&self.db, &guild_id, &user_id, opt).await {
+            } => match admin::guilds::ban_member(
+                &self.db,
+                &self.config.media_dir,
+                &guild_id,
+                &user_id,
+                opt,
+            )
+            .await
+            {
                 Ok(()) => {
                     self.live_sync
                         .notify(AdminSyncEvent::GuildMemberRemoved { guild_id, user_id });
@@ -500,7 +508,14 @@ impl App {
                 guild_id,
                 user_id,
                 username,
-            } => match admin::guilds::kick_member(&self.db, &guild_id, &user_id).await {
+            } => match admin::guilds::kick_member(
+                &self.db,
+                &self.config.media_dir,
+                &guild_id,
+                &user_id,
+            )
+            .await
+            {
                 Ok(()) => {
                     self.live_sync
                         .notify(AdminSyncEvent::GuildMemberRemoved { guild_id, user_id });

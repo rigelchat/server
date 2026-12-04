@@ -22,7 +22,7 @@ use crate::models::gateway::lazy_request::{
 use crate::models::guild_member::{GuildMemberFields, GuildMemberUserRow};
 use crate::models::role::RolePerm;
 use crate::models::user::{CustomStatus, PartialUser};
-use crate::services::{permission_service, queries};
+use crate::services::{entitlement_service, permission_service, queries};
 use crate::utils::snowflake::{Snowflake, validate_snowflake};
 
 use super::presence;
@@ -42,6 +42,9 @@ struct SnapshotRoleRow {
 struct SnapshotMember {
     user: PartialUser,
     nick: Option<String>,
+    avatar: Option<String>,
+    banner: Option<String>,
+    accent_color: Option<u32>,
     roles: Vec<String>,
     joined_at: u64,
     communication_disabled_until: Option<u64>,
@@ -107,6 +110,11 @@ impl GuildMemberListSnapshot {
                         m.roles.clone(),
                         m.joined_at,
                         m.communication_disabled_until,
+                    )
+                    .with_guild_profile(
+                        m.avatar.clone(),
+                        m.banner.clone(),
+                        m.accent_color,
                     ),
                     presence,
                 }),
@@ -275,6 +283,13 @@ async fn load_guild_member_list_base(
         let joined_at = row.joined_at;
         let communication_disabled_until = row.communication_disabled_until;
         let settings = state.settings();
+        let entitlement =
+            entitlement_service::UserEntitlement::resolve(&settings, row.bot, row.premium_flags);
+        let (avatar, banner, accent_color) = entitlement.visible_guild_profile(
+            row.member_avatar.as_deref(),
+            row.member_banner.as_deref(),
+            row.member_accent_color,
+        );
         members.push(PrecomputedGuildMember {
             base_perms,
             is_visibly_online,
@@ -282,6 +297,9 @@ async fn load_guild_member_list_base(
             member: SnapshotMember {
                 user: row.into_partial_user_with_settings(&settings),
                 nick,
+                avatar,
+                banner,
+                accent_color,
                 roles,
                 joined_at,
                 communication_disabled_until,
@@ -752,6 +770,9 @@ mod tests {
                 flags: 0,
             },
             nick: None,
+            avatar: None,
+            banner: None,
+            accent_color: None,
             roles: vec![],
             joined_at: 0,
             communication_disabled_until: None,

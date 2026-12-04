@@ -34,21 +34,18 @@ pub struct GuildEmojiWithUserRow {
 
 impl GuildEmojiWithUserRow {
     pub fn into_response_with_settings(self, settings: &RuntimeSettings) -> GuildEmojiWithUser {
-        let user = match (self.creator_id, self.username) {
-            (Some(uid), Some(username)) => PartialUser {
-                id: uid,
-                username,
-                discriminator: self.discriminator.unwrap_or_else(|| "0000".to_string()),
-                global_name: self.global_name,
-                avatar: self.avatar,
-                avatar_color: self.avatar_color,
-                bot: self.bot.unwrap_or(false),
-                flags: self.public_flags.unwrap_or(0),
-            }
-            .with_visible_avatar(settings, self.premium_flags.unwrap_or(0)),
-            (Some(uid), None) => PartialUser::deleted(uid),
-            (None, _) => PartialUser::deleted("0"),
-        };
+        let user = creator_partial_user_with_settings(
+            settings,
+            self.creator_id,
+            self.username,
+            self.discriminator,
+            self.global_name,
+            self.avatar,
+            self.avatar_color,
+            self.bot,
+            self.public_flags,
+            self.premium_flags,
+        );
 
         GuildEmojiWithUser {
             id: self.id,
@@ -57,6 +54,36 @@ impl GuildEmojiWithUserRow {
             nsfw: false,
             user,
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn creator_partial_user_with_settings(
+    settings: &RuntimeSettings,
+    creator_id: Option<String>,
+    username: Option<String>,
+    discriminator: Option<String>,
+    global_name: Option<String>,
+    avatar: Option<String>,
+    avatar_color: Option<u32>,
+    bot: Option<bool>,
+    public_flags: Option<u32>,
+    premium_flags: Option<u32>,
+) -> PartialUser {
+    match (creator_id, username) {
+        (Some(uid), Some(username)) => PartialUser {
+            id: uid,
+            username,
+            discriminator: discriminator.unwrap_or_else(|| "0000".to_string()),
+            global_name,
+            avatar,
+            avatar_color,
+            bot: bot.unwrap_or(false),
+            flags: public_flags.unwrap_or(0),
+        }
+        .with_visible_avatar(settings, premium_flags.unwrap_or(0)),
+        (Some(uid), None) => PartialUser::deleted(uid),
+        (None, _) => PartialUser::deleted("0"),
     }
 }
 

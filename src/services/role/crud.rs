@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde_json::Value;
 use sqlx::{MySql, QueryBuilder};
 
@@ -14,9 +16,20 @@ use crate::models::audit_log::{AuditLogChange, AuditLogOptions};
 use crate::models::gateway::events::{GuildRoleBulkEvent, GuildRoleDeleteEvent, GuildRoleEvent};
 use crate::models::rest::roles::{CreateRoleRequest, UpdateRoleRequest};
 use crate::models::role::{Role, RoleRow};
+use crate::services::media_service::{
+    self, MediaPatch, MediaStorageTarget, MediaUploadKind, strip_animation_prefix,
+};
 use crate::services::{audit_log_service, member_service, permission_service};
-use crate::utils::snowflake::DISCORD_SNOWFLAKE;
-use crate::utils::validation::{reject_control_chars, validate_asset_opt};
+use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
+use crate::utils::validation::reject_control_chars;
+
+pub async fn fetch_guild_role_ids(db: &sqlx::MySqlPool, guild_id: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT id FROM roles WHERE guild_id = ?")
+        .bind(guild_id)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default()
+}
 
 pub async fn fetch_guild_roles(state: &AppState, guild_id: &str) -> Result<Vec<Role>, AppError> {
     let rows = sqlx::query_as::<_, RoleRow>(&format!(
@@ -133,117 +146,180 @@ pub async fn create_role(
         ));
     }
 
-    let mut icon = validate_asset_opt("icon", icon_val)?;
-    let mut unicode_emoji = validate_role_emoji_opt(emoji_val)?;
-
-    let mut tx = state.db.begin().await?;
-
-    let owner_id: String =
-        sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ? FOR UPDATE")
-            .bind(guild_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(AppError::unknown_guild)?;
-
-    let role_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM roles WHERE guild_id = ?")
-        .bind(guild_id)
-        .fetch_one(&mut *tx)
-        .await?;
-    if role_count >= MAX_GUILD_ROLES {
-        return Err(AppError::max_guild_roles());
+    let mut icon_upload = None;
+    if let Some(raw_icon) = icon_val {
+        media_service::ensure_uploads_enabled(state.settings().media.uploads_enabled, "icon")?;
+        let decoded =
+            media_service::decode_and_validate_upload("icon", raw_icon, MediaUploadKind::RoleIcon)
+                .await?;
+        if decoded.animated {
+            return Err(AppError::validation(
+                "icon",
+                ValidationCode::InvalidImageFormat,
+                "Role icons cannot be animated.",
+            ));
+        }
+        icon_upload = Some(decoded);
     }
 
+    let mut unicode_emoji = validate_role_emoji_opt(emoji_val)?;
+    let role_id = DISCORD_SNOWFLAKE.generate(None).to_string();
+    let media_dir = &state.config.media_dir;
+    let mut icon = icon_upload.as_ref().map(|d| d.storage_hash.clone());
+    let mut wrote_role_icon_dir = false;
+
     if let Some(ref src_id) = payload.icon_source_role_id {
+        validate_snowflake("icon_source_role_id", src_id).map_err(|_| AppError::unknown_role())?;
         let src: Option<(Option<String>, Option<String>)> =
             sqlx::query_as("SELECT icon, unicode_emoji FROM roles WHERE id = ? AND guild_id = ?")
                 .bind(src_id)
                 .bind(guild_id)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&state.db)
                 .await?;
         let Some((src_icon, src_emoji)) = src else {
             return Err(AppError::unknown_role());
         };
-        icon = src_icon;
+        if let Some(ref hash) = src_icon {
+            media_service::ensure_uploads_enabled(
+                state.settings().media.uploads_enabled,
+                "icon_source_role_id",
+            )?;
+            let clean_hash = strip_animation_prefix(hash);
+            media_service::clone_role_icon_file(media_dir, src_id, &role_id, clean_hash).await?;
+            wrote_role_icon_dir = true;
+            icon = Some(clean_hash.to_string());
+        } else {
+            icon = None;
+        }
         unicode_emoji = src_emoji;
+    } else if let Some(ref decoded) = icon_upload {
+        let target = MediaStorageTarget::RoleIcon {
+            role_id: &role_id,
+            storage_hash: &decoded.storage_hash,
+        };
+        media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await?;
+        wrote_role_icon_dir = true;
     }
 
-    let permissions = match payload.permissions {
-        Some(raw) => {
-            let mut truncated = PermissionFlags::from_bits_truncate(raw).bits();
-            if !can_write_thread_perms {
-                truncated &= !PermissionFlags::THREAD_GATED_BITS.bits();
-            }
-            if user_id != owner_id && (truncated & !actor_perms.bits()) != 0 {
-                return Err(AppError::missing_permissions());
-            }
-            truncated
+    let tx_res: Result<(Vec<Role>, Role), AppError> = async {
+        let mut tx = state.db.begin().await?;
+
+        let owner_id: String =
+            sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ? FOR UPDATE")
+                .bind(guild_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(AppError::unknown_guild)?;
+
+        let role_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM roles WHERE guild_id = ?")
+            .bind(guild_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if role_count >= MAX_GUILD_ROLES {
+            return Err(AppError::max_guild_roles());
         }
-        None => {
-            let everyone_perms: Option<u64> =
-                sqlx::query_scalar("SELECT permissions FROM roles WHERE id = ? AND guild_id = ?")
-                    .bind(guild_id)
+
+        if let Some(ref src_id) = payload.icon_source_role_id {
+            let src_exists: Option<(i32,)> =
+                sqlx::query_as("SELECT 1 FROM roles WHERE id = ? AND guild_id = ?")
+                    .bind(src_id)
                     .bind(guild_id)
                     .fetch_optional(&mut *tx)
                     .await?;
-            everyone_perms.unwrap_or(0)
+            if src_exists.is_none() {
+                return Err(AppError::unknown_role());
+            }
+        }
+
+        let permissions = match payload.permissions {
+            Some(raw) => {
+                let mut truncated = PermissionFlags::from_bits_truncate(raw).bits();
+                if !can_write_thread_perms {
+                    truncated &= !PermissionFlags::THREAD_GATED_BITS.bits();
+                }
+                if user_id != owner_id && (truncated & !actor_perms.bits()) != 0 {
+                    return Err(AppError::missing_permissions());
+                }
+                truncated
+            }
+            None => {
+                let everyone_perms: Option<u64> = sqlx::query_scalar(
+                    "SELECT permissions FROM roles WHERE id = ? AND guild_id = ?",
+                )
+                .bind(guild_id)
+                .bind(guild_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                everyone_perms.unwrap_or(0)
+            }
+        };
+
+        let existing_rows = sqlx::query_as::<_, RoleRow>(&format!(
+            "SELECT {} FROM roles WHERE guild_id = ? AND id != ? ORDER BY position ASC, CAST(id AS UNSIGNED) ASC FOR UPDATE",
+            RoleRow::SELECT_COLS
+        ))
+        .bind(guild_id)
+        .bind(guild_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut shifted_roles = Vec::new();
+        for (idx, mut r) in existing_rows.into_iter().enumerate() {
+            let new_pos = (idx + 2) as u32;
+            if r.position != new_pos {
+                sqlx::query("UPDATE roles SET position = ? WHERE id = ? AND guild_id = ?")
+                    .bind(new_pos)
+                    .bind(&r.id)
+                    .bind(guild_id)
+                    .execute(&mut *tx)
+                    .await?;
+                r.position = new_pos;
+                shifted_roles.push(Role::from(r));
+            }
+        }
+        shifted_roles.reverse();
+
+        sqlx::query(
+            r#"
+            INSERT INTO roles (id, guild_id, position, name, color, icon, unicode_emoji, hoist, mentionable, permissions)
+            VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&role_id)
+        .bind(guild_id)
+        .bind(&name)
+        .bind(color)
+        .bind(&icon)
+        .bind(&unicode_emoji)
+        .bind(hoist)
+        .bind(mentionable)
+        .bind(permissions)
+        .execute(&mut *tx)
+        .await?;
+
+        let created_row = sqlx::query_as::<_, RoleRow>(&format!(
+            "SELECT {} FROM roles WHERE id = ? AND guild_id = ?",
+            RoleRow::SELECT_COLS
+        ))
+        .bind(&role_id)
+        .bind(guild_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok((shifted_roles, Role::from(created_row)))
+    }
+    .await;
+
+    let (shifted_roles, mut role) = match tx_res {
+        Ok(res) => res,
+        Err(err) => {
+            if wrote_role_icon_dir {
+                media_service::delete_role_icon_dir(media_dir, &role_id).await;
+            }
+            return Err(err);
         }
     };
-
-    let existing_rows = sqlx::query_as::<_, RoleRow>(&format!(
-        "SELECT {} FROM roles WHERE guild_id = ? AND id != ? ORDER BY position ASC, CAST(id AS UNSIGNED) ASC FOR UPDATE",
-        RoleRow::SELECT_COLS
-    ))
-    .bind(guild_id)
-    .bind(guild_id)
-    .fetch_all(&mut *tx)
-    .await?;
-
-    let mut shifted_roles = Vec::new();
-    for (idx, mut r) in existing_rows.into_iter().enumerate() {
-        let new_pos = (idx + 2) as u32;
-        if r.position != new_pos {
-            sqlx::query("UPDATE roles SET position = ? WHERE id = ? AND guild_id = ?")
-                .bind(new_pos)
-                .bind(&r.id)
-                .bind(guild_id)
-                .execute(&mut *tx)
-                .await?;
-            r.position = new_pos;
-            shifted_roles.push(Role::from(r));
-        }
-    }
-    shifted_roles.reverse();
-
-    let role_id = DISCORD_SNOWFLAKE.generate(None).to_string();
-
-    sqlx::query(
-        r#"
-        INSERT INTO roles (id, guild_id, position, name, color, icon, unicode_emoji, hoist, mentionable, permissions)
-        VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
-        "#,
-    )
-    .bind(&role_id)
-    .bind(guild_id)
-    .bind(&name)
-    .bind(color)
-    .bind(&icon)
-    .bind(&unicode_emoji)
-    .bind(hoist)
-    .bind(mentionable)
-    .bind(permissions)
-    .execute(&mut *tx)
-    .await?;
-
-    let created_row = sqlx::query_as::<_, RoleRow>(&format!(
-        "SELECT {} FROM roles WHERE id = ? AND guild_id = ?",
-        RoleRow::SELECT_COLS
-    ))
-    .bind(&role_id)
-    .bind(guild_id)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
 
     if !shifted_roles.is_empty() {
         state
@@ -258,7 +334,6 @@ pub async fn create_role(
             .await;
     }
 
-    let mut role = Role::from(created_row);
     state
         .dispatch_guild(
             events::GUILD_ROLE_CREATE,
@@ -306,31 +381,6 @@ pub async fn update_role(
         return Err(AppError::missing_permissions());
     }
 
-    let mut tx = state.db.begin().await?;
-
-    let owner_id: String = sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ?")
-        .bind(guild_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(AppError::unknown_guild)?;
-
-    let current = sqlx::query_as::<_, RoleRow>(&format!(
-        "SELECT {} FROM roles WHERE id = ? AND guild_id = ? FOR UPDATE",
-        RoleRow::SELECT_COLS
-    ))
-    .bind(role_id)
-    .bind(guild_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(AppError::unknown_role)?;
-
-    if user_id != owner_id {
-        let highest_pos = highest_member_role_position(&mut *tx, guild_id, user_id).await?;
-        if highest_pos <= current.position {
-            return Err(AppError::missing_permissions());
-        }
-    }
-
     let is_everyone = role_id == guild_id;
 
     let icon_non_null = payload
@@ -371,127 +421,268 @@ pub async fn update_role(
         ));
     }
 
-    let mut query = QueryBuilder::<MySql>::new("UPDATE roles SET ");
-    let mut sep = query.separated(", ");
-    let mut has_updates = false;
-    let mut needs_member_list_refresh = false;
-
-    if !is_everyone && let Some(raw_name) = &payload.name {
-        let name = validate_role_name(raw_name)?;
-        sep.push("name = ");
-        sep.push_bind_unseparated(name);
-        has_updates = true;
-    }
-
-    if let Some(color) = payload.color {
-        if color > MAX_COLOR_VALUE {
-            return Err(AppError::validation(
-                "color",
-                ValidationCode::ColorValueTooHigh,
-                "Color value must not exceed 0xffffff.",
-            ));
-        }
-        sep.push("color = ");
-        sep.push_bind_unseparated(color);
-        has_updates = true;
-    }
-
-    if let Some(raw_perms) = payload.permissions {
-        let truncated = PermissionFlags::from_bits_truncate(raw_perms).bits();
-        let new_perms = if can_write_thread_perms {
-            truncated
-        } else {
-            let preserved = current.permissions & PermissionFlags::THREAD_GATED_BITS.bits();
-            (truncated & !PermissionFlags::THREAD_GATED_BITS.bits()) | preserved
-        };
-        let added = new_perms & !current.permissions;
-        if user_id != owner_id && (added & !actor_perms.bits()) != 0 {
-            return Err(AppError::missing_permissions());
-        }
-        if new_perms != current.permissions {
-            needs_member_list_refresh = true;
-        }
-        sep.push("permissions = ");
-        sep.push_bind_unseparated(new_perms);
-        has_updates = true;
-    }
-
-    if !is_everyone && let Some(hoist) = payload.hoist {
-        if hoist != current.hoist {
-            needs_member_list_refresh = true;
-        }
-        sep.push("hoist = ");
-        sep.push_bind_unseparated(hoist);
-        has_updates = true;
-    }
-
-    if !is_everyone && let Some(hoist_pos) = payload.hoist_position {
-        if hoist_pos != current.hoist_position {
-            needs_member_list_refresh = true;
-        }
-        sep.push("hoist_position = ");
-        sep.push_bind_unseparated(hoist_pos);
-        has_updates = true;
-    }
-
-    if !is_everyone && let Some(mentionable) = payload.mentionable {
-        sep.push("mentionable = ");
-        sep.push_bind_unseparated(mentionable);
-        has_updates = true;
-    }
-
-    if let Some(val) = icon_non_null {
-        let validated = validate_asset_opt("icon", Some(val))?;
-        sep.push("icon = ");
-        sep.push_bind_unseparated(validated);
-        sep.push("unicode_emoji = ");
-        sep.push_bind_unseparated(Option::<String>::None);
-        has_updates = true;
-    } else if let Some(val) = emoji_non_null {
-        let validated = validate_role_emoji_opt(Some(val))?;
-        sep.push("unicode_emoji = ");
-        sep.push_bind_unseparated(validated);
-        sep.push("icon = ");
-        sep.push_bind_unseparated(Option::<String>::None);
-        has_updates = true;
+    let validated_name = if !is_everyone && let Some(raw_name) = &payload.name {
+        Some(validate_role_name(raw_name)?)
     } else {
-        if payload.icon.is_some() {
-            sep.push("icon = ");
-            sep.push_bind_unseparated(Option::<String>::None);
+        None
+    };
+
+    if let Some(color) = payload.color
+        && color > MAX_COLOR_VALUE
+    {
+        return Err(AppError::validation(
+            "color",
+            ValidationCode::ColorValueTooHigh,
+            "Color value must not exceed 0xffffff.",
+        ));
+    }
+
+    let validated_unicode_emoji = if let Some(val) = emoji_non_null {
+        validate_role_emoji_opt(Some(val))?
+    } else {
+        None
+    };
+
+    media_service::ensure_patch_upload_allowed(
+        state.settings().media.uploads_enabled,
+        "icon",
+        &payload.icon,
+    )?;
+
+    if icon_non_null.is_some() {
+        let owner_id: String = sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ?")
+            .bind(guild_id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(AppError::unknown_guild)?;
+        let target_pos: u32 =
+            sqlx::query_scalar("SELECT position FROM roles WHERE id = ? AND guild_id = ?")
+                .bind(role_id)
+                .fetch_optional(&state.db)
+                .await?
+                .ok_or_else(AppError::unknown_role)?;
+        if user_id != owner_id {
+            let highest_pos = highest_member_role_position(&state.db, guild_id, user_id).await?;
+            if highest_pos <= target_pos {
+                return Err(AppError::missing_permissions());
+            }
+        }
+    }
+
+    let icon_patch = MediaPatch::parse("icon", &payload.icon, MediaUploadKind::RoleIcon).await?;
+    if let MediaPatch::Upload(ref decoded) = icon_patch
+        && decoded.animated
+    {
+        return Err(AppError::validation(
+            "icon",
+            ValidationCode::InvalidImageFormat,
+            "Role icons cannot be animated.",
+        ));
+    }
+
+    let media_dir = &state.config.media_dir;
+    let mut icon_written = false;
+    if let MediaPatch::Upload(ref decoded) = icon_patch {
+        let target = MediaStorageTarget::RoleIcon {
+            role_id,
+            storage_hash: &decoded.storage_hash,
+        };
+        icon_written =
+            media_service::write_media_file(media_dir, &target, Arc::clone(&decoded.bytes)).await?;
+    }
+
+    let tx_res: Result<(Role, Role, bool), AppError> = async {
+        let mut tx = state.db.begin().await?;
+
+        let owner_id: String = sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ?")
+            .bind(guild_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::unknown_guild)?;
+
+        let current = sqlx::query_as::<_, RoleRow>(&format!(
+            "SELECT {} FROM roles WHERE id = ? AND guild_id = ? FOR UPDATE",
+            RoleRow::SELECT_COLS
+        ))
+        .bind(role_id)
+        .bind(guild_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::unknown_role)?;
+
+        if user_id != owner_id {
+            let highest_pos = highest_member_role_position(&mut *tx, guild_id, user_id).await?;
+            if highest_pos <= current.position {
+                return Err(AppError::missing_permissions());
+            }
+        }
+
+        let mut query = QueryBuilder::<MySql>::new("UPDATE roles SET ");
+        let mut sep = query.separated(", ");
+        let mut has_updates = false;
+        let mut needs_member_list_refresh = false;
+
+        if let Some(ref name) = validated_name {
+            sep.push("name = ");
+            sep.push_bind_unseparated(name.as_str());
             has_updates = true;
         }
-        if payload.unicode_emoji.is_some() {
+
+        if let Some(color) = payload.color {
+            sep.push("color = ");
+            sep.push_bind_unseparated(color);
+            has_updates = true;
+        }
+
+        if let Some(raw_perms) = payload.permissions {
+            let truncated = PermissionFlags::from_bits_truncate(raw_perms).bits();
+            let new_perms = if can_write_thread_perms {
+                truncated
+            } else {
+                let preserved = current.permissions & PermissionFlags::THREAD_GATED_BITS.bits();
+                (truncated & !PermissionFlags::THREAD_GATED_BITS.bits()) | preserved
+            };
+            let added = new_perms & !current.permissions;
+            if user_id != owner_id && (added & !actor_perms.bits()) != 0 {
+                return Err(AppError::missing_permissions());
+            }
+            if new_perms != current.permissions {
+                needs_member_list_refresh = true;
+            }
+            sep.push("permissions = ");
+            sep.push_bind_unseparated(new_perms);
+            has_updates = true;
+        }
+
+        if !is_everyone && let Some(hoist) = payload.hoist {
+            if hoist != current.hoist {
+                needs_member_list_refresh = true;
+            }
+            sep.push("hoist = ");
+            sep.push_bind_unseparated(hoist);
+            has_updates = true;
+        }
+
+        if !is_everyone && let Some(hoist_pos) = payload.hoist_position {
+            if hoist_pos != current.hoist_position {
+                needs_member_list_refresh = true;
+            }
+            sep.push("hoist_position = ");
+            sep.push_bind_unseparated(hoist_pos);
+            has_updates = true;
+        }
+
+        if !is_everyone && let Some(mentionable) = payload.mentionable {
+            sep.push("mentionable = ");
+            sep.push_bind_unseparated(mentionable);
+            has_updates = true;
+        }
+
+        if let MediaPatch::Upload(ref decoded) = icon_patch {
+            sep.push("icon = ");
+            sep.push_bind_unseparated(Some(decoded.storage_hash.as_str()));
             sep.push("unicode_emoji = ");
             sep.push_bind_unseparated(Option::<String>::None);
             has_updates = true;
+        } else if let Some(ref emoji) = validated_unicode_emoji {
+            sep.push("unicode_emoji = ");
+            sep.push_bind_unseparated(Some(emoji.as_str()));
+            sep.push("icon = ");
+            sep.push_bind_unseparated(Option::<String>::None);
+            has_updates = true;
+        } else {
+            if matches!(icon_patch, MediaPatch::Clear) {
+                sep.push("icon = ");
+                sep.push_bind_unseparated(Option::<String>::None);
+                has_updates = true;
+            }
+            if payload.unicode_emoji.is_some() {
+                sep.push("unicode_emoji = ");
+                sep.push_bind_unseparated(Option::<String>::None);
+                has_updates = true;
+            }
         }
-    }
 
-    let prev_role = Role::from(current.clone());
+        let prev_role = Role::from(current);
 
-    if !has_updates {
+        if !has_updates {
+            tx.commit().await?;
+            return Ok((prev_role.clone(), prev_role, false));
+        }
+
+        query.push(" WHERE id = ");
+        query.push_bind(role_id);
+        query.push(" AND guild_id = ");
+        query.push_bind(guild_id);
+        query.build().execute(&mut *tx).await?;
+
+        let updated_row = sqlx::query_as::<_, RoleRow>(&format!(
+            "SELECT {} FROM roles WHERE id = ? AND guild_id = ?",
+            RoleRow::SELECT_COLS
+        ))
+        .bind(role_id)
+        .bind(guild_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
         tx.commit().await?;
-        return Ok(prev_role);
+        Ok((
+            prev_role,
+            Role::from(updated_row),
+            needs_member_list_refresh,
+        ))
+    }
+    .await;
+
+    let (prev_role, mut updated, needs_member_list_refresh) = match tx_res {
+        Ok(res) => res,
+        Err(err) => {
+            if icon_written && let MediaPatch::Upload(ref decoded) = icon_patch {
+                media_service::remove_file_best_effort(
+                    media_dir,
+                    &MediaStorageTarget::RoleIcon {
+                        role_id,
+                        storage_hash: &decoded.storage_hash,
+                    },
+                )
+                .await;
+            }
+            return Err(err);
+        }
+    };
+
+    if prev_role.icon != updated.icon {
+        let old_target = prev_role
+            .icon
+            .as_deref()
+            .map(strip_animation_prefix)
+            .map(|h| MediaStorageTarget::RoleIcon {
+                role_id,
+                storage_hash: h,
+            });
+        media_service::delete_asset_file_if_replaced(
+            media_dir,
+            old_target,
+            prev_role.icon.as_deref(),
+            updated.icon.as_deref(),
+        )
+        .await;
     }
 
-    query.push(" WHERE id = ");
-    query.push_bind(role_id);
-    query.push(" AND guild_id = ");
-    query.push_bind(guild_id);
-    query.build().execute(&mut *tx).await?;
-
-    let updated_row = sqlx::query_as::<_, RoleRow>(&format!(
-        "SELECT {} FROM roles WHERE id = ? AND guild_id = ?",
-        RoleRow::SELECT_COLS
-    ))
-    .bind(role_id)
-    .bind(guild_id)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-
-    let mut updated = Role::from(updated_row);
+    if prev_role.name == updated.name
+        && prev_role.color == updated.color
+        && prev_role.permissions == updated.permissions
+        && prev_role.hoist == updated.hoist
+        && prev_role.hoist_position == updated.hoist_position
+        && prev_role.mentionable == updated.mentionable
+        && prev_role.icon == updated.icon
+        && prev_role.unicode_emoji == updated.unicode_emoji
+    {
+        if !can_write_thread_perms {
+            updated.permissions &= !PermissionFlags::THREAD_GATED_BITS.bits();
+        }
+        return Ok(updated);
+    }
     state
         .dispatch_guild(
             events::GUILD_ROLE_UPDATE,
@@ -654,6 +845,8 @@ pub async fn delete_role(
     shifted_roles.reverse();
 
     tx.commit().await?;
+
+    media_service::delete_role_icon_dir(&state.config.media_dir, role_id).await;
 
     state
         .dispatch_guild(
