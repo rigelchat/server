@@ -1,5 +1,6 @@
 mod helpers;
 mod registry;
+mod versions;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
