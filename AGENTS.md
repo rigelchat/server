@@ -35,5 +35,6 @@ Keep `1 file ≈ 1 clear responsibility`. Favor cohesive, deep modules over shal
 - **Capabilities**: Respect `FluxerFeatures` / `SessionFlags` only where the Fluxer spec gates features (e.g. `channel_threads`).
 - **Safety**: **No `.unwrap()` or `.expect()`** outside `#[cfg(test)]` modules (except fatal startup setup in `main.rs`).
 - **Language**: Logs, error messages, code comments, and commit messages in **English only**; keep comments minimalist (explain non-obvious invariants only).
+- **Releases**: Bump `version` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, commit with `chore(release): bump vX.Y.Z[-pre]`, and push matching tag `vX.Y.Z[-pre]` to trigger `.github/workflows/release.yml` (tags containing `-` publish as pre-release).
 - **Breaking Changes**: Clean breaking changes (DB schema, REST/Gateway payloads, `.env`, internal refactors) are welcome over backwards-compatibility hacks — always flag what breaks, why it is worthwhile, and any action required.
 - **Tests & Verification**: Write unit tests (`#[cfg(test)]`) for pure logic and keep `tests/api_smoke/` working without a live MySQL server. Always finish code changes with `cargo fmt && cargo check && cargo clippy --all-targets -- -D warnings && cargo test`.
