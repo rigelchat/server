@@ -261,7 +261,7 @@ pub async fn ban_member(
 
     // Lock target user row in deterministic (guild -> user) order to serialize against concurrent joins.
     let user_exists: Option<(i32,)> =
-        sqlx::query_as("SELECT 1 FROM users WHERE id = ? LIMIT 1 FOR UPDATE")
+        sqlx::query_as("SELECT 1 FROM users WHERE id = ? AND deleted = FALSE LIMIT 1 FOR UPDATE")
             .bind(target_user_id)
             .fetch_optional(&mut *tx)
             .await?;

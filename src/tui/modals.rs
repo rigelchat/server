@@ -1,5 +1,9 @@
-use crate::constants::flags::UserFlags;
+use std::collections::HashSet;
+
+use crate::constants::flags::{PermissionFlags, UserFlags};
 use crate::constants::guild::GuildPerkFlags;
+use crate::constants::limits::{MAX_INVITE_AGE_SECONDS, MAX_INVITE_USES};
+use crate::services::admin::guild_detail::GuildRolePreview;
 use crate::services::startup_service::ServiceAction;
 
 pub const USER_FLAG_ITEMS: &[(UserFlags, &str, &str)] = &[
@@ -92,6 +96,20 @@ pub enum InputPurpose {
         user_id: String,
         username: String,
     },
+    BanUserById {
+        guild_id: String,
+        guild_name: String,
+    },
+    EditMemberNick {
+        guild_id: String,
+        user_id: String,
+        username: String,
+    },
+    SetMemberTimeout {
+        guild_id: String,
+        user_id: String,
+        username: String,
+    },
     PurgeOldAttachments,
 }
 
@@ -113,6 +131,14 @@ pub enum ConfirmAction {
     DeleteUser {
         user_id: String,
         username: String,
+    },
+    ResetBotToken {
+        user_id: String,
+        username: String,
+    },
+    DeleteApplication {
+        app_id: String,
+        app_name: String,
     },
     DeleteGuild {
         guild_id: String,
@@ -165,6 +191,8 @@ pub enum ConfirmAction {
     },
     ResetEmojiCache,
     InstallUpdate,
+    InstallService,
+    UninstallService,
     ControlService {
         action: ServiceAction,
     },
@@ -221,6 +249,7 @@ pub struct CreateUserModal {
     pub username: String,
     pub email: String,
     pub password: String,
+    pub owner: String,
     pub show_password: bool,
     pub is_bot: bool,
     pub is_staff: bool,
@@ -230,17 +259,14 @@ pub struct CreateUserModal {
 }
 
 impl CreateUserModal {
-    pub const FIELD_COUNT: usize = 5;
+    pub const FIELD_COUNT: usize = 6;
 
-    pub fn new(email_required: bool) -> Self {
-        Self::with_staff(email_required, false)
-    }
-
-    pub fn with_staff(email_required: bool, is_staff: bool) -> Self {
+    pub fn with_owner_hint(email_required: bool, is_staff: bool, owner: Option<String>) -> Self {
         Self {
             username: String::new(),
             email: String::new(),
             password: String::new(),
+            owner: owner.unwrap_or_default(),
             show_password: false,
             is_bot: false,
             is_staff,
@@ -261,14 +287,20 @@ impl CreateUserModal {
     }
 
     pub fn is_text_field(&self) -> bool {
-        self.selected < 3
+        match self.selected {
+            0 => true,
+            1 | 2 => !self.is_bot,
+            5 => self.is_bot,
+            _ => false,
+        }
     }
 
     fn active_text_mut(&mut self) -> Option<&mut String> {
         match self.selected {
             0 => Some(&mut self.username),
-            1 => Some(&mut self.email),
-            2 => Some(&mut self.password),
+            1 if !self.is_bot => Some(&mut self.email),
+            2 if !self.is_bot => Some(&mut self.password),
+            5 if self.is_bot => Some(&mut self.owner),
             _ => None,
         }
     }
@@ -309,6 +341,285 @@ impl CreateUserModal {
             }
             _ => {}
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MemberRoleOption {
+    pub id: String,
+    pub name: String,
+    pub is_admin: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemberRolesModal {
+    pub guild_id: String,
+    pub guild_name: String,
+    pub user_id: String,
+    pub username: String,
+    pub roles: Vec<MemberRoleOption>,
+    pub assigned: HashSet<String>,
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+impl MemberRolesModal {
+    pub fn new(
+        guild_id: String,
+        guild_name: String,
+        user_id: String,
+        username: String,
+        guild_roles: &[GuildRolePreview],
+        current_role_ids: &[String],
+    ) -> Self {
+        let roles = guild_roles
+            .iter()
+            .filter(|r| r.id != guild_id)
+            .map(|r| MemberRoleOption {
+                id: r.id.clone(),
+                name: r.name.clone(),
+                is_admin: r.is_admin(),
+            })
+            .collect();
+        let assigned = current_role_ids.iter().cloned().collect();
+        Self {
+            guild_id,
+            guild_name,
+            user_id,
+            username,
+            roles,
+            assigned,
+            selected: 0,
+            error: None,
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    pub fn move_down(&mut self) {
+        if self.selected + 1 < self.roles.len() {
+            self.selected += 1;
+        }
+    }
+
+    pub fn toggle_selected(&mut self) {
+        if let Some(role) = self.roles.get(self.selected) {
+            if !self.assigned.remove(&role.id) {
+                self.assigned.insert(role.id.clone());
+            }
+            self.error = None;
+        }
+    }
+
+    pub fn selected_role_ids(&self) -> Vec<String> {
+        self.roles
+            .iter()
+            .filter(|r| self.assigned.contains(&r.id))
+            .map(|r| r.id.clone())
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AddGuildMemberModal {
+    pub guild_id: String,
+    pub guild_name: String,
+    pub target: String,
+    pub create_bot_role: bool,
+    pub bot_role_perms: String,
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+impl AddGuildMemberModal {
+    pub const FIELD_COUNT: usize = 3;
+
+    pub fn new(guild_id: String, guild_name: String) -> Self {
+        Self {
+            guild_id,
+            guild_name,
+            target: String::new(),
+            create_bot_role: false,
+            bot_role_perms: String::new(),
+            selected: 0,
+            error: None,
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    pub fn move_down(&mut self) {
+        if self.selected + 1 < Self::FIELD_COUNT {
+            self.selected += 1;
+        }
+    }
+
+    pub fn is_text_field(&self) -> bool {
+        self.selected == 0 || (self.selected == 2 && self.create_bot_role)
+    }
+
+    fn active_text_mut(&mut self) -> Option<&mut String> {
+        match self.selected {
+            0 => Some(&mut self.target),
+            2 if self.create_bot_role => Some(&mut self.bot_role_perms),
+            _ => None,
+        }
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        if let Some(buf) = self.active_text_mut() {
+            buf.push(ch);
+            self.error = None;
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        if let Some(buf) = self.active_text_mut() {
+            buf.pop();
+            self.error = None;
+        }
+    }
+
+    pub fn clear_field(&mut self) {
+        if let Some(buf) = self.active_text_mut() {
+            buf.clear();
+            self.error = None;
+        }
+    }
+
+    pub fn toggle_current(&mut self) {
+        if self.selected == 1 {
+            self.create_bot_role = !self.create_bot_role;
+            self.error = None;
+        }
+    }
+
+    pub fn parse_bot_role_perms(&self) -> Result<Option<u64>, String> {
+        if !self.create_bot_role {
+            return Ok(None);
+        }
+        let trimmed = self.bot_role_perms.trim();
+        if trimmed.is_empty() {
+            return Ok(Some(PermissionFlags::ADMINISTRATOR.bits()));
+        }
+        if trimmed.eq_ignore_ascii_case("admin") || trimmed.eq_ignore_ascii_case("administrator") {
+            return Ok(Some(PermissionFlags::ADMINISTRATOR.bits()));
+        }
+        let bits = if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            u64::from_str_radix(hex, 16)
+        } else {
+            trimmed.parse::<u64>()
+        }
+        .map_err(|_| {
+            "Permissions must be a positive integer, hex (0x...), or 'admin'.".to_string()
+        })?;
+        Ok(Some(PermissionFlags::from_bits_truncate(bits).bits()))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateInviteModal {
+    pub guild_id: String,
+    pub guild_name: String,
+    pub channel: String,
+    pub max_uses: String,
+    pub max_age: String,
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+impl CreateInviteModal {
+    pub const FIELD_COUNT: usize = 3;
+
+    pub fn new(guild_id: String, guild_name: String) -> Self {
+        Self {
+            guild_id,
+            guild_name,
+            channel: String::new(),
+            max_uses: String::new(),
+            max_age: String::new(),
+            selected: 0,
+            error: None,
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    pub fn move_down(&mut self) {
+        if self.selected + 1 < Self::FIELD_COUNT {
+            self.selected += 1;
+        }
+    }
+
+    fn active_text_mut(&mut self) -> &mut String {
+        match self.selected {
+            0 => &mut self.channel,
+            1 => &mut self.max_uses,
+            _ => &mut self.max_age,
+        }
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        self.active_text_mut().push(ch);
+        self.error = None;
+    }
+
+    pub fn backspace(&mut self) {
+        self.active_text_mut().pop();
+        self.error = None;
+    }
+
+    pub fn clear_field(&mut self) {
+        self.active_text_mut().clear();
+        self.error = None;
+    }
+
+    pub fn parse_max_uses(&self) -> Result<Option<u32>, String> {
+        let trimmed = self.max_uses.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let val = trimmed
+            .parse::<u32>()
+            .map_err(|_| format!("Max uses must be an integer between 0 and {MAX_INVITE_USES}."))?;
+        if val > MAX_INVITE_USES {
+            return Err(format!("Max uses must be between 0 and {MAX_INVITE_USES}."));
+        }
+        Ok(Some(val))
+    }
+
+    pub fn parse_max_age_secs(&self) -> Result<Option<u32>, String> {
+        let trimmed = self.max_age.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let (digits, mult) = match trimmed.as_bytes().last().copied() {
+            Some(b's' | b'S') => (&trimmed[..trimmed.len() - 1], 1u64),
+            Some(b'm' | b'M') => (&trimmed[..trimmed.len() - 1], 60u64),
+            Some(b'h' | b'H') => (&trimmed[..trimmed.len() - 1], 3600u64),
+            Some(b'd' | b'D') => (&trimmed[..trimmed.len() - 1], 86_400u64),
+            _ => (trimmed, 1u64),
+        };
+        let qty = digits
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "Max age must be seconds or e.g. 30m, 1h, 1d, 7d.".to_string())?;
+        let secs = qty
+            .checked_mul(mult)
+            .filter(|&s| s <= u64::from(MAX_INVITE_AGE_SECONDS))
+            .ok_or_else(|| {
+                format!("Max age must not exceed {MAX_INVITE_AGE_SECONDS} seconds (7d).")
+            })?;
+        Ok(Some(secs as u32))
     }
 }
 
@@ -491,6 +802,9 @@ pub enum ModalState {
     Input(TextInputModal),
     Flags(FlagsModal),
     GuildFeatures(GuildFeaturesModal),
+    MemberRoles(MemberRolesModal),
+    AddGuildMember(AddGuildMemberModal),
+    CreateInvite(CreateInviteModal),
     EnumSelect(EnumSelectModal),
     CreateUser(CreateUserModal),
     Confirm {
@@ -560,5 +874,99 @@ mod tests {
         gm.move_down();
         gm.toggle_selected();
         assert!(gm.flags.contains(GuildPerkFlags::AUDIO_BITRATE_256_KBPS));
+    }
+
+    #[test]
+    fn create_user_modal_switches_editable_fields_for_bot_and_owner() {
+        let mut cm = CreateUserModal::with_owner_hint(true, true, Some("admin".into()));
+        assert!(cm.is_text_field());
+        cm.insert_char('b');
+        assert_eq!(cm.username, "b");
+
+        cm.selected = 3; // Bot toggle
+        cm.toggle_current();
+        assert!(cm.is_bot);
+        assert!(!cm.is_staff);
+
+        cm.selected = 1; // Email disabled for bot
+        assert!(!cm.is_text_field());
+        cm.selected = 5; // Owner editable for bot
+        assert!(cm.is_text_field());
+        cm.clear_field();
+        cm.insert_char('o');
+        assert_eq!(cm.owner, "o");
+    }
+
+    #[test]
+    fn member_roles_modal_filters_everyone_and_toggles() {
+        let roles = vec![
+            GuildRolePreview {
+                id: "g1".into(),
+                name: "@everyone".into(),
+                position: 0,
+                color: 0,
+                hoist: false,
+                permissions: 0,
+                member_count: 2,
+            },
+            GuildRolePreview {
+                id: "r1".into(),
+                name: "Mods".into(),
+                position: 2,
+                color: 0,
+                hoist: true,
+                permissions: 0,
+                member_count: 1,
+            },
+            GuildRolePreview {
+                id: "r2".into(),
+                name: "VIP".into(),
+                position: 1,
+                color: 0,
+                hoist: false,
+                permissions: 0,
+                member_count: 0,
+            },
+        ];
+        let mut mr = MemberRolesModal::new(
+            "g1".into(),
+            "Guild".into(),
+            "u1".into(),
+            "alice".into(),
+            &roles,
+            &["r1".into()],
+        );
+        assert_eq!(mr.roles.len(), 2);
+        assert_eq!(mr.selected_role_ids(), vec!["r1"]);
+        mr.toggle_selected();
+        mr.move_down();
+        mr.toggle_selected();
+        assert_eq!(mr.selected_role_ids(), vec!["r2"]);
+    }
+
+    #[test]
+    fn add_guild_member_and_create_invite_modals_parse_inputs() {
+        let mut add = AddGuildMemberModal::new("g1".into(), "Rigel".into());
+        assert_eq!(add.parse_bot_role_perms().unwrap(), None);
+        add.selected = 1;
+        add.toggle_current();
+        assert_eq!(
+            add.parse_bot_role_perms().unwrap(),
+            Some(PermissionFlags::ADMINISTRATOR.bits())
+        );
+        add.bot_role_perms = "0x800".into();
+        assert_eq!(add.parse_bot_role_perms().unwrap(), Some(0x800));
+        add.bot_role_perms = "bad".into();
+        assert!(add.parse_bot_role_perms().is_err());
+
+        let mut inv = CreateInviteModal::new("g1".into(), "Rigel".into());
+        assert_eq!(inv.parse_max_uses().unwrap(), None);
+        assert_eq!(inv.parse_max_age_secs().unwrap(), None);
+        inv.max_uses = "25".into();
+        inv.max_age = "2h".into();
+        assert_eq!(inv.parse_max_uses().unwrap(), Some(25));
+        assert_eq!(inv.parse_max_age_secs().unwrap(), Some(7200));
+        inv.max_age = "8d".into();
+        assert!(inv.parse_max_age_secs().is_err());
     }
 }

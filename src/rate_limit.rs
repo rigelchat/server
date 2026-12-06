@@ -82,6 +82,14 @@ pub enum BucketKind {
     GuildStickerUpdate,
     GuildStickerDelete,
     StickerMetadataRead,
+    OauthDevList,
+    OauthDevCreate,
+    OauthDevUpdate,
+    OauthDevRotateSecret,
+    OauthDevDelete,
+    OauthAuthorize,
+    SudoMfaMethods,
+    UserChannels,
     ApiWrite,
     ApiRead,
 }
@@ -133,6 +141,14 @@ impl BucketKind {
             Self::GuildStickerUpdate => (20, Duration::from_secs(10)),
             Self::GuildStickerDelete => (10, Duration::from_secs(30)),
             Self::StickerMetadataRead => (60, Duration::from_secs(10)),
+            Self::OauthDevList => (60, Duration::from_secs(60)),
+            Self::OauthDevCreate => (10, Duration::from_secs(3600)),
+            Self::OauthDevUpdate => (30, Duration::from_secs(60)),
+            Self::OauthDevRotateSecret => (10, Duration::from_secs(3600)),
+            Self::OauthDevDelete => (10, Duration::from_secs(3600)),
+            Self::OauthAuthorize => (60, Duration::from_secs(60)),
+            Self::SudoMfaMethods => (20, Duration::from_secs(60)),
+            Self::UserChannels => (40, Duration::from_secs(10)),
             Self::ApiWrite => (60, Duration::from_secs(10)),
             Self::ApiRead => (120, Duration::from_secs(10)),
         }
@@ -184,6 +200,14 @@ impl BucketKind {
             Self::GuildStickerUpdate => "000000000000002a",
             Self::GuildStickerDelete => "000000000000002b",
             Self::StickerMetadataRead => "000000000000002c",
+            Self::OauthDevList => "000000000000002d",
+            Self::OauthDevCreate => "000000000000002e",
+            Self::OauthDevRotateSecret => "000000000000002f",
+            Self::OauthDevDelete => "0000000000000030",
+            Self::SudoMfaMethods => "0000000000000031",
+            Self::OauthDevUpdate => "0000000000000032",
+            Self::OauthAuthorize => "0000000000000033",
+            Self::UserChannels => "0000000000000034",
         }
     }
 }
@@ -727,6 +751,35 @@ fn classify_route<'a>(method: &Method, path: &'a str) -> Option<(BucketKind, Opt
         (&Method::GET, ["stickers", _, "metadata" | "source"]) => {
             return Some((BucketKind::StickerMetadataRead, None));
         }
+        (&Method::GET, ["users", "@me", "applications"])
+        | (&Method::GET, ["oauth2", "applications", "@me"])
+        | (&Method::GET, ["oauth2", "applications", _])
+        | (&Method::GET, ["oauth2", "applications", _, "public"])
+        | (&Method::GET, ["applications", "@me"]) => {
+            return Some((BucketKind::OauthDevList, None));
+        }
+        (&Method::GET, ["users", "@me", "channels"]) => {
+            return Some((BucketKind::UserChannels, None));
+        }
+        (&Method::GET, ["users", "@me", "sudo", "mfa-methods"]) => {
+            return Some((BucketKind::SudoMfaMethods, None));
+        }
+        (&Method::POST, ["oauth2", "applications"]) => {
+            return Some((BucketKind::OauthDevCreate, None));
+        }
+        (&Method::PATCH, ["oauth2", "applications", app_id])
+        | (&Method::PATCH, ["oauth2", "applications", app_id, "bot"]) => {
+            return Some((BucketKind::OauthDevUpdate, Some(app_id)));
+        }
+        (&Method::POST, ["oauth2", "applications", app_id, "bot", "reset-token"]) => {
+            return Some((BucketKind::OauthDevRotateSecret, Some(app_id)));
+        }
+        (&Method::DELETE, ["oauth2", "applications", app_id]) => {
+            return Some((BucketKind::OauthDevDelete, Some(app_id)));
+        }
+        (&Method::POST, ["oauth2", "authorize", "consent"]) => {
+            return Some((BucketKind::OauthAuthorize, None));
+        }
         _ => {}
     }
 
@@ -1189,6 +1242,65 @@ mod tests {
         assert_eq!(
             classify_route(&Method::DELETE, "/api/guilds/333/roles/555"),
             Some((BucketKind::GuildRoleDelete, Some("333")))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/users/@me/applications"),
+            Some((BucketKind::OauthDevList, None))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/v9/users/@me/sudo/mfa-methods"),
+            Some((BucketKind::SudoMfaMethods, None))
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/oauth2/applications"),
+            Some((BucketKind::OauthDevCreate, None))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/oauth2/applications/@me"),
+            Some((BucketKind::OauthDevList, None))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/applications/@me"),
+            Some((BucketKind::OauthDevList, None))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/oauth2/applications/777"),
+            Some((BucketKind::OauthDevList, None))
+        );
+        assert_eq!(
+            classify_route(
+                &Method::POST,
+                "/api/v9/oauth2/applications/777/bot/reset-token"
+            ),
+            Some((BucketKind::OauthDevRotateSecret, Some("777")))
+        );
+        assert_eq!(
+            classify_route(&Method::DELETE, "/api/oauth2/applications/777"),
+            Some((BucketKind::OauthDevDelete, Some("777")))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/oauth2/applications/777/public"),
+            Some((BucketKind::OauthDevList, None))
+        );
+        assert_eq!(
+            classify_route(&Method::PATCH, "/api/oauth2/applications/777"),
+            Some((BucketKind::OauthDevUpdate, Some("777")))
+        );
+        assert_eq!(
+            classify_route(&Method::PATCH, "/api/v9/oauth2/applications/777/bot"),
+            Some((BucketKind::OauthDevUpdate, Some("777")))
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/oauth2/authorize/consent"),
+            Some((BucketKind::OauthAuthorize, None))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/users/@me/channels"),
+            Some((BucketKind::UserChannels, None))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/v9/users/@me/channels"),
+            Some((BucketKind::UserChannels, None))
         );
     }
 

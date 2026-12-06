@@ -72,6 +72,29 @@ async fn auth_rejection_validation_and_closed_registration_work_deterministicall
         (reqwest::Method::DELETE, "/api/guilds/123456/emojis/789012"),
         (reqwest::Method::GET, "/api/emojis/789012/metadata"),
         (reqwest::Method::GET, "/api/emojis/789012/source"),
+        (reqwest::Method::GET, "/api/users/@me/channels"),
+        (reqwest::Method::GET, "/api/v9/users/@me/channels"),
+        (reqwest::Method::GET, "/api/users/@me/applications"),
+        (reqwest::Method::GET, "/api/v9/users/@me/sudo/mfa-methods"),
+        (reqwest::Method::POST, "/api/oauth2/applications"),
+        (reqwest::Method::GET, "/api/oauth2/applications/@me"),
+        (reqwest::Method::GET, "/api/applications/@me"),
+        (reqwest::Method::GET, "/api/oauth2/applications/123456"),
+        (reqwest::Method::PATCH, "/api/oauth2/applications/123456"),
+        (
+            reqwest::Method::PATCH,
+            "/api/oauth2/applications/123456/bot",
+        ),
+        (reqwest::Method::DELETE, "/api/oauth2/applications/123456"),
+        (reqwest::Method::POST, "/api/oauth2/authorize/consent"),
+        (
+            reqwest::Method::POST,
+            "/api/oauth2/applications/123456/bot/reset-token",
+        ),
+        (
+            reqwest::Method::POST,
+            "/api/v9/oauth2/applications/123456/bot/reset-token",
+        ),
     ] {
         let res = client
             .request(method, format!("{base}{path}"))
@@ -187,4 +210,93 @@ async fn cors_allows_only_configured_origins_and_auth_rate_limit_triggers_429() 
     assert_eq!(body["code"], "RATE_LIMITED");
     assert_eq!(body["global"], false);
     assert!(body["retry_after"].as_f64().is_some_and(|v| v > 0.0));
+}
+
+#[tokio::test]
+async fn application_endpoints_enforce_dedicated_rate_limits() {
+    let base = spawn_test_server(RegistrationMode::Open, vec!["*".to_string()]).await;
+    let client = reqwest::Client::new();
+
+    for idx in 0..10 {
+        let prefix = if idx % 2 == 0 { "/api" } else { "/api/v9" };
+        let res = client
+            .post(format!("{base}{prefix}/oauth2/applications"))
+            .header("content-type", "application/json")
+            .body(r#"{"name":"MyBot"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let create_throttled = client
+        .post(format!("{base}/api/oauth2/applications"))
+        .header("content-type", "application/json")
+        .body(r#"{"name":"MyBot"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    for _ in 0..10 {
+        let res = client
+            .post(format!(
+                "{base}/api/oauth2/applications/123456/bot/reset-token"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let reset_throttled = client
+        .post(format!(
+            "{base}/api/v9/oauth2/applications/123456/bot/reset-token"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let other_app = client
+        .post(format!(
+            "{base}/api/oauth2/applications/789012/bot/reset-token"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_app.status(), StatusCode::UNAUTHORIZED);
+
+    let bad_public_auth = client
+        .get(format!("{base}/api/oauth2/applications/123456/public"))
+        .header("authorization", "Bearer invalid.session.sig")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_public_auth.status(), StatusCode::UNAUTHORIZED);
+
+    for idx in 0..30 {
+        let path = if idx % 2 == 0 {
+            "/api/oauth2/applications/123456"
+        } else {
+            "/api/v9/oauth2/applications/123456/bot"
+        };
+        let res = client
+            .patch(format!("{base}{path}"))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let update_throttled = client
+        .patch(format!("{base}/api/oauth2/applications/123456"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update_throttled.status(), StatusCode::TOO_MANY_REQUESTS);
 }

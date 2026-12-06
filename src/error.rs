@@ -73,6 +73,19 @@ pub enum ApiErrorCode {
     DiscoveryAlreadyApplied,
     DiscoveryApplicationAlreadyReviewed,
     ContentBlocked,
+    UnknownApplication,
+    MaxApplications,
+    UnclaimedAccountCannotCreateApplications,
+    AccountVerificationRequired,
+    BotUserNotFound,
+    BotUserGenerationFailed,
+    UsernameNotAvailable,
+    UsernameChangedTooManyTimes,
+    BotDiscriminatorCannotBeChanged,
+    NotABotApplication,
+    BotAlreadyInGuild,
+    BotIsPrivate,
+    SudoModeRequired,
     ResourceLocked,
     StorageQuotaExceeded,
     ServiceUnavailable,
@@ -145,6 +158,21 @@ impl ApiErrorCode {
             Self::DiscoveryAlreadyApplied => "DISCOVERY_ALREADY_APPLIED",
             Self::DiscoveryApplicationAlreadyReviewed => "DISCOVERY_APPLICATION_ALREADY_REVIEWED",
             Self::ContentBlocked => "CONTENT_BLOCKED",
+            Self::UnknownApplication => "UNKNOWN_APPLICATION",
+            Self::MaxApplications => "MAX_APPLICATIONS",
+            Self::UnclaimedAccountCannotCreateApplications => {
+                "UNCLAIMED_ACCOUNT_CANNOT_CREATE_APPLICATIONS"
+            }
+            Self::AccountVerificationRequired => "ACCOUNT_VERIFICATION_REQUIRED",
+            Self::BotUserNotFound => "BOT_USER_NOT_FOUND",
+            Self::BotUserGenerationFailed => "BOT_USER_GENERATION_FAILED",
+            Self::UsernameNotAvailable => "USERNAME_NOT_AVAILABLE",
+            Self::UsernameChangedTooManyTimes => "USERNAME_CHANGED_TOO_MANY_TIMES",
+            Self::BotDiscriminatorCannotBeChanged => "BOT_DISCRIMINATOR_CANNOT_BE_CHANGED",
+            Self::NotABotApplication => "NOT_A_BOT_APPLICATION",
+            Self::BotAlreadyInGuild => "BOT_ALREADY_IN_GUILD",
+            Self::BotIsPrivate => "BOT_IS_PRIVATE",
+            Self::SudoModeRequired => "SUDO_MODE_REQUIRED",
             Self::ResourceLocked => "RESOURCE_LOCKED",
             Self::StorageQuotaExceeded => "STORAGE_QUOTA_EXCEEDED",
             Self::ServiceUnavailable => "SERVICE_UNAVAILABLE",
@@ -215,6 +243,7 @@ pub enum ValidationCode {
     GuildSplashRequiresFeature,
     PerGuildProfilesRequirePremium,
     MediaUploadsDisabled,
+    InvalidPassword,
 }
 
 impl ValidationCode {
@@ -283,6 +312,7 @@ impl ValidationCode {
             Self::GuildSplashRequiresFeature => "GUILD_SPLASH_REQUIRES_FEATURE",
             Self::PerGuildProfilesRequirePremium => "PER_GUILD_PROFILES_REQUIRE_PREMIUM",
             Self::MediaUploadsDisabled => "MEDIA_UPLOADS_DISABLED",
+            Self::InvalidPassword => "INVALID_PASSWORD",
         }
     }
 }
@@ -306,6 +336,18 @@ struct FluxerErrorBody<'a> {
     errors: &'a [ValidationError],
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SudoModeMethodAvailability {
+    pub totp: bool,
+    pub webauthn: bool,
+    pub backup_codes: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email_code: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<bool>,
+    pub sso_reauth: bool,
+}
+
 #[derive(Debug)]
 pub enum AppError {
     Internal(String),
@@ -314,6 +356,15 @@ pub enum AppError {
         code: ApiErrorCode,
         message: String,
         errors: Vec<ValidationError>,
+    },
+    SudoRequired {
+        message: String,
+        has_mfa: bool,
+        methods: SudoModeMethodAvailability,
+    },
+    OAuth2 {
+        error: &'static str,
+        description: String,
     },
 }
 
@@ -853,6 +904,131 @@ impl AppError {
         )
     }
 
+    pub fn unknown_application() -> Self {
+        Self::coded(
+            StatusCode::NOT_FOUND,
+            ApiErrorCode::UnknownApplication,
+            "Unknown application",
+        )
+    }
+
+    pub fn max_applications() -> Self {
+        Self::coded(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::MaxApplications,
+            "Maximum number of applications reached.",
+        )
+    }
+
+    pub fn unclaimed_account_cannot_create_applications() -> Self {
+        Self::coded(
+            StatusCode::FORBIDDEN,
+            ApiErrorCode::UnclaimedAccountCannotCreateApplications,
+            "Unclaimed accounts cannot create applications.",
+        )
+    }
+
+    pub fn account_verification_required(message: impl Into<String>) -> Self {
+        Self::coded(
+            StatusCode::FORBIDDEN,
+            ApiErrorCode::AccountVerificationRequired,
+            message,
+        )
+    }
+
+    pub fn bot_user_not_found() -> Self {
+        Self::coded(
+            StatusCode::NOT_FOUND,
+            ApiErrorCode::BotUserNotFound,
+            "Bot user not found.",
+        )
+    }
+
+    pub fn bot_user_generation_failed() -> Self {
+        Self::coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiErrorCode::BotUserGenerationFailed,
+            "Failed to generate a unique bot username.",
+        )
+    }
+
+    pub fn username_not_available() -> Self {
+        Self::coded(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::UsernameNotAvailable,
+            "No discriminator is available for this username.",
+        )
+    }
+
+    pub fn username_changed_too_many_times() -> Self {
+        Self::coded(
+            StatusCode::TOO_MANY_REQUESTS,
+            ApiErrorCode::UsernameChangedTooManyTimes,
+            "Bot username changed too many times. Try again later.",
+        )
+    }
+
+    pub fn bot_discriminator_cannot_be_changed() -> Self {
+        Self::coded(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::BotDiscriminatorCannotBeChanged,
+            "Bot discriminator cannot be changed.",
+        )
+    }
+
+    pub fn not_a_bot_application() -> Self {
+        Self::coded(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::NotABotApplication,
+            "This application does not have a bot account.",
+        )
+    }
+
+    pub fn bot_already_in_guild() -> Self {
+        Self::coded(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::BotAlreadyInGuild,
+            "This bot is already a member of this community.",
+        )
+    }
+
+    pub fn bot_is_private() -> Self {
+        Self::coded(
+            StatusCode::FORBIDDEN,
+            ApiErrorCode::BotIsPrivate,
+            "This bot is private and can only be installed by its owner.",
+        )
+    }
+
+    pub fn oauth2_invalid_request(description: impl Into<String>) -> Self {
+        Self::OAuth2 {
+            error: "invalid_request",
+            description: description.into(),
+        }
+    }
+
+    pub fn oauth2_invalid_scope(description: impl Into<String>) -> Self {
+        Self::OAuth2 {
+            error: "invalid_scope",
+            description: description.into(),
+        }
+    }
+
+    pub fn sudo_mode_required(has_password: bool) -> Self {
+        Self::SudoRequired {
+            message: "Sudo mode verification is required.".to_string(),
+            has_mfa: false,
+            methods: SudoModeMethodAvailability {
+                totp: false,
+                webauthn: false,
+                backup_codes: false,
+                email_code: Some(false),
+                password: Some(has_password),
+                sso_reauth: false,
+            },
+        }
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         Self::Internal(message.into())
     }
@@ -862,7 +1038,10 @@ impl fmt::Display for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Internal(msg) => write!(f, "{msg}"),
-            Self::Coded { message, .. } => write!(f, "{message}"),
+            Self::Coded { message, .. } | Self::SudoRequired { message, .. } => {
+                write!(f, "{message}")
+            }
+            Self::OAuth2 { description, .. } => write!(f, "{description}"),
         }
     }
 }
@@ -893,6 +1072,44 @@ impl IntoResponse for AppError {
                 message,
                 errors,
             } => (status, code, message, errors),
+            Self::SudoRequired {
+                message,
+                has_mfa,
+                methods,
+            } => {
+                #[derive(Serialize)]
+                struct SudoErrorBody<'a> {
+                    code: &'static str,
+                    message: &'a str,
+                    has_mfa: bool,
+                    methods: &'a SudoModeMethodAvailability,
+                }
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(SudoErrorBody {
+                        code: ApiErrorCode::SudoModeRequired.as_str(),
+                        message: &message,
+                        has_mfa,
+                        methods: &methods,
+                    }),
+                )
+                    .into_response();
+            }
+            Self::OAuth2 { error, description } => {
+                #[derive(Serialize)]
+                struct OAuth2ErrorBody<'a> {
+                    error: &'static str,
+                    error_description: &'a str,
+                }
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(OAuth2ErrorBody {
+                        error,
+                        error_description: &description,
+                    }),
+                )
+                    .into_response();
+            }
         };
 
         (
@@ -904,5 +1121,26 @@ impl IntoResponse for AppError {
             }),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn sudo_mode_required_serializes_top_level_methods() {
+        let resp = AppError::sudo_mode_required(true).into_response();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["code"], "SUDO_MODE_REQUIRED");
+        assert_eq!(json["has_mfa"], false);
+        assert_eq!(json["methods"]["password"], true);
+        assert_eq!(json["methods"]["totp"], false);
+        assert_eq!(json["methods"]["webauthn"], false);
+        assert_eq!(json["methods"]["backup_codes"], false);
+        assert_eq!(json["methods"]["sso_reauth"], false);
     }
 }

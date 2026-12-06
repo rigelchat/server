@@ -3,13 +3,17 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tar::Archive;
+use tokio::sync::watch;
+use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+use crate::settings::SettingsStore;
 
 const GITHUB_REPO: &str = "rigelchat/server";
 const BIN_NAME: &str = "rigel-server";
@@ -575,6 +579,81 @@ pub async fn apply_update(release: &ReleaseInfo) -> Result<PathBuf, String> {
     })
     .await
     .map_err(|e| format!("Update extraction task failed: {e}"))?
+}
+
+pub fn spawn_auto_updater(store: SettingsStore, restart_tx: watch::Sender<bool>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+
+        let mut last_check: Option<Instant> = None;
+
+        loop {
+            ticker.tick().await;
+            let cfg = store.get().updates.clone();
+            if !cfg.auto_check && !cfg.auto_update {
+                continue;
+            }
+
+            let interval = Duration::from_secs(cfg.check_interval_hours.max(1) * 3600);
+            if let Some(prev) = last_check
+                && prev.elapsed() < interval
+            {
+                continue;
+            }
+            last_check = Some(Instant::now());
+
+            match check_for_updates(cfg.include_prerelease).await {
+                Ok(res) if !res.update_available => {
+                    debug!(
+                        current = %res.current_version,
+                        latest = %res.release.tag_name,
+                        "Auto-update check: already up to date"
+                    );
+                }
+                Ok(res) => {
+                    info!(
+                        current = %res.current_version,
+                        latest = %res.release.tag_name,
+                        auto_update = cfg.auto_update,
+                        "New rigel-server release available"
+                    );
+                    if cfg.auto_update {
+                        let supports_inplace = res
+                            .release
+                            .archive_asset
+                            .as_ref()
+                            .is_some_and(|a| a.name.ends_with(".tar.gz"));
+                        if !supports_inplace {
+                            warn!(
+                                version = %res.release.tag_name,
+                                "Auto-update skipped: no .tar.gz binary asset for this platform"
+                            );
+                            continue;
+                        }
+                        match apply_update(&res.release).await {
+                            Ok(exe_path) => {
+                                info!(
+                                    path = %exe_path.display(),
+                                    version = %res.release.tag_name,
+                                    "Auto-update installed successfully; restarting server"
+                                );
+                                let _ = restart_tx.send(true);
+                                break;
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "Automatic update installation failed");
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "Automatic update check failed");
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

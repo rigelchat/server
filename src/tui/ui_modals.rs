@@ -7,8 +7,9 @@ use ratatui::{
 };
 
 use crate::tui::modals::{
-    CreateUserModal, EnumSelectModal, FlagsModal, GUILD_FEATURE_ITEMS, GuildFeaturesModal,
-    ModalState, TextInputModal, USER_FLAG_ITEMS,
+    AddGuildMemberModal, CreateInviteModal, CreateUserModal, EnumSelectModal, FlagsModal,
+    GUILD_FEATURE_ITEMS, GuildFeaturesModal, MemberRolesModal, ModalState, TextInputModal,
+    USER_FLAG_ITEMS,
 };
 use crate::tui::theme;
 
@@ -19,6 +20,9 @@ pub fn render_modal(frame: &mut Frame, full_area: Rect, modal: &ModalState) {
         ModalState::GuildFeatures(features) => {
             render_guild_features_modal(frame, full_area, features)
         }
+        ModalState::MemberRoles(roles) => render_member_roles_modal(frame, full_area, roles),
+        ModalState::AddGuildMember(add) => render_add_guild_member_modal(frame, full_area, add),
+        ModalState::CreateInvite(inv) => render_create_invite_modal(frame, full_area, inv),
         ModalState::EnumSelect(select) => render_enum_select_modal(frame, full_area, select),
         ModalState::CreateUser(create) => render_create_user_modal(frame, full_area, create),
         ModalState::Confirm { title, message, .. } => {
@@ -191,6 +195,225 @@ fn render_guild_features_modal(frame: &mut Frame, full_area: Rect, modal: &Guild
     );
 }
 
+fn render_member_roles_modal(frame: &mut Frame, full_area: Rect, modal: &MemberRolesModal) {
+    let err_rows = u16::from(modal.error.is_some()) * 2;
+    let visible_rows = modal.roles.len().clamp(1, 12);
+    let height = (visible_rows as u16 + err_rows + 7).clamp(10, 22);
+    let popup = theme::bounded_centered_rect(48, 74, 62, height, full_area);
+    frame.render_widget(Clear, popup);
+
+    let mut lines: Vec<Line> = if modal.roles.is_empty() {
+        vec![Line::from(Span::styled(
+            "No custom roles exist in this community (@everyone is implicit).",
+            Style::default().fg(theme::TEXT_MUTED),
+        ))]
+    } else {
+        let start = modal.selected.saturating_sub(visible_rows - 1);
+        modal
+            .roles
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible_rows)
+            .map(|(idx, role)| {
+                let checked = modal.assigned.contains(&role.id);
+                let is_selected = idx == modal.selected;
+                let box_str = if checked { "[x] " } else { "[ ] " };
+                let admin_tag = if role.is_admin { " [ADMIN]" } else { "" };
+                let style = if is_selected {
+                    theme::table_highlight_style(true)
+                } else if checked {
+                    Style::default().fg(theme::OK)
+                } else {
+                    Style::default().fg(theme::TEXT_MUTED)
+                };
+                Line::from(Span::styled(
+                    format!(" {box_str}@{}{admin_tag} ", role.name),
+                    style,
+                ))
+            })
+            .collect()
+    };
+
+    if let Some(ref err) = modal.error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            err.as_str(),
+            Style::default()
+                .fg(theme::DANGER)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "[↑/↓] Move  ·  [Space] Toggle  ·  [Enter] Save  ·  [Esc] Cancel",
+        Style::default().fg(theme::TEXT_DIM),
+    )));
+
+    let border_color = if modal.error.is_some() {
+        theme::DANGER
+    } else {
+        theme::ACCENT
+    };
+    let title = format!(" Member Roles: {} ({}) ", modal.username, modal.guild_name);
+    let widget = Paragraph::new(lines).block(theme::modal_block(title, border_color));
+    frame.render_widget(widget, popup);
+}
+
+fn render_add_guild_member_modal(frame: &mut Frame, full_area: Rect, modal: &AddGuildMemberModal) {
+    let err_rows = u16::from(modal.error.is_some()) * 2;
+    let popup = theme::bounded_centered_rect(48, 76, 66, (12 + err_rows).clamp(12, 18), full_area);
+    frame.render_widget(Clear, popup);
+
+    let perms_display = if !modal.create_bot_role {
+        "(enable Bot Role above)".to_string()
+    } else if modal.bot_role_perms.is_empty() {
+        "(empty = ADMINISTRATOR 0x8)".to_string()
+    } else {
+        modal.bot_role_perms.clone()
+    };
+
+    let rows: [(usize, &str, String, bool); 3] = [
+        (0, "User/Bot *", modal.target.clone(), true),
+        (
+            1,
+            "Bot Role  ",
+            if modal.create_bot_role {
+                "[x] Create managed bot role (bots only)".to_string()
+            } else {
+                "[ ] Add without creating a role".to_string()
+            },
+            false,
+        ),
+        (2, "Bot Perms ", perms_display, modal.create_bot_role),
+    ];
+
+    let mut lines: Vec<Line> = vec![
+        Line::from(Span::styled(
+            format!(
+                "Add a human user or bot to '{}' by user ID, app ID, or username.",
+                modal.guild_name
+            ),
+            Style::default().fg(theme::TEXT_MUTED),
+        )),
+        Line::from(""),
+    ];
+
+    for (idx, label, value, editable) in rows {
+        let active = modal.selected == idx;
+        let cursor = if active && editable { "█" } else { "" };
+        let style = if active {
+            theme::table_highlight_style(true)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" {label} : {value}{cursor} "),
+            style,
+        )));
+    }
+
+    if let Some(ref err) = modal.error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            err.as_str(),
+            Style::default()
+                .fg(theme::DANGER)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "↑/↓/Tab Field · Space Toggle Role · Enter Add · Esc Cancel",
+        Style::default().fg(theme::TEXT_DIM),
+    )));
+
+    let border_color = if modal.error.is_some() {
+        theme::DANGER
+    } else {
+        theme::ACCENT
+    };
+    let widget = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(theme::modal_block(" Add Member / Bot ", border_color));
+    frame.render_widget(widget, popup);
+}
+
+fn render_create_invite_modal(frame: &mut Frame, full_area: Rect, modal: &CreateInviteModal) {
+    let err_rows = u16::from(modal.error.is_some()) * 2;
+    let popup = theme::bounded_centered_rect(48, 76, 66, (12 + err_rows).clamp(12, 18), full_area);
+    frame.render_widget(Clear, popup);
+
+    let channel_display = if modal.channel.is_empty() {
+        "(empty = first text/voice channel)".to_string()
+    } else {
+        modal.channel.clone()
+    };
+    let uses_display = if modal.max_uses.is_empty() {
+        "(empty = unlimited, max 100)".to_string()
+    } else {
+        modal.max_uses.clone()
+    };
+    let age_display = if modal.max_age.is_empty() {
+        "(empty = never expires; e.g. 1h, 1d, 7d)".to_string()
+    } else {
+        modal.max_age.clone()
+    };
+
+    let rows: [(usize, &str, String); 3] = [
+        (0, "Channel ", channel_display),
+        (1, "Max Uses", uses_display),
+        (2, "Max Age ", age_display),
+    ];
+
+    let mut lines: Vec<Line> = vec![
+        Line::from(Span::styled(
+            format!("Create an invite for '{}'.", modal.guild_name),
+            Style::default().fg(theme::TEXT_MUTED),
+        )),
+        Line::from(""),
+    ];
+
+    for (idx, label, value) in rows {
+        let active = modal.selected == idx;
+        let cursor = if active { "█" } else { "" };
+        let style = if active {
+            theme::table_highlight_style(true)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" {label} : {value}{cursor} "),
+            style,
+        )));
+    }
+
+    if let Some(ref err) = modal.error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            err.as_str(),
+            Style::default()
+                .fg(theme::DANGER)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "↑/↓/Tab Field · Ctrl+U Clear · Enter Create · Esc Cancel",
+        Style::default().fg(theme::TEXT_DIM),
+    )));
+
+    let border_color = if modal.error.is_some() {
+        theme::DANGER
+    } else {
+        theme::ACCENT
+    };
+    let widget = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(theme::modal_block(" Create Guild Invite ", border_color));
+    frame.render_widget(widget, popup);
+}
+
 fn render_confirm_modal(frame: &mut Frame, full_area: Rect, title: &str, message: &str) {
     let msg_rows = message.chars().count().max(1).div_ceil(56) as u16;
     let height = (msg_rows + 6).clamp(8, 13);
@@ -244,13 +467,18 @@ fn render_notice_modal(frame: &mut Frame, full_area: Rect, title: &str, notice_l
 
 fn render_create_user_modal(frame: &mut Frame, full_area: Rect, modal: &CreateUserModal) {
     let err_rows = u16::from(modal.error.is_some()) * 2;
-    let popup = theme::bounded_centered_rect(48, 74, 60, (14 + err_rows).clamp(14, 20), full_area);
+    let popup = theme::bounded_centered_rect(48, 76, 62, (15 + err_rows).clamp(15, 21), full_area);
     frame.render_widget(Clear, popup);
 
     let email_label = if modal.email_required && !modal.is_bot {
         "Email *  "
     } else {
         "Email    "
+    };
+    let email_display = if modal.is_bot {
+        "(disabled for bot)".to_string()
+    } else {
+        modal.email.clone()
     };
     let pw_display = if modal.is_bot {
         "(disabled for bot)".to_string()
@@ -261,16 +489,23 @@ fn render_create_user_modal(frame: &mut Frame, full_area: Rect, modal: &CreateUs
     } else {
         "•".repeat(modal.password.chars().count())
     };
+    let owner_display = if !modal.is_bot {
+        "(bot accounts only)".to_string()
+    } else if modal.owner.is_empty() {
+        "(empty = first STAFF/human)".to_string()
+    } else {
+        modal.owner.clone()
+    };
 
-    let rows: [(usize, &str, String, bool); 5] = [
+    let rows: [(usize, &str, String, bool); 6] = [
         (0, "Username*", modal.username.clone(), true),
-        (1, email_label, modal.email.clone(), true),
-        (2, "Password ", pw_display, true),
+        (1, email_label, email_display, !modal.is_bot),
+        (2, "Password ", pw_display, !modal.is_bot),
         (
             3,
             "Bot      ",
             if modal.is_bot {
-                "[x] Bot account".to_string()
+                "[x] Bot account (+ application)".to_string()
             } else {
                 "[ ] Human account".to_string()
             },
@@ -288,17 +523,14 @@ fn render_create_user_modal(frame: &mut Frame, full_area: Rect, modal: &CreateUs
             },
             false,
         ),
+        (5, "Owner    ", owner_display, modal.is_bot),
     ];
 
     let mut lines: Vec<Line> = rows
         .into_iter()
         .map(|(idx, label, value, is_text)| {
             let active = modal.selected == idx;
-            let cursor = if active && is_text && !(idx == 2 && modal.is_bot) {
-                "█"
-            } else {
-                ""
-            };
+            let cursor = if active && is_text { "█" } else { "" };
             let style = if active {
                 theme::table_highlight_style(true)
             } else {
@@ -405,31 +637,38 @@ fn render_help_modal(frame: &mut Frame, full_area: Rect, scroll: u16) {
         Line::from("  Settings : ←/→ Pane  ·  / Live Search  ·  Enter/Space Edit  ·  d Reset"),
         Line::from("  Users    : ←/→ Pane  ·  < > or [ ] Sub-tab  ·  / Search  ·  t Filter Type"),
         Line::from(
-            "             s Sort  ·  PgUp/PgDn Page  ·  n New User  ·  f Flags  ·  p Password",
+            "             s Sort  ·  PgUp/PgDn Page  ·  n New User/Bot  ·  f Flags  ·  p Password/Token",
         ),
         Line::from(
-            "             v Verify  ·  P Premium  ·  c Clear Profile  ·  o Logout All  ·  x Delete",
+            "             b Bot Public  ·  v Verify  ·  P Premium  ·  c Clear  ·  o Logout  ·  x Delete",
         ),
         Line::from(
             "  Guilds   : ←/→ Pane  ·  < > or [ ] Sub-tab  ·  / Search  ·  t Filter  ·  p Pending",
         ),
         Line::from(
-            "             s Sort  ·  PgUp/PgDn Page  ·  f/P Features  ·  a Approve  ·  d Deny",
+            "             s Sort  ·  PgUp/PgDn Page  ·  f/P Features  ·  a Approve  ·  d Deny  ·  u Unlist",
         ),
         Line::from(
-            "             u Unlist  ·  n NSFW  ·  o Make Owner  ·  b Ban  ·  x Kick/Unban/Delete",
+            "             Members: n Add Member/Bot  ·  N Nick  ·  R Roles  ·  T Timeout  ·  B Ban ID",
+        ),
+        Line::from(
+            "             Members: o Make Owner  ·  b Ban  ·  x Kick   |   Invites: n New  ·  x Revoke",
         ),
         Line::from(
             "  System   : ←/→ Pane  ·  < > or [ ] Section or Table  ·  ↑/↓/PgUp/PgDn Scroll",
         ),
-        Line::from("             Updates: c Check  ·  p Pre-releases  ·  u Install"),
+        Line::from(
+            "             Updates: c Check  ·  p Pre-releases  ·  a Auto-Install  ·  u Install",
+        ),
         Line::from(
             "             Database: s Purge Sessions  ·  i Purge Invites  ·  e Reset Twemoji",
         ),
         Line::from(
             "             Storage : t Guilds/Users  ·  p Purge Old  ·  w Clean Tmp  ·  x Purge Row",
         ),
-        Line::from("             Service: c Status  ·  s Start  ·  t Stop  ·  x Restart"),
+        Line::from(
+            "             Service: c Status  ·  i Install  ·  u Uninstall  ·  s Start  ·  t Stop  ·  x Restart",
+        ),
         Line::from(""),
         Line::from(Span::styled(
             "[↑/↓] Scroll  ·  [Esc / Enter / ?] Close",

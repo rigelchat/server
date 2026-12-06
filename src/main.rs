@@ -62,6 +62,9 @@ async fn run_server() {
         .expect("Failed to load runtime instance settings");
     settings_service::spawn_reloader(settings.clone(), db.clone());
 
+    let (restart_tx, restart_rx) = tokio::sync::watch::channel(false);
+    updater_service::spawn_auto_updater(settings.clone(), restart_tx);
+
     let addr = format!("{}:{}", config.host, config.port);
     let hub = GatewayHub::new();
     hub.spawn_heartbeat_reaper(db.clone());
@@ -92,9 +95,13 @@ async fn run_server() {
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown_signal(restart_rx.clone()))
     .await
     .unwrap();
+
+    if *restart_rx.borrow() {
+        restart_current_process();
+    }
 }
 
 async fn run_tui() {
@@ -218,7 +225,7 @@ async fn run_update(check_only: bool, include_prerelease: bool, force: bool) {
     }
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(mut restart_rx: tokio::sync::watch::Receiver<bool>) {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
@@ -236,10 +243,32 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
 
+    let auto_restart = async {
+        let _ = restart_rx.wait_for(|&v| v).await;
+    };
+
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+        _ = auto_restart => {},
     }
 
     info!("Shutdown signal received, draining server...");
+}
+
+fn restart_current_process() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(std::env::args_os().skip(1));
+            let err = cmd.exec();
+            tracing::error!(error = %err, path = %exe.display(), "Failed to exec updated binary");
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        info!("Updated binary ready; please restart rigel-server to apply.");
+    }
 }

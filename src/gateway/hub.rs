@@ -817,14 +817,14 @@ impl GatewayHub {
             HashSet::with_capacity(unique_auth_sids.len());
         for chunk in unique_auth_sids.chunks(500) {
             let mut qb = QueryBuilder::<MySql>::new(
-                "SELECT id, user_id, created_at, last_used_at FROM user_sessions WHERE id IN (",
+                "SELECT us.id, us.user_id, us.created_at, us.last_used_at, u.bot, u.deleted FROM user_sessions us INNER JOIN users u ON u.id = us.user_id WHERE us.id IN (",
             );
             let mut sep = qb.separated(", ");
             for sid in chunk {
                 sep.push_bind(sid);
             }
             qb.push(")");
-            let rows: Vec<(String, String, u64, Option<u64>)> = match qb
+            let rows: Vec<(String, String, u64, Option<u64>, bool, bool)> = match qb
                 .build_query_as()
                 .fetch_all(db)
                 .await
@@ -835,9 +835,12 @@ impl GatewayHub {
                     return;
                 }
             };
-            for (sid, uid, created_at, last_used_at) in rows {
+            for (sid, uid, created_at, last_used_at, is_bot, is_deleted) in rows {
+                if is_deleted {
+                    continue;
+                }
                 let last_active = last_used_at.unwrap_or(created_at);
-                if now_ms.saturating_sub(last_active) <= SESSION_TTL_MS {
+                if is_bot || now_ms.saturating_sub(last_active) <= SESSION_TTL_MS {
                     valid_sessions.insert((sid, uid));
                 }
             }

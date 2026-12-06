@@ -28,6 +28,7 @@ pub struct GuildEmojiWithUserRow {
     pub avatar: Option<String>,
     pub avatar_color: Option<u32>,
     pub bot: Option<bool>,
+    pub creator_deleted: Option<bool>,
     pub public_flags: Option<u32>,
     pub premium_flags: Option<u32>,
 }
@@ -43,6 +44,7 @@ impl GuildEmojiWithUserRow {
             self.avatar,
             self.avatar_color,
             self.bot,
+            self.creator_deleted,
             self.public_flags,
             self.premium_flags,
         );
@@ -67,9 +69,15 @@ pub(crate) fn creator_partial_user_with_settings(
     avatar: Option<String>,
     avatar_color: Option<u32>,
     bot: Option<bool>,
+    creator_deleted: Option<bool>,
     public_flags: Option<u32>,
     premium_flags: Option<u32>,
 ) -> PartialUser {
+    if creator_deleted == Some(true)
+        && let Some(uid) = creator_id
+    {
+        return PartialUser::deleted(uid);
+    }
     match (creator_id, username) {
         (Some(uid), Some(username)) => PartialUser {
             id: uid,

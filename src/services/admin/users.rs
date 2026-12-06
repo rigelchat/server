@@ -223,6 +223,21 @@ pub struct UserGuildPreview {
     pub joined_at: u64,
 }
 
+#[derive(Debug, Clone, FromRow)]
+pub struct AdminApplicationPreview {
+    pub id: String,
+    pub name: String,
+    pub owner_id: String,
+    pub owner_username: String,
+    pub bot_user_id: Option<String>,
+    pub bot_username: Option<String>,
+    pub bot_discriminator: Option<String>,
+    pub bot_public: bool,
+    pub bot_require_code_grant: bool,
+    pub guild_count: i64,
+    pub created_at: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct UserSnapshot {
     pub user_id: String,
@@ -233,6 +248,8 @@ pub struct UserSnapshot {
     pub has_password: bool,
     pub sessions: Vec<UserSessionPreview>,
     pub guilds: Vec<UserGuildPreview>,
+    pub owned_applications: Vec<AdminApplicationPreview>,
+    pub bot_application: Option<AdminApplicationPreview>,
 }
 
 fn push_user_filters<'a>(
@@ -242,7 +259,7 @@ fn push_user_filters<'a>(
     filter: UserFilter,
     cutoff: u64,
 ) {
-    qb.push(" WHERE 1 = 1");
+    qb.push(" WHERE u.deleted = FALSE");
 
     match filter {
         UserFilter::All => {}
@@ -268,10 +285,10 @@ fn push_user_filters<'a>(
         }
         UserFilter::ActiveSessions => {
             qb.push(
-                " AND EXISTS (SELECT 1 FROM user_sessions us WHERE us.user_id = u.id AND COALESCE(us.last_used_at, us.created_at) >= ",
+                " AND EXISTS (SELECT 1 FROM user_sessions us WHERE us.user_id = u.id AND (u.bot = TRUE OR COALESCE(us.last_used_at, us.created_at) >= ",
             );
             qb.push_bind(cutoff);
-            qb.push(")");
+            qb.push("))");
         }
     }
 
@@ -326,12 +343,12 @@ pub async fn list_users_page(
         SELECT
             u.id, u.username, u.email, u.verified, u.global_name, u.discriminator,
             u.bot, u.public_flags, u.premium_flags, u.premium_since, u.created_at,
-            (SELECT COUNT(*) FROM user_sessions us WHERE us.user_id = u.id AND COALESCE(us.last_used_at, us.created_at) >= 
+            (SELECT COUNT(*) FROM user_sessions us WHERE us.user_id = u.id AND (u.bot = TRUE OR COALESCE(us.last_used_at, us.created_at) >= 
         "#,
     );
     qb.push_bind(cutoff);
     qb.push(
-        r#") AS session_count,
+        r#")) AS session_count,
             (SELECT COUNT(*) FROM guild_members gm WHERE gm.user_id = u.id) AS guild_count
         FROM users u
         "#,
@@ -360,7 +377,7 @@ pub async fn fetch_user_snapshot(db: &MySqlPool, user_id: &str) -> Result<UserSn
         SELECT u.avatar, u.banner, u.password_hash, up.bio, up.pronouns
         FROM users u
         LEFT JOIN user_profiles up ON up.id = u.id
-        WHERE u.id = ?
+        WHERE u.id = ? AND u.deleted = FALSE
         LIMIT 1
         "#,
     )
@@ -372,10 +389,11 @@ pub async fn fetch_user_snapshot(db: &MySqlPool, user_id: &str) -> Result<UserSn
     let cutoff = (Utc::now().timestamp_millis().max(0) as u64).saturating_sub(SESSION_TTL_MS);
     let sessions = sqlx::query_as::<_, UserSessionPreview>(
         r#"
-        SELECT id, created_at, last_used_at, os, platform
-        FROM user_sessions
-        WHERE user_id = ? AND COALESCE(last_used_at, created_at) >= ?
-        ORDER BY COALESCE(last_used_at, created_at) DESC
+        SELECT us.id, us.created_at, us.last_used_at, us.os, us.platform
+        FROM user_sessions us
+        INNER JOIN users u ON u.id = us.user_id
+        WHERE us.user_id = ? AND (u.bot = TRUE OR COALESCE(us.last_used_at, us.created_at) >= ?)
+        ORDER BY COALESCE(us.last_used_at, us.created_at) DESC
         LIMIT 50
         "#,
     )
@@ -409,6 +427,52 @@ pub async fn fetch_user_snapshot(db: &MySqlPool, user_id: &str) -> Result<UserSn
         })
         .collect();
 
+    let owned_applications = sqlx::query_as::<_, AdminApplicationPreview>(
+        r#"
+        SELECT
+            a.id, a.name, a.owner_id,
+            COALESCE(uo.username, a.owner_id) AS owner_username,
+            a.bot_user_id,
+            ub.username AS bot_username,
+            ub.discriminator AS bot_discriminator,
+            a.bot_public, a.bot_require_code_grant,
+            (SELECT COUNT(*) FROM guild_members gm WHERE gm.user_id = a.bot_user_id) AS guild_count,
+            a.created_at
+        FROM applications a
+        LEFT JOIN users uo ON uo.id = a.owner_id
+        LEFT JOIN users ub ON ub.id = a.bot_user_id AND ub.deleted = FALSE
+        WHERE a.owner_id = ?
+        ORDER BY a.id_num ASC
+        LIMIT 50
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await?;
+
+    let bot_application = sqlx::query_as::<_, AdminApplicationPreview>(
+        r#"
+        SELECT
+            a.id, a.name, a.owner_id,
+            COALESCE(uo.username, a.owner_id) AS owner_username,
+            a.bot_user_id,
+            ub.username AS bot_username,
+            ub.discriminator AS bot_discriminator,
+            a.bot_public, a.bot_require_code_grant,
+            (SELECT COUNT(*) FROM guild_members gm WHERE gm.user_id = a.bot_user_id) AS guild_count,
+            a.created_at
+        FROM applications a
+        LEFT JOIN users uo ON uo.id = a.owner_id
+        LEFT JOIN users ub ON ub.id = a.bot_user_id AND ub.deleted = FALSE
+        WHERE a.bot_user_id = ? OR a.id = ?
+        LIMIT 1
+        "#,
+    )
+    .bind(user_id)
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?;
+
     Ok(UserSnapshot {
         user_id: user_id.to_string(),
         bio: extra.bio,
@@ -418,6 +482,8 @@ pub async fn fetch_user_snapshot(db: &MySqlPool, user_id: &str) -> Result<UserSn
         has_password: extra.password_hash.is_some(),
         sessions,
         guilds,
+        owned_applications,
+        bot_application,
     })
 }
 
@@ -587,6 +653,284 @@ pub async fn create_user(
     Ok((username.to_string(), plain_password))
 }
 
+pub async fn default_bot_owner_hint(db: &MySqlPool) -> Option<String> {
+    let staff: Option<String> = sqlx::query_scalar(
+        "SELECT username FROM users WHERE bot = FALSE AND deleted = FALSE AND (public_flags & ?) != 0 ORDER BY created_at ASC LIMIT 1",
+    )
+    .bind(UserFlags::STAFF.bits())
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    if staff.is_some() {
+        return staff;
+    }
+    sqlx::query_scalar(
+        "SELECT username FROM users WHERE bot = FALSE AND deleted = FALSE ORDER BY created_at ASC LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+}
+
+pub async fn create_bot_application(
+    db: &MySqlPool,
+    auth_secret: &str,
+    raw_username: &str,
+    raw_owner: Option<&str>,
+) -> Result<(String, String, Option<String>), AppError> {
+    let username = raw_username.trim();
+    auth_service::validate_username(username)?;
+
+    let owner_query = raw_owner.map(str::trim).filter(|s| !s.is_empty());
+    let mut tx = db.begin().await?;
+
+    let owner: Option<(String, String)> = match owner_query {
+        Some(q) => {
+            let row: Option<(String, String, bool)> = sqlx::query_as(
+                "SELECT id, username, bot FROM users WHERE (id = ? OR LOWER(username) = LOWER(?)) AND deleted = FALSE LIMIT 1 FOR UPDATE",
+            )
+            .bind(q)
+            .bind(q)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((oid, ouname, is_bot)) = row else {
+                return Err(AppError::validation(
+                    "owner",
+                    ValidationCode::InvalidFormat,
+                    "Owner user not found.",
+                ));
+            };
+            if is_bot {
+                return Err(AppError::validation(
+                    "owner",
+                    ValidationCode::InvalidFormat,
+                    "Bot accounts cannot own applications.",
+                ));
+            }
+            Some((oid, ouname))
+        }
+        None => sqlx::query_as(
+            "SELECT id, username FROM users WHERE bot = FALSE AND deleted = FALSE ORDER BY (CASE WHEN (public_flags & ?) != 0 THEN 0 ELSE 1 END) ASC, created_at ASC LIMIT 1 FOR UPDATE",
+        )
+        .bind(UserFlags::STAFF.bits())
+        .fetch_optional(&mut *tx)
+        .await?,
+    };
+
+    let bot_id = DISCORD_SNOWFLAKE.generate(None).to_string();
+    let created_at = Utc::now().timestamp_millis().max(0) as u64;
+    let mut discriminator = auth_service::allocate_random_discriminator(&mut tx, username)
+        .await?
+        .ok_or_else(|| {
+            AppError::validation(
+                "username",
+                ValidationCode::TooManyUsersWithUsername,
+                "Too many users have this username.",
+            )
+        })?;
+
+    for attempt in 0..4 {
+        let res = sqlx::query(
+            r#"
+            INSERT INTO users
+                (id, created_at, bot, deleted, public_flags, username, email, verified, password_hash, discriminator)
+            VALUES (?, ?, TRUE, FALSE, 0, ?, NULL, TRUE, NULL, ?)
+            "#,
+        )
+        .bind(&bot_id)
+        .bind(created_at)
+        .bind(username)
+        .bind(&discriminator)
+        .execute(&mut *tx)
+        .await;
+
+        match res {
+            Ok(_) => break,
+            Err(sqlx::Error::Database(db_err))
+                if db_err.is_unique_violation() && attempt + 1 < 4 =>
+            {
+                discriminator = auth_service::allocate_random_discriminator(&mut tx, username)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::validation(
+                            "username",
+                            ValidationCode::TooManyUsersWithUsername,
+                            "Too many users have this username.",
+                        )
+                    })?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    sqlx::query("INSERT INTO user_settings (id) VALUES (?)")
+        .bind(&bot_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO user_profiles (id) VALUES (?)")
+        .bind(&bot_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let owner_username = if let Some((owner_id, owner_uname)) = owner {
+        sqlx::query(
+            r#"
+            INSERT INTO applications (
+                id, owner_id, name, redirect_uris_json, bot_public, bot_require_code_grant,
+                bot_user_id, client_secret_hash, created_at
+            ) VALUES (?, ?, ?, NULL, TRUE, FALSE, ?, NULL, ?)
+            "#,
+        )
+        .bind(&bot_id)
+        .bind(&owner_id)
+        .bind(username)
+        .bind(&bot_id)
+        .bind(created_at)
+        .execute(&mut *tx)
+        .await?;
+        Some(owner_uname)
+    } else {
+        None
+    };
+
+    let signed = crate::utils::token::sign(&bot_id, auth_secret).map_err(AppError::internal)?;
+    sqlx::query(
+        "INSERT INTO user_sessions (id, user_id, created_at, os, platform) VALUES (?, ?, ?, 'bot', 'application')",
+    )
+    .bind(&signed.session_id)
+    .bind(&bot_id)
+    .bind(signed.created_at)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok((
+        format!("{username}#{discriminator}"),
+        signed.token,
+        owner_username,
+    ))
+}
+
+pub async fn reset_bot_token(
+    db: &MySqlPool,
+    auth_secret: &str,
+    bot_user_id: &str,
+) -> Result<String, AppError> {
+    let mut tx = db.begin().await?;
+    let row: Option<(bool, bool)> =
+        sqlx::query_as("SELECT bot, deleted FROM users WHERE id = ? LIMIT 1 FOR UPDATE")
+            .bind(bot_user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((is_bot, is_deleted)) = row else {
+        return Err(AppError::unknown_user());
+    };
+    if is_deleted {
+        return Err(AppError::unknown_user());
+    }
+    if !is_bot {
+        return Err(AppError::validation(
+            "user_id",
+            ValidationCode::InvalidFormat,
+            "Selected user is not a bot account.",
+        ));
+    }
+
+    sqlx::query("DELETE FROM user_sessions WHERE user_id = ?")
+        .bind(bot_user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let signed = crate::utils::token::sign(bot_user_id, auth_secret).map_err(AppError::internal)?;
+    sqlx::query(
+        "INSERT INTO user_sessions (id, user_id, created_at, os, platform) VALUES (?, ?, ?, 'bot', 'application')",
+    )
+    .bind(&signed.session_id)
+    .bind(bot_user_id)
+    .bind(signed.created_at)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(signed.token)
+}
+
+pub async fn toggle_bot_public(db: &MySqlPool, app_id: &str) -> Result<bool, AppError> {
+    let mut tx = db.begin().await?;
+    let current: Option<bool> =
+        sqlx::query_scalar("SELECT bot_public FROM applications WHERE id = ? LIMIT 1 FOR UPDATE")
+            .bind(app_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(bot_public) = current else {
+        return Err(AppError::unknown_application());
+    };
+    let next = !bot_public;
+    sqlx::query("UPDATE applications SET bot_public = ? WHERE id = ?")
+        .bind(next)
+        .bind(app_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(next)
+}
+
+pub async fn delete_application(
+    db: &MySqlPool,
+    media_dir: &str,
+    app_id: &str,
+) -> Result<Vec<crate::services::member_service::DeletedUserTarget>, AppError> {
+    let mut tx = db.begin().await?;
+    let bot_user_id: Option<Option<String>> =
+        sqlx::query_scalar("SELECT bot_user_id FROM applications WHERE id = ? FOR UPDATE")
+            .bind(app_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(bot_opt) = bot_user_id else {
+        return Err(AppError::unknown_application());
+    };
+
+    sqlx::query("DELETE FROM applications WHERE id = ?")
+        .bind(app_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let targets = if let Some(bot_id) = bot_opt {
+        let bot_state: Option<(bool,)> =
+            sqlx::query_as("SELECT deleted FROM users WHERE id = ? LIMIT 1")
+                .bind(&bot_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if bot_state.is_some_and(|(deleted,)| !deleted) {
+            crate::services::member_service::soft_delete_user_tx(&mut tx, &bot_id).await?
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    tx.commit().await?;
+
+    for target in &targets {
+        let guild_ids: Vec<String> = target
+            .guild_removals
+            .iter()
+            .map(|(gid, _)| gid.clone())
+            .collect();
+        crate::services::media_service::delete_user_media_dir(
+            media_dir,
+            &target.user_id,
+            guild_ids,
+        )
+        .await;
+    }
+
+    Ok(targets)
+}
+
 pub async fn reset_user_password(
     db: &MySqlPool,
     user_id: &str,
@@ -603,7 +947,7 @@ pub async fn reset_user_password(
 
     let mut tx = db.begin().await?;
     let row: Option<(bool,)> =
-        sqlx::query_as("SELECT bot FROM users WHERE id = ? LIMIT 1 FOR UPDATE")
+        sqlx::query_as("SELECT bot FROM users WHERE id = ? AND deleted = FALSE LIMIT 1 FOR UPDATE")
             .bind(user_id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -639,7 +983,7 @@ pub async fn update_user_premium_override(
 ) -> Result<bool, AppError> {
     let mut tx = db.begin().await?;
     let row: Option<(bool, u32, Option<u64>)> = sqlx::query_as(
-        "SELECT bot, premium_flags, premium_since FROM users WHERE id = ? LIMIT 1 FOR UPDATE",
+        "SELECT bot, premium_flags, premium_since FROM users WHERE id = ? AND deleted = FALSE LIMIT 1 FOR UPDATE",
     )
     .bind(user_id)
     .fetch_optional(&mut *tx)
@@ -682,11 +1026,12 @@ pub async fn update_user_premium_override(
 
 pub async fn toggle_user_verified(db: &MySqlPool, user_id: &str) -> Result<bool, AppError> {
     let mut tx = db.begin().await?;
-    let row: Option<(bool,)> =
-        sqlx::query_as("SELECT verified FROM users WHERE id = ? LIMIT 1 FOR UPDATE")
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let row: Option<(bool,)> = sqlx::query_as(
+        "SELECT verified FROM users WHERE id = ? AND deleted = FALSE LIMIT 1 FOR UPDATE",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
     let Some((verified,)) = row else {
         return Err(AppError::unknown_user());
     };
@@ -707,7 +1052,7 @@ pub async fn clear_user_profile(
 ) -> Result<(), AppError> {
     let mut tx = db.begin().await?;
     let exists: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM users WHERE id = ? LIMIT 1 FOR UPDATE")
+        sqlx::query_as("SELECT id FROM users WHERE id = ? AND deleted = FALSE LIMIT 1 FOR UPDATE")
             .bind(user_id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -749,7 +1094,7 @@ pub async fn update_user_flags(
     let mut tx = db.begin().await?;
 
     let exists: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM users WHERE id = ? LIMIT 1 FOR UPDATE")
+        sqlx::query_as("SELECT id FROM users WHERE id = ? AND deleted = FALSE LIMIT 1 FOR UPDATE")
             .bind(user_id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -789,38 +1134,30 @@ pub async fn revoke_user_sessions(db: &MySqlPool, user_id: &str) -> Result<u64, 
     Ok(res.rows_affected())
 }
 
-pub async fn delete_user(db: &MySqlPool, media_dir: &str, user_id: &str) -> Result<(), AppError> {
+pub async fn delete_user(
+    db: &MySqlPool,
+    media_dir: &str,
+    user_id: &str,
+) -> Result<Vec<crate::services::member_service::DeletedUserTarget>, AppError> {
     let mut tx = db.begin().await?;
-
-    let owned_guilds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM guilds WHERE owner_id = ?")
-        .bind(user_id)
-        .fetch_one(&mut *tx)
-        .await?;
-    if owned_guilds > 0 {
-        return Err(AppError::validation(
-            "user_id",
-            ValidationCode::InvalidFormat,
-            format!("User owns {owned_guilds} community(ies). Delete those communities first."),
-        ));
-    }
-
-    let guild_ids: Vec<String> =
-        sqlx::query_scalar("SELECT guild_id FROM guild_members WHERE user_id = ?")
-            .bind(user_id)
-            .fetch_all(&mut *tx)
-            .await?;
-
-    let res = sqlx::query("DELETE FROM users WHERE id = ?")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-    if res.rows_affected() == 0 {
-        return Err(AppError::unknown_user());
-    }
-
+    let targets = crate::services::member_service::soft_delete_user_tx(&mut tx, user_id).await?;
     tx.commit().await?;
-    crate::services::media_service::delete_user_media_dir(media_dir, user_id, guild_ids).await;
-    Ok(())
+
+    for target in &targets {
+        let guild_ids: Vec<String> = target
+            .guild_removals
+            .iter()
+            .map(|(gid, _)| gid.clone())
+            .collect();
+        crate::services::media_service::delete_user_media_dir(
+            media_dir,
+            &target.user_id,
+            guild_ids,
+        )
+        .await;
+    }
+
+    Ok(targets)
 }
 
 #[cfg(test)]

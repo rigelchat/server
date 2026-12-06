@@ -70,6 +70,7 @@ where
             .and_then(|v| v.to_str().ok())
             .ok_or_else(AppError::missing_auth)?;
 
+        let has_bot_scheme = raw_header.trim_start().starts_with("Bot ");
         let token = token::strip_auth_prefix(raw_header);
 
         let TokenClaims {
@@ -88,11 +89,36 @@ where
             ));
         };
 
+        if has_bot_scheme != is_bot {
+            return Err(AppError::invalid_token(
+                "Invalid or expired authorization token",
+            ));
+        }
+
         Ok(Self {
             user_id,
             session_id,
             is_bot,
         })
+    }
+}
+
+pub struct OptionalAuthUser(pub Option<AuthUser>);
+
+impl<S> FromRequestParts<S> for OptionalAuthUser
+where
+    AppState: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        if !parts.headers.contains_key(AUTHORIZATION) {
+            return Ok(Self(None));
+        }
+        Ok(Self(Some(
+            AuthUser::from_request_parts(parts, state).await?,
+        )))
     }
 }
 

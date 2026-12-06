@@ -84,8 +84,8 @@ fn render_kpi_strip(frame: &mut Frame, area: Rect, app: &App) {
                 Span::raw(format!("humans · {} bots", app.stats.bot_users)),
             ]),
             Line::from(format!(
-                "Staff: {} · Active sessions: {}",
-                app.stats.staff_users, app.stats.active_sessions
+                "Staff: {} · Sess: {} · Del: {}",
+                app.stats.staff_users, app.stats.active_sessions, app.stats.deleted_users
             )),
             Line::from(Span::styled(
                 format!(

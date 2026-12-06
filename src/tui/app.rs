@@ -227,6 +227,7 @@ pub enum GuildDetailTab {
     Roles,
     Invites,
     Bans,
+    AuditLogs,
 }
 
 impl GuildDetailTab {
@@ -238,19 +239,21 @@ impl GuildDetailTab {
             Self::Members => Self::Roles,
             Self::Roles => Self::Invites,
             Self::Invites => Self::Bans,
-            Self::Bans => Self::Info,
+            Self::Bans => Self::AuditLogs,
+            Self::AuditLogs => Self::Info,
         }
     }
 
     pub const fn prev(self) -> Self {
         match self {
-            Self::Info => Self::Bans,
+            Self::Info => Self::AuditLogs,
             Self::Discovery => Self::Info,
             Self::Channels => Self::Discovery,
             Self::Members => Self::Channels,
             Self::Roles => Self::Members,
             Self::Invites => Self::Roles,
             Self::Bans => Self::Invites,
+            Self::AuditLogs => Self::Bans,
         }
     }
 }
@@ -266,6 +269,7 @@ pub enum UserDetailTab {
     Profile,
     Sessions,
     Guilds,
+    Apps,
 }
 
 impl UserDetailTab {
@@ -273,15 +277,17 @@ impl UserDetailTab {
         match self {
             Self::Profile => Self::Sessions,
             Self::Sessions => Self::Guilds,
-            Self::Guilds => Self::Profile,
+            Self::Guilds => Self::Apps,
+            Self::Apps => Self::Profile,
         }
     }
 
     pub const fn prev(self) -> Self {
         match self {
-            Self::Profile => Self::Guilds,
+            Self::Profile => Self::Apps,
             Self::Sessions => Self::Profile,
             Self::Guilds => Self::Sessions,
+            Self::Apps => Self::Guilds,
         }
     }
 }
@@ -371,6 +377,10 @@ pub enum AppEvent {
     },
     ServiceActionFinished {
         action: ServiceAction,
+        result: Result<StartupOutcome, String>,
+    },
+    ServiceSetupFinished {
+        installed: bool,
         result: Result<StartupOutcome, String>,
     },
 }
@@ -463,7 +473,6 @@ pub struct App {
     pub env_idx: usize,
     pub env_table_state: TableState,
     pub release_notes_scroll: u16,
-    pub include_prerelease: bool,
     pub update_check: Option<updater_service::UpdateCheckResult>,
     pub service_status: Option<Result<StartupOutcome, String>>,
 
@@ -611,7 +620,6 @@ impl App {
             env_idx: 0,
             env_table_state: TableState::default().with_selected(Some(0)),
             release_notes_scroll: 0,
-            include_prerelease: false,
             update_check: None,
             service_status: None,
             modal: None,
@@ -827,6 +835,14 @@ impl App {
                     let max_idx = match self.user_detail_tab {
                         UserDetailTab::Sessions => snap.sessions.len().saturating_sub(1),
                         UserDetailTab::Guilds => snap.guilds.len().saturating_sub(1),
+                        UserDetailTab::Apps => {
+                            let app_count = if !snap.owned_applications.is_empty() {
+                                snap.owned_applications.len()
+                            } else {
+                                usize::from(snap.bot_application.is_some())
+                            };
+                            app_count.saturating_sub(1)
+                        }
                         UserDetailTab::Profile => 0,
                     };
                     self.user_detail_idx = self.user_detail_idx.min(max_idx);
@@ -845,6 +861,7 @@ impl App {
                         GuildDetailTab::Roles => snap.roles.len().saturating_sub(1),
                         GuildDetailTab::Invites => snap.invites.len().saturating_sub(1),
                         GuildDetailTab::Bans => snap.bans.len().saturating_sub(1),
+                        GuildDetailTab::AuditLogs => snap.audit_logs.len().saturating_sub(1),
                         GuildDetailTab::Info | GuildDetailTab::Discovery => 0,
                     };
                     self.guild_detail_idx = self.guild_detail_idx.min(max_idx);
@@ -932,6 +949,28 @@ impl App {
                             self.set_err(err.clone());
                         }
                     }
+                }
+                self.service_status = Some(result);
+            }
+            AppEvent::ServiceSetupFinished { installed, result } => {
+                self.service_in_flight = false;
+                match &result {
+                    Ok(outcome) => {
+                        self.set_ok(outcome.summary.clone());
+                        if !outcome.notes.is_empty() {
+                            let mut lines = vec![outcome.summary.clone(), String::new()];
+                            lines.extend(outcome.notes.iter().cloned());
+                            self.modal = Some(ModalState::Notice {
+                                title: if installed {
+                                    "OS Service Installed".to_string()
+                                } else {
+                                    "OS Service Uninstalled".to_string()
+                                },
+                                lines,
+                            });
+                        }
+                    }
+                    Err(err) => self.set_err(err.clone()),
                 }
                 self.service_status = Some(result);
             }

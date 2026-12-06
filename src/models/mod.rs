@@ -1,3 +1,4 @@
+pub mod application;
 pub mod attachment;
 pub mod audit_log;
 pub mod ban;

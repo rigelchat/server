@@ -11,6 +11,8 @@ use crate::constants::limits::{
 };
 
 pub const MAX_RUNTIME_DISCOVERY_MIN_MEMBERS: u64 = 1_000_000;
+pub const DEFAULT_UPDATE_CHECK_INTERVAL_HOURS: u64 = 24;
+pub const MAX_UPDATE_CHECK_INTERVAL_HOURS: u64 = 168;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -228,6 +230,26 @@ impl Default for RuntimeBrandingSettings {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeUpdateSettings {
+    pub include_prerelease: bool,
+    pub auto_check: bool,
+    pub auto_update: bool,
+    pub check_interval_hours: u64,
+}
+
+impl Default for RuntimeUpdateSettings {
+    fn default() -> Self {
+        Self {
+            include_prerelease: false,
+            auto_check: false,
+            auto_update: false,
+            check_interval_hours: DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeSettings {
@@ -236,6 +258,7 @@ pub struct RuntimeSettings {
     pub community: RuntimeCommunitySettings,
     pub media: RuntimeMediaSettings,
     pub branding: RuntimeBrandingSettings,
+    pub updates: RuntimeUpdateSettings,
 }
 
 impl RuntimeSettings {
@@ -263,6 +286,11 @@ impl RuntimeSettings {
             .media
             .attachment_retention_days
             .min(MAX_ATTACHMENT_RETENTION_DAYS);
+
+        self.updates.check_interval_hours = self
+            .updates
+            .check_interval_hours
+            .clamp(1, MAX_UPDATE_CHECK_INTERVAL_HOURS);
 
         let name: String = self.branding.name.trim().chars().take(100).collect();
         self.branding.name = if name.is_empty() {
@@ -385,6 +413,22 @@ impl RuntimeSettings {
                 self.branding.guidelines_url.clone(),
             ),
             ("branding.webapp_url", self.branding.webapp_url.clone()),
+            (
+                "updates.include_prerelease",
+                Some(self.updates.include_prerelease.to_string()),
+            ),
+            (
+                "updates.auto_check",
+                Some(self.updates.auto_check.to_string()),
+            ),
+            (
+                "updates.auto_update",
+                Some(self.updates.auto_update.to_string()),
+            ),
+            (
+                "updates.check_interval_hours",
+                Some(self.updates.check_interval_hours.to_string()),
+            ),
         ]
     }
 
@@ -483,6 +527,26 @@ impl RuntimeSettings {
                 "branding.privacy_url" => s.branding.privacy_url = val.map(str::to_string),
                 "branding.guidelines_url" => s.branding.guidelines_url = val.map(str::to_string),
                 "branding.webapp_url" => s.branding.webapp_url = val.map(str::to_string),
+                "updates.include_prerelease" => {
+                    if let Some(b) = val.and_then(parse_bool_str) {
+                        s.updates.include_prerelease = b;
+                    }
+                }
+                "updates.auto_check" => {
+                    if let Some(b) = val.and_then(parse_bool_str) {
+                        s.updates.auto_check = b;
+                    }
+                }
+                "updates.auto_update" => {
+                    if let Some(b) = val.and_then(parse_bool_str) {
+                        s.updates.auto_update = b;
+                    }
+                }
+                "updates.check_interval_hours" => {
+                    if let Some(n) = val.and_then(|v| v.parse::<u64>().ok()) {
+                        s.updates.check_interval_hours = n;
+                    }
+                }
                 _ => {}
             }
         }
@@ -597,6 +661,10 @@ mod tests {
         orig.branding.name = "Test Instance".to_string();
         orig.branding.description = Some("Hello".to_string());
         orig.branding.color = Some("#112233".to_string());
+        orig.updates.include_prerelease = true;
+        orig.updates.auto_check = true;
+        orig.updates.auto_update = true;
+        orig.updates.check_interval_hours = 12;
 
         let pairs = orig.to_kv_pairs();
         let rebuilt = RuntimeSettings::from_kv_pairs(pairs.iter().map(|(k, v)| (*k, v.as_deref())));

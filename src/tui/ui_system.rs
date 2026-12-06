@@ -154,7 +154,24 @@ fn render_updates_section(frame: &mut Frame, area: Rect, app: &App) {
         ]),
         Row::new([
             Cell::from("Pre-releases"),
-            Cell::from(app.include_prerelease.to_string()),
+            Cell::from(app.settings.updates.include_prerelease.to_string()),
+        ]),
+        Row::new([
+            Cell::from("Auto-Check"),
+            Cell::from(format!(
+                "{} (every {}h)",
+                app.settings.updates.auto_check, app.settings.updates.check_interval_hours
+            )),
+        ]),
+        Row::new([
+            Cell::from("Auto-Install"),
+            Cell::from(app.settings.updates.auto_update.to_string()).style(
+                if app.settings.updates.auto_update {
+                    Style::default().fg(theme::OK)
+                } else {
+                    Style::default().fg(theme::TEXT_MUTED)
+                },
+            ),
         ]),
         Row::new([Cell::from("Latest Release"), Cell::from(latest_tag)]),
         Row::new([
@@ -405,6 +422,18 @@ fn render_database_section(frame: &mut Frame, area: Rect, app: &mut App) {
             ),
         ),
         theme::kv_line("Twemoji Cache", 19, Span::raw(emoji_status)),
+        theme::kv_line(
+            "Deleted Accounts",
+            19,
+            Span::styled(
+                app.stats.deleted_users.to_string(),
+                Style::default().fg(if app.stats.deleted_users > 0 {
+                    theme::TEXT_MUTED
+                } else {
+                    theme::TEXT_DIM
+                }),
+            ),
+        ),
         Line::from(""),
         Line::from(Span::styled(
             "Click Storage or Schema Migrations to focus either table.",
@@ -571,6 +600,12 @@ fn render_service_section(frame: &mut Frame, area: Rect, app: &App) {
             }
         }
     }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Actions: [i] Install · [u] Uninstall · [c] Status · [s] Start · [t] Stop · [x] Restart",
+        Style::default().fg(theme::TEXT_DIM),
+    )));
 
     let status_panel = Paragraph::new(lines)
         .wrap(Wrap { trim: true })

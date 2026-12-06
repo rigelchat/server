@@ -106,14 +106,17 @@ pub async fn insert_member_tx_with_source(
     }
 
     // Lock target user row to serialize against concurrent bans and enforce max guilds limit.
-    let user_row: Option<(bool, u32)> =
-        sqlx::query_as("SELECT bot, premium_flags FROM users WHERE id = ? FOR UPDATE")
+    let user_row: Option<(bool, u32, bool)> =
+        sqlx::query_as("SELECT bot, premium_flags, deleted FROM users WHERE id = ? FOR UPDATE")
             .bind(user_id)
             .fetch_optional(&mut *conn)
             .await?;
-    let Some((user_bot, user_premium_flags)) = user_row else {
+    let Some((user_bot, user_premium_flags, user_deleted)) = user_row else {
         return Err(AppError::unknown_user());
     };
+    if user_deleted {
+        return Err(AppError::unknown_user());
+    }
 
     let banned: Option<(String, Option<u64>)> = sqlx::query_as(
         "SELECT id, expires_at FROM guild_bans WHERE guild_id = ? AND user_id = ? ORDER BY (expires_at IS NULL) DESC, expires_at DESC LIMIT 1",
@@ -251,6 +254,144 @@ pub struct RemovedThreadMember {
     pub parent_id: String,
     pub thread_kind: u32,
     pub member_count: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeletedUserTarget {
+    pub user_id: String,
+    pub guild_removals: Vec<(String, Vec<RemovedThreadMember>)>,
+}
+
+pub async fn soft_delete_user_tx(
+    tx: &mut Transaction<'_, MySql>,
+    user_id: &str,
+) -> Result<Vec<DeletedUserTarget>, AppError> {
+    let user_row: Option<(bool, bool)> =
+        sqlx::query_as("SELECT bot, deleted FROM users WHERE id = ? FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some((_, is_deleted)) = user_row else {
+        return Err(AppError::unknown_user());
+    };
+    if is_deleted {
+        return Err(AppError::unknown_user());
+    }
+
+    let owned_bot_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT bot_user_id FROM applications WHERE owner_id = ? AND bot_user_id IS NOT NULL ORDER BY CAST(id AS UNSIGNED) ASC FOR UPDATE",
+    )
+    .bind(user_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut active_targets: Vec<String> = Vec::with_capacity(1 + owned_bot_ids.len());
+    active_targets.push(user_id.to_string());
+    for bot_id in owned_bot_ids {
+        if active_targets.contains(&bot_id) {
+            continue;
+        }
+        let bot_state: Option<(bool,)> =
+            sqlx::query_as("SELECT deleted FROM users WHERE id = ? FOR UPDATE")
+                .bind(&bot_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+        if bot_state.is_some_and(|(deleted,)| !deleted) {
+            active_targets.push(bot_id);
+        }
+    }
+
+    for uid in &active_targets {
+        let owned_guilds: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM guilds WHERE owner_id = ?")
+                .bind(uid)
+                .fetch_one(&mut **tx)
+                .await?;
+        if owned_guilds > 0 {
+            return Err(AppError::validation(
+                "user_id",
+                ValidationCode::InvalidFormat,
+                format!("User owns {owned_guilds} community(ies). Delete those communities first."),
+            ));
+        }
+    }
+
+    sqlx::query("DELETE FROM applications WHERE owner_id = ? OR bot_user_id = ? OR id = ?")
+        .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+
+    let mut outcomes = Vec::with_capacity(active_targets.len());
+    for uid in active_targets {
+        let mut guild_ids: Vec<String> =
+            sqlx::query_scalar("SELECT guild_id FROM guild_members WHERE user_id = ? FOR UPDATE")
+                .bind(&uid)
+                .fetch_all(&mut **tx)
+                .await?;
+        guild_ids.sort_unstable();
+
+        let mut guild_removals = Vec::with_capacity(guild_ids.len());
+        for guild_id in guild_ids {
+            let (removed, removed_threads) = remove_member_tx(tx, &guild_id, &uid).await?;
+            if removed {
+                guild_removals.push((guild_id, removed_threads));
+            }
+        }
+
+        sqlx::query("DELETE FROM user_sessions WHERE user_id = ?")
+            .bind(&uid)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("DELETE FROM user_profiles WHERE id = ?")
+            .bind(&uid)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("DELETE FROM user_settings WHERE id = ?")
+            .bind(&uid)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("DELETE FROM invites WHERE inviter_id = ?")
+            .bind(&uid)
+            .execute(&mut **tx)
+            .await?;
+
+        let tombstone = format!("!deleted_{uid}");
+        sqlx::query(
+            r#"
+            UPDATE users
+            SET deleted = TRUE,
+                bot = FALSE,
+                public_flags = 0,
+                username = ?,
+                email = NULL,
+                verified = FALSE,
+                password_hash = NULL,
+                global_name = NULL,
+                discriminator = '0000',
+                avatar = NULL,
+                avatar_color = NULL,
+                banner = NULL,
+                banner_color = NULL,
+                premium_flags = 0,
+                premium_since = NULL,
+                hidden_profile_badges = NULL
+            WHERE id = ?
+            "#,
+        )
+        .bind(&tombstone)
+        .bind(&uid)
+        .execute(&mut **tx)
+        .await?;
+
+        outcomes.push(DeletedUserTarget {
+            user_id: uid,
+            guild_removals,
+        });
+    }
+
+    Ok(outcomes)
 }
 
 pub async fn remove_member_tx(
@@ -1279,7 +1420,10 @@ fn member_current_audit_snapshot(
     ]
 }
 
-fn member_roles_audit_snapshot(user_id: &str, roles: &[String]) -> Vec<(&'static str, Value)> {
+pub(crate) fn member_roles_audit_snapshot(
+    user_id: &str,
+    roles: &[String],
+) -> Vec<(&'static str, Value)> {
     let mut sorted = roles.to_vec();
     sorted.sort();
     vec![
@@ -1815,7 +1959,7 @@ fn parse_timeout_input(raw: Option<TimestampInput>, now_ms: u64) -> Result<Optio
     }
 }
 
-fn normalize_timeout_reason_opt(raw: Option<&str>) -> Result<Option<String>, AppError> {
+pub(crate) fn normalize_timeout_reason_opt(raw: Option<&str>) -> Result<Option<String>, AppError> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -1830,7 +1974,7 @@ fn normalize_timeout_reason_opt(raw: Option<&str>) -> Result<Option<String>, App
     Ok(Some(trimmed.to_string()))
 }
 
-fn normalize_nick_opt(raw: Option<&str>) -> Result<Option<String>, AppError> {
+pub(crate) fn normalize_nick_opt(raw: Option<&str>) -> Result<Option<String>, AppError> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };

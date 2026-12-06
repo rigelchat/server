@@ -7,15 +7,17 @@ pub enum SettingCategory {
     Community,
     Media,
     Branding,
+    Updates,
 }
 
 impl SettingCategory {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Auth,
         Self::Discovery,
         Self::Community,
         Self::Media,
         Self::Branding,
+        Self::Updates,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -25,6 +27,7 @@ impl SettingCategory {
             Self::Community => "Community",
             Self::Media => "Media",
             Self::Branding => "Branding & Legal",
+            Self::Updates => "Updates",
         }
     }
 }
@@ -228,6 +231,34 @@ pub const SETTINGS_CATALOG: &[SettingSpec] = &[
         label: "Web App URL",
         description: "Hosted web client http(s) URL (empty clears it).",
         kind: SettingKind::Text { nullable: true },
+    },
+    SettingSpec {
+        key: "updates.include_prerelease",
+        category: SettingCategory::Updates,
+        label: "Include Pre-releases",
+        description: "Include alpha/beta/rc GitHub pre-releases when checking for updates.",
+        kind: SettingKind::Bool,
+    },
+    SettingSpec {
+        key: "updates.auto_check",
+        category: SettingCategory::Updates,
+        label: "Auto-Check Updates",
+        description: "Periodically check GitHub Releases for newer server versions in background.",
+        kind: SettingKind::Bool,
+    },
+    SettingSpec {
+        key: "updates.auto_update",
+        category: SettingCategory::Updates,
+        label: "Auto-Install Updates",
+        description: "Automatically download, SHA-256 verify, install, and restart on new releases (Unix .tar.gz).",
+        kind: SettingKind::Bool,
+    },
+    SettingSpec {
+        key: "updates.check_interval_hours",
+        category: SettingCategory::Updates,
+        label: "Check Interval (Hours)",
+        description: "Hours between background update checks (1 - 168).",
+        kind: SettingKind::U64,
     },
 ];
 

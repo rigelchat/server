@@ -663,7 +663,7 @@ pub async fn delete_invite(
     Ok(())
 }
 
-fn generate_invite_code() -> String {
+pub(crate) fn generate_invite_code() -> String {
     const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut val = u128::from_le_bytes(*Uuid::new_v4().as_bytes());
     let len = INVITE_CODE_LENGTH.max(10);
@@ -676,7 +676,7 @@ fn generate_invite_code() -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn invite_audit_snapshot(
+pub(crate) fn invite_audit_snapshot(
     code: &str,
     channel_id: &str,
     guild_id: &str,

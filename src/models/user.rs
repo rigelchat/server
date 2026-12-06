@@ -19,6 +19,7 @@ pub struct UserRow {
     pub id: String,
     pub created_at: u64,
     pub bot: bool,
+    pub deleted: bool,
     pub public_flags: u32,
     pub username: String,
     pub email: Option<String>,
@@ -36,7 +37,7 @@ pub struct UserRow {
 }
 
 impl UserRow {
-    pub const SELECT_COLS: &'static str = "id, created_at, bot, public_flags, username, email, verified, password_hash, global_name, discriminator, avatar, avatar_color, banner, banner_color, premium_flags, premium_since, hidden_profile_badges";
+    pub const SELECT_COLS: &'static str = "id, created_at, bot, deleted, public_flags, username, email, verified, password_hash, global_name, discriminator, avatar, avatar_color, banner, banner_color, premium_flags, premium_since, hidden_profile_badges";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +81,9 @@ impl PartialUser {
     }
 
     pub fn from_row_with_settings(settings: &RuntimeSettings, u: &UserRow) -> Self {
+        if u.deleted {
+            return Self::deleted(u.id.clone());
+        }
         let ent = UserEntitlement::resolve(settings, u.bot, u.premium_flags);
         let hidden = parse_hidden_profile_badges(u.hidden_profile_badges.as_deref());
         Self {
@@ -863,5 +867,35 @@ mod tests {
         }
         .try_into_custom_status();
         assert!(bad_id.is_err());
+    }
+
+    #[test]
+    fn deleted_user_row_maps_to_deleted_partial_user() {
+        let row = UserRow {
+            id: "123".to_string(),
+            created_at: 1,
+            bot: true,
+            deleted: true,
+            public_flags: 1,
+            username: "!deleted_123".to_string(),
+            email: None,
+            verified: false,
+            password_hash: None,
+            global_name: Some("Ignored".to_string()),
+            discriminator: "0000".to_string(),
+            avatar: Some("abcd".to_string()),
+            avatar_color: Some(123),
+            banner: None,
+            banner_color: None,
+            premium_flags: 0,
+            premium_since: None,
+            hidden_profile_badges: None,
+        };
+        let partial = PartialUser::from_row_with_settings(&RuntimeSettings::default(), &row);
+        assert_eq!(partial.username, "DeletedUser");
+        assert_eq!(partial.discriminator, "0000");
+        assert!(!partial.bot);
+        assert_eq!(partial.flags, 0);
+        assert_eq!(partial.avatar, None);
     }
 }

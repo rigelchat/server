@@ -8,8 +8,8 @@ use crate::tui::app::{
     App, GUILDS_PAGE_SIZE, GuildDetailTab, GuildsFocus, USERS_PAGE_SIZE, UserDetailTab, UsersFocus,
 };
 use crate::tui::modals::{
-    ConfirmAction, CreateUserModal, FlagsModal, GuildFeaturesModal, InputPurpose, ModalState,
-    TextInputModal,
+    AddGuildMemberModal, ConfirmAction, CreateInviteModal, CreateUserModal, FlagsModal,
+    GuildFeaturesModal, InputPurpose, MemberRolesModal, ModalState, TextInputModal,
 };
 
 impl App {
@@ -70,6 +70,13 @@ impl App {
             UserDetailTab::Profile => 0,
             UserDetailTab::Sessions => snap.sessions.len(),
             UserDetailTab::Guilds => snap.guilds.len(),
+            UserDetailTab::Apps => {
+                if !snap.owned_applications.is_empty() {
+                    snap.owned_applications.len()
+                } else {
+                    usize::from(snap.bot_application.is_some())
+                }
+            }
         }
     }
 
@@ -156,7 +163,10 @@ impl App {
             }
             KeyCode::Char('n') => {
                 let email_req = self.settings.auth.login_mode == LoginMode::Email;
-                self.modal = Some(ModalState::CreateUser(CreateUserModal::new(email_req)));
+                let owner_hint = admin::users::default_bot_owner_hint(&self.db).await;
+                self.modal = Some(ModalState::CreateUser(CreateUserModal::with_owner_hint(
+                    email_req, false, owner_hint,
+                )));
             }
             KeyCode::Esc => {
                 if self.users_focus == UsersFocus::Detail {
@@ -206,8 +216,82 @@ impl App {
                         }
                     }
                     UserDetailTab::Sessions => {}
+                    UserDetailTab::Apps => {
+                        let Some(user) = self.users.get(self.users_idx).cloned() else {
+                            return;
+                        };
+                        let app_info = self
+                            .user_snapshot
+                            .as_ref()
+                            .filter(|s| s.user_id == user.id)
+                            .and_then(|s| {
+                                if user.bot {
+                                    s.bot_application.clone()
+                                } else {
+                                    s.owned_applications.get(self.user_detail_idx).cloned()
+                                }
+                            });
+                        if let Some(a) = app_info {
+                            if user.bot {
+                                self.jump_to_user(&a.owner_id, &a.owner_username).await;
+                            } else if let (Some(bid), Some(bname)) = (a.bot_user_id, a.bot_username)
+                            {
+                                self.jump_to_user(&bid, &bname).await;
+                            } else {
+                                self.set_err("This application has no active bot user.");
+                            }
+                        }
+                    }
                 },
             },
+            KeyCode::Char('b') => {
+                let Some(user) = self.users.get(self.users_idx).cloned() else {
+                    return;
+                };
+                let app_info = self
+                    .user_snapshot
+                    .as_ref()
+                    .filter(|s| s.user_id == user.id)
+                    .and_then(|s| {
+                        if user.bot {
+                            s.bot_application.clone()
+                        } else if self.user_detail_tab == UserDetailTab::Apps {
+                            s.owned_applications.get(self.user_detail_idx).cloned()
+                        } else {
+                            None
+                        }
+                    });
+                let Some(app_info) = app_info else {
+                    self.set_err(if user.bot {
+                        "No linked application found for this bot."
+                    } else {
+                        "Select an application in the Apps sub-tab first."
+                    });
+                    return;
+                };
+                match admin::users::toggle_bot_public(&self.db, &app_info.id).await {
+                    Ok(next) => {
+                        if let Some(ref mut snap) = self.user_snapshot
+                            && snap.user_id == user.id
+                        {
+                            if let Some(ref mut bot_app) = snap.bot_application
+                                && bot_app.id == app_info.id
+                            {
+                                bot_app.bot_public = next;
+                            }
+                            if let Some(owned) = snap
+                                .owned_applications
+                                .iter_mut()
+                                .find(|a| a.id == app_info.id)
+                            {
+                                owned.bot_public = next;
+                            }
+                        }
+                        self.set_ok(format!("Set '{}' bot_public = {next}.", app_info.name));
+                    }
+                    Err(err) => self.set_err(format!("Failed to toggle bot_public: {err}")),
+                }
+            }
             KeyCode::Char('f') => {
                 let Some(user) = self.users.get(self.users_idx).cloned() else {
                     return;
@@ -224,7 +308,17 @@ impl App {
                     return;
                 };
                 if user.bot {
-                    self.set_err("Cannot reset login password for a bot account.");
+                    self.modal = Some(ModalState::Confirm {
+                        action: ConfirmAction::ResetBotToken {
+                            user_id: user.id,
+                            username: user.username.clone(),
+                        },
+                        title: "Reset Bot Token".to_string(),
+                        message: format!(
+                            "Generate a new bot token for '{}'? Existing Gateway connections for this bot will be closed.",
+                            user.username
+                        ),
+                    });
                     return;
                 }
                 self.modal = Some(ModalState::Input(TextInputModal::new(
@@ -345,6 +439,40 @@ impl App {
                     }
                     return;
                 }
+                if self.users_focus == UsersFocus::Detail
+                    && self.user_detail_tab == UserDetailTab::Apps
+                {
+                    let app_info = self
+                        .user_snapshot
+                        .as_ref()
+                        .filter(|s| s.user_id == user.id)
+                        .and_then(|s| {
+                            if user.bot {
+                                s.bot_application.clone()
+                            } else {
+                                s.owned_applications.get(self.user_detail_idx).cloned()
+                            }
+                        });
+                    if let Some(app_info) = app_info {
+                        let extra = if app_info.bot_user_id.is_some() {
+                            " and soft-delete its linked bot account"
+                        } else {
+                            ""
+                        };
+                        self.modal = Some(ModalState::Confirm {
+                            action: ConfirmAction::DeleteApplication {
+                                app_id: app_info.id,
+                                app_name: app_info.name.clone(),
+                            },
+                            title: "Delete Application".to_string(),
+                            message: format!(
+                                "Permanently delete application '{}'{extra}?",
+                                app_info.name
+                            ),
+                        });
+                    }
+                    return;
+                }
                 self.modal = Some(ModalState::Confirm {
                     action: ConfirmAction::DeleteUser {
                         user_id: user.id.clone(),
@@ -421,6 +549,7 @@ impl App {
             GuildDetailTab::Roles => snap.roles.len(),
             GuildDetailTab::Invites => snap.invites.len(),
             GuildDetailTab::Bans => snap.bans.len(),
+            GuildDetailTab::AuditLogs => snap.audit_logs.len(),
         }
     }
 
@@ -571,6 +700,23 @@ impl App {
                 let Some(guild) = self.guilds.get(self.guilds_idx).cloned() else {
                     return;
                 };
+                if self.guilds_focus == GuildsFocus::Detail {
+                    match self.guild_detail_tab {
+                        GuildDetailTab::Members => {
+                            self.modal = Some(ModalState::AddGuildMember(
+                                AddGuildMemberModal::new(guild.id, guild.name),
+                            ));
+                            return;
+                        }
+                        GuildDetailTab::Invites => {
+                            self.modal = Some(ModalState::CreateInvite(CreateInviteModal::new(
+                                guild.id, guild.name,
+                            )));
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 match admin::guilds::toggle_guild_nsfw(&self.db, &guild.id).await {
                     Ok(next) => {
                         self.live_sync
@@ -580,6 +726,110 @@ impl App {
                     }
                     Err(err) => self.set_err(format!("Failed to toggle NSFW: {err}")),
                 }
+            }
+            KeyCode::Char('N')
+                if self.guilds_focus == GuildsFocus::Detail
+                    && self.guild_detail_tab == GuildDetailTab::Members =>
+            {
+                let Some(guild) = self.guilds.get(self.guilds_idx).cloned() else {
+                    return;
+                };
+                let member = self
+                    .guild_snapshot
+                    .as_ref()
+                    .filter(|s| s.guild_id == guild.id)
+                    .and_then(|s| s.members.get(self.guild_detail_idx))
+                    .cloned();
+                let Some(member) = member else {
+                    return;
+                };
+                let uname = member.username.clone();
+                self.modal = Some(ModalState::Input(TextInputModal::new(
+                    InputPurpose::EditMemberNick {
+                        guild_id: guild.id,
+                        user_id: member.user_id,
+                        username: uname.clone(),
+                    },
+                    format!("Edit Nickname: {uname}"),
+                    format!("Nickname in '{}' (1-32 chars, empty = clear).", guild.name),
+                    true,
+                    member.nick.unwrap_or_default(),
+                )));
+            }
+            KeyCode::Char('R')
+                if self.guilds_focus == GuildsFocus::Detail
+                    && self.guild_detail_tab == GuildDetailTab::Members =>
+            {
+                let Some(guild) = self.guilds.get(self.guilds_idx).cloned() else {
+                    return;
+                };
+                let Some(snap) = self
+                    .guild_snapshot
+                    .as_ref()
+                    .filter(|s| s.guild_id == guild.id)
+                    .cloned()
+                else {
+                    return;
+                };
+                let Some(member) = snap.members.get(self.guild_detail_idx).cloned() else {
+                    return;
+                };
+                self.modal = Some(ModalState::MemberRoles(MemberRolesModal::new(
+                    guild.id,
+                    guild.name,
+                    member.user_id,
+                    member.username,
+                    &snap.roles,
+                    &member.role_ids,
+                )));
+            }
+            KeyCode::Char('T')
+                if self.guilds_focus == GuildsFocus::Detail
+                    && self.guild_detail_tab == GuildDetailTab::Members =>
+            {
+                let Some(guild) = self.guilds.get(self.guilds_idx).cloned() else {
+                    return;
+                };
+                let member = self
+                    .guild_snapshot
+                    .as_ref()
+                    .filter(|s| s.guild_id == guild.id)
+                    .and_then(|s| s.members.get(self.guild_detail_idx))
+                    .cloned();
+                let Some(member) = member else {
+                    return;
+                };
+                if member.user_id == guild.owner_id {
+                    self.set_err("Cannot timeout the community owner.");
+                    return;
+                }
+                let uname = member.username.clone();
+                self.modal = Some(ModalState::Input(TextInputModal::new(
+                    InputPurpose::SetMemberTimeout {
+                        guild_id: guild.id,
+                        user_id: member.user_id,
+                        username: uname.clone(),
+                    },
+                    format!("Timeout Member: {uname}"),
+                    "Duration (e.g. 60s, 10m, 2h, 1d, 7d; plain number = minutes; empty = clear).",
+                    true,
+                    String::new(),
+                )));
+            }
+            KeyCode::Char('B') => {
+                let Some(guild) = self.guilds.get(self.guilds_idx).cloned() else {
+                    return;
+                };
+                self.modal = Some(ModalState::Input(TextInputModal::new(
+                    InputPurpose::BanUserById {
+                        guild_id: guild.id,
+                        guild_name: guild.name.clone(),
+                    },
+                    format!("Ban User ID in '{}'", guild.name),
+                    "Enter user snowflake ID (optional reason after space).",
+                    false,
+                    String::new(),
+                )));
             }
             KeyCode::Char('a') => {
                 let Some(guild) = self.guilds.get(self.guilds_idx).cloned() else {
@@ -837,7 +1087,8 @@ impl App {
                         }
                         GuildDetailTab::Info
                         | GuildDetailTab::Discovery
-                        | GuildDetailTab::Roles => {}
+                        | GuildDetailTab::Roles
+                        | GuildDetailTab::AuditLogs => {}
                     }
                 }
                 self.modal = Some(ModalState::Confirm {

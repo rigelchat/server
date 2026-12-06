@@ -6,6 +6,7 @@ use ratatui::{
     widgets::{Cell, Paragraph, Row, Table, Wrap},
 };
 
+use crate::constants::audit_log::AuditLogActionType;
 use crate::services::admin::guild_detail::GuildSnapshot;
 use crate::services::admin::guilds::AdminGuildItem;
 use crate::tui::app::{App, GUILDS_PAGE_SIZE, GuildDetailTab, GuildsFocus, TableHitArea};
@@ -181,6 +182,7 @@ fn render_guild_detail(frame: &mut Frame, area: Rect, app: &mut App) {
         "Discovery".to_string()
     };
 
+    let audit_cnt = snap.as_ref().map_or(0, |s| s.audit_logs.len());
     let tabs = if compact_tabs {
         [
             (GuildDetailTab::Info, "Info".to_string()),
@@ -199,6 +201,7 @@ fn render_guild_detail(frame: &mut Frame, area: Rect, app: &mut App) {
                 format!("Inv({})", guild.invite_count),
             ),
             (GuildDetailTab::Bans, format!("Ban({})", guild.ban_count)),
+            (GuildDetailTab::AuditLogs, format!("Log({audit_cnt})")),
         ]
     } else {
         [
@@ -221,6 +224,7 @@ fn render_guild_detail(frame: &mut Frame, area: Rect, app: &mut App) {
                 format!("Invites ({})", guild.invite_count),
             ),
             (GuildDetailTab::Bans, format!("Bans ({})", guild.ban_count)),
+            (GuildDetailTab::AuditLogs, format!("Audit ({audit_cnt})")),
         ]
     };
 
@@ -277,6 +281,7 @@ fn render_guild_detail(frame: &mut Frame, area: Rect, app: &mut App) {
         GuildDetailTab::Roles => render_roles_subtab(frame, layout[1], app, snap.as_ref()),
         GuildDetailTab::Invites => render_invites_subtab(frame, layout[1], app, snap.as_ref()),
         GuildDetailTab::Bans => render_bans_subtab(frame, layout[1], app, snap.as_ref()),
+        GuildDetailTab::AuditLogs => render_audit_logs_subtab(frame, layout[1], app, snap.as_ref()),
     }
 }
 
@@ -629,27 +634,36 @@ fn render_members_subtab(
     );
     app.hit_map.guilds_detail_rows = TableHitArea { outer: area, body };
 
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
     let rows: Vec<Row> = s
         .members
         .iter()
         .map(|m| {
-            let (tag, style) = if m.user_id == g.owner_id {
-                (
+            let mut spans = if m.user_id == g.owner_id {
+                vec![Span::styled(
                     format!("{} [OWNER]", m.username),
                     Style::default()
                         .fg(theme::WARN)
                         .add_modifier(Modifier::BOLD),
-                )
+                )]
             } else if m.bot {
-                (
+                vec![Span::styled(
                     format!("{} [BOT]", m.username),
                     Style::default().fg(theme::VIOLET),
-                )
+                )]
             } else {
-                (m.username.clone(), Style::default())
+                vec![Span::raw(m.username.clone())]
             };
+            if m.is_timed_out(now_ms) {
+                spans.push(Span::styled(
+                    " [MUTED]",
+                    Style::default()
+                        .fg(theme::DANGER)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
             Row::new([
-                Cell::from(tag).style(style),
+                Cell::from(Line::from(spans)),
                 Cell::from(m.nick.as_deref().unwrap_or("-").to_string()),
                 Cell::from(m.role_count.to_string()),
                 Cell::from(theme::short_iso(m.joined_at)),
@@ -914,4 +928,118 @@ fn render_bans_subtab(frame: &mut Frame, area: Rect, app: &mut App, snap: Option
     .row_highlight_style(theme::table_highlight_style(focused));
 
     frame.render_stateful_widget(table, area, &mut app.guilds_detail_state);
+}
+
+fn render_audit_logs_subtab(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    snap: Option<&GuildSnapshot>,
+) {
+    let Some(s) = snap else {
+        app.hit_map.guilds_detail_rows = TableHitArea::default();
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "Loading audit logs...",
+                Style::default().fg(theme::TEXT_DIM),
+            )),
+            area,
+        );
+        return;
+    };
+    if s.audit_logs.is_empty() {
+        app.hit_map.guilds_detail_rows = TableHitArea::default();
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "No audit log entries recorded.",
+                Style::default().fg(theme::TEXT_DIM),
+            )),
+            area,
+        );
+        return;
+    }
+
+    let focused = app.guilds_focus == GuildsFocus::Detail;
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    app.hit_map.guilds_detail_rows = TableHitArea { outer: area, body };
+
+    let rows: Vec<Row> = s
+        .audit_logs
+        .iter()
+        .map(|entry| {
+            let action_color = match AuditLogActionType::try_from_u32(entry.action_type) {
+                Some(
+                    AuditLogActionType::MemberKick
+                    | AuditLogActionType::MemberBanAdd
+                    | AuditLogActionType::ChannelDelete
+                    | AuditLogActionType::RoleDelete
+                    | AuditLogActionType::InviteDelete
+                    | AuditLogActionType::EmojiDelete
+                    | AuditLogActionType::StickerDelete
+                    | AuditLogActionType::MessageDelete
+                    | AuditLogActionType::MessageBulkDelete
+                    | AuditLogActionType::WebhookDelete
+                    | AuditLogActionType::ThreadDelete,
+                ) => theme::DANGER,
+                Some(
+                    AuditLogActionType::BotAdd
+                    | AuditLogActionType::MemberBanRemove
+                    | AuditLogActionType::ChannelCreate
+                    | AuditLogActionType::RoleCreate
+                    | AuditLogActionType::InviteCreate
+                    | AuditLogActionType::EmojiCreate
+                    | AuditLogActionType::StickerCreate
+                    | AuditLogActionType::WebhookCreate
+                    | AuditLogActionType::ThreadCreate,
+                ) => theme::OK,
+                Some(_) => theme::ACCENT_SOFT,
+                None => theme::TEXT_MUTED,
+            };
+
+            let details = match (&entry.reason, &entry.changes_summary) {
+                (Some(r), Some(c)) => format!("{r} ({c})"),
+                (Some(r), None) => r.clone(),
+                (None, Some(c)) => c.clone(),
+                (None, None) => "-".to_string(),
+            };
+
+            Row::new([
+                Cell::from(entry.action_label()).style(Style::default().fg(action_color)),
+                Cell::from(entry.actor_username.clone()),
+                Cell::from(entry.target_label.as_deref().unwrap_or("-").to_string()),
+                Cell::from(details),
+                Cell::from(theme::short_iso(entry.created_at)),
+            ])
+        })
+        .collect();
+
+    let selected = focused.then(|| app.guild_detail_idx.min(s.audit_logs.len() - 1));
+    app.guilds_detail_state.select(selected);
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(16),
+            Constraint::Percentage(18),
+            Constraint::Percentage(20),
+            Constraint::Percentage(28),
+            Constraint::Min(15),
+        ],
+    )
+    .header(
+        Row::new(["Action", "Actor", "Target", "Details", "When"])
+            .style(theme::table_header_style()),
+    )
+    .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
+    .row_highlight_style(theme::table_highlight_style(focused));
+
+    frame.render_stateful_widget(table, area, &mut app.guilds_detail_state);
+    if s.audit_logs.len() > body.height as usize {
+        theme::render_scrollbar(frame, area, s.audit_logs.len(), selected.unwrap_or(0));
+    }
 }

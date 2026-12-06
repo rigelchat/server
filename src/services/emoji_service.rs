@@ -141,7 +141,7 @@ pub async fn list_guild_emojis(
         SELECT
             ge.id, ge.guild_id, ge.name, ge.animated, ge.creator_id,
             u.username, u.discriminator, u.global_name, u.avatar, u.avatar_color,
-            u.bot, u.public_flags, u.premium_flags
+            u.bot, u.deleted AS creator_deleted, u.public_flags, u.premium_flags
         FROM guild_emojis ge
         LEFT JOIN users u ON u.id = ge.creator_id
         WHERE ge.guild_id = ?

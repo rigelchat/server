@@ -58,6 +58,7 @@ pub struct GuildStickerWithUserRow {
     pub avatar: Option<String>,
     pub avatar_color: Option<u32>,
     pub bot: Option<bool>,
+    pub creator_deleted: Option<bool>,
     pub public_flags: Option<u32>,
     pub premium_flags: Option<u32>,
 }
@@ -73,6 +74,7 @@ impl GuildStickerWithUserRow {
             self.avatar,
             self.avatar_color,
             self.bot,
+            self.creator_deleted,
             self.public_flags,
             self.premium_flags,
         );

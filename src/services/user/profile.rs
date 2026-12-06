@@ -115,6 +115,10 @@ pub async fn get_current_user(state: &AppState, user_id: &str) -> Result<Current
     .await?
     .ok_or_else(AppError::unknown_user)?;
 
+    if user.deleted {
+        return Err(AppError::unknown_user());
+    }
+
     let profile = sqlx::query_as::<_, UserProfileRow>(
         "SELECT bio, pronouns, accent_color, theme_color_primary, theme_color_secondary FROM user_profiles WHERE id = ?",
     )
@@ -168,7 +172,7 @@ pub async fn check_tag(
     };
 
     let existing: Option<(String,)> = sqlx::query_as(
-        "SELECT id FROM users WHERE username = ? AND discriminator = ? AND id != ? LIMIT 1",
+        "SELECT id FROM users WHERE username = ? AND discriminator = ? AND id != ? AND deleted = FALSE LIMIT 1",
     )
     .bind(username)
     .bind(&target_discriminator)
@@ -715,7 +719,11 @@ pub async fn update_user(
     Ok(updated)
 }
 
-async fn propagate_partial_user_to_guilds(state: &AppState, user_id: &str, partial: &PartialUser) {
+pub(crate) async fn propagate_partial_user_to_guilds(
+    state: &AppState,
+    user_id: &str,
+    partial: &PartialUser,
+) {
     #[derive(FromRow)]
     struct MembershipRow {
         guild_id: String,
@@ -805,6 +813,10 @@ pub async fn get_profile(
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(AppError::unknown_user)?;
+
+    if target_row.deleted {
+        return Err(AppError::unknown_user());
+    }
 
     let ent = UserEntitlement::resolve(&settings, target_row.bot, target_row.premium_flags);
     let hidden_badges = parse_hidden_profile_badges(target_row.hidden_profile_badges.as_deref());

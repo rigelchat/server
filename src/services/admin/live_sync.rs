@@ -10,7 +10,8 @@ use crate::config::AppConfig;
 use crate::constants::flags::PermissionFlags;
 use crate::constants::gateway::{close_codes, events};
 use crate::models::gateway::events::{
-    GuildDeleteEvent, GuildMemberRemoveEvent, GuildMemberRemoveUser,
+    GuildBanEvent, GuildDeleteEvent, GuildMemberRemoveEvent, GuildMemberRemoveUser,
+    GuildMemberUpdateEvent, GuildRoleBulkEvent,
 };
 use crate::models::guild::{Guild, GuildRow};
 use crate::models::user::PartialUser;
@@ -48,6 +49,22 @@ pub enum AdminSyncEvent {
     ChannelDeleted {
         guild_id: String,
         channel_id: String,
+    },
+    GuildMemberAdded {
+        guild_id: String,
+        user_id: String,
+    },
+    GuildMemberUpdated {
+        guild_id: String,
+        user_id: String,
+    },
+    GuildRolesUpdated {
+        guild_id: String,
+    },
+    GuildBanUpdated {
+        guild_id: String,
+        user_id: String,
+        banned: bool,
     },
     RefreshStorageStats,
 }
@@ -227,6 +244,73 @@ pub async fn apply_event(state: &AppState, event: AdminSyncEvent) {
                 &MinimalChannelDeleteEvent {
                     id: &channel_id,
                     guild_id: &guild_id,
+                },
+            )
+            .await;
+        }
+        AdminSyncEvent::GuildMemberAdded { guild_id, user_id } => {
+            let _ =
+                crate::services::member_service::on_member_joined(state, &user_id, &guild_id).await;
+        }
+        AdminSyncEvent::GuildMemberUpdated { guild_id, user_id } => {
+            if let Ok(member) = crate::services::member_service::fetch_member_response_with_roles(
+                state, &guild_id, &user_id, None,
+            )
+            .await
+            {
+                state
+                    .dispatch_guild(
+                        events::GUILD_MEMBER_UPDATE,
+                        &GuildMemberUpdateEvent {
+                            guild_id: guild_id.clone(),
+                            member,
+                        },
+                        &guild_id,
+                    )
+                    .await;
+                crate::gateway::handlers::lazy_request::refresh_guild_member_lists(
+                    state, &guild_id,
+                )
+                .await;
+            }
+        }
+        AdminSyncEvent::GuildRolesUpdated { guild_id } => {
+            if let Ok(roles) = crate::services::role::fetch_guild_roles(state, &guild_id).await {
+                state
+                    .dispatch_guild(
+                        events::GUILD_ROLE_UPDATE_BULK,
+                        &GuildRoleBulkEvent {
+                            guild_id: &guild_id,
+                            roles: &roles,
+                        },
+                        &guild_id,
+                    )
+                    .await;
+                crate::gateway::handlers::lazy_request::refresh_guild_member_lists(
+                    state, &guild_id,
+                )
+                .await;
+            }
+        }
+        AdminSyncEvent::GuildBanUpdated {
+            guild_id,
+            user_id,
+            banned,
+        } => {
+            let event_name = if banned {
+                events::GUILD_BAN_ADD
+            } else {
+                events::GUILD_BAN_REMOVE
+            };
+            permission_service::dispatch_guild_with_permission(
+                state,
+                &guild_id,
+                PermissionFlags::BAN_MEMBERS,
+                false,
+                event_name,
+                &GuildBanEvent {
+                    guild_id: &guild_id,
+                    user: GuildMemberRemoveUser { id: &user_id },
                 },
             )
             .await;

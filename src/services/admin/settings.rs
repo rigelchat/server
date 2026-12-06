@@ -7,8 +7,8 @@ use crate::constants::limits::{
 use crate::error::{AppError, ValidationCode};
 use crate::services::settings_service;
 use crate::settings::{
-    GuildCreationPolicy, LoginMode, MAX_RUNTIME_DISCOVERY_MIN_MEMBERS, RegistrationMode,
-    RuntimeSettings, SettingsStore, TagStyle,
+    GuildCreationPolicy, LoginMode, MAX_RUNTIME_DISCOVERY_MIN_MEMBERS,
+    MAX_UPDATE_CHECK_INTERVAL_HOURS, RegistrationMode, RuntimeSettings, SettingsStore, TagStyle,
 };
 use crate::utils::snowflake::validate_snowflake;
 use crate::utils::validation::{is_valid_email, reject_control_chars};
@@ -310,6 +310,19 @@ pub fn apply_setting_to_struct(
         }
         "branding.webapp_url" => {
             settings.branding.webapp_url = validate_optional_url(key, raw_value)?;
+        }
+        "updates.include_prerelease" => {
+            settings.updates.include_prerelease = parse_strict_bool(key, raw_value)?;
+        }
+        "updates.auto_check" => {
+            settings.updates.auto_check = parse_strict_bool(key, raw_value)?;
+        }
+        "updates.auto_update" => {
+            settings.updates.auto_update = parse_strict_bool(key, raw_value)?;
+        }
+        "updates.check_interval_hours" => {
+            settings.updates.check_interval_hours =
+                parse_bounded_u64(key, raw_value, 1, MAX_UPDATE_CHECK_INTERVAL_HOURS)?;
         }
         _ => {
             return Err(AppError::validation(

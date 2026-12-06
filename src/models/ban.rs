@@ -18,6 +18,7 @@ pub struct GuildBanRow {
     pub avatar: Option<String>,
     pub avatar_color: Option<u32>,
     pub bot: Option<bool>,
+    pub user_deleted: Option<bool>,
     pub public_flags: Option<u32>,
     pub premium_flags: Option<u32>,
 }
@@ -26,25 +27,29 @@ impl GuildBanRow {
     pub const SELECT_FROM: &'static str = r#"
         SELECT
             gb.user_id, gb.reason, gb.moderator_id, gb.banned_at, gb.expires_at,
-            u.username, u.discriminator, u.global_name, u.avatar, u.avatar_color, u.bot, u.public_flags, u.premium_flags
+            u.username, u.discriminator, u.global_name, u.avatar, u.avatar_color, u.bot, u.deleted AS user_deleted, u.public_flags, u.premium_flags
         FROM guild_bans gb
         LEFT JOIN users u ON u.id = gb.user_id
     "#;
 
     pub fn into_response_with_settings(self, settings: &RuntimeSettings) -> GuildBanResponse {
-        let user = match self.username {
-            Some(username) => PartialUser {
-                id: self.user_id,
-                username,
-                discriminator: self.discriminator.unwrap_or_else(|| "0000".to_string()),
-                global_name: self.global_name,
-                avatar: self.avatar,
-                avatar_color: self.avatar_color,
-                bot: self.bot.unwrap_or(false),
-                flags: self.public_flags.unwrap_or(0),
+        let user = if self.user_deleted == Some(true) {
+            PartialUser::deleted(self.user_id)
+        } else {
+            match self.username {
+                Some(username) => PartialUser {
+                    id: self.user_id,
+                    username,
+                    discriminator: self.discriminator.unwrap_or_else(|| "0000".to_string()),
+                    global_name: self.global_name,
+                    avatar: self.avatar,
+                    avatar_color: self.avatar_color,
+                    bot: self.bot.unwrap_or(false),
+                    flags: self.public_flags.unwrap_or(0),
+                }
+                .with_visible_avatar(settings, self.premium_flags.unwrap_or(0)),
+                None => PartialUser::deleted(self.user_id),
             }
-            .with_visible_avatar(settings, self.premium_flags.unwrap_or(0)),
-            None => PartialUser::deleted(self.user_id),
         };
         GuildBanResponse {
             user,
@@ -85,6 +90,7 @@ mod tests {
             avatar: None,
             avatar_color: None,
             bot: None,
+            user_deleted: None,
             public_flags: None,
             premium_flags: None,
         };

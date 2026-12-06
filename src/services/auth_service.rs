@@ -220,7 +220,7 @@ pub async fn is_session_active(
     if let Some((is_bot, last_active_ms)) = state.caches.sessions.get(session_id, user_id) {
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
         let elapsed = now_ms.saturating_sub(last_active_ms);
-        if elapsed > SESSION_TTL_MS {
+        if !is_bot && elapsed > SESSION_TTL_MS {
             state.caches.sessions.invalidate_session(session_id);
             let _ = sqlx::query("DELETE FROM user_sessions WHERE id = ? AND user_id = ?")
                 .bind(session_id)
@@ -249,9 +249,9 @@ pub async fn is_session_active_fresh(
     session_id: &str,
     user_id: &str,
 ) -> Result<Option<bool>, AppError> {
-    let row: Option<(u64, Option<u64>, bool)> = sqlx::query_as(
+    let row: Option<(u64, Option<u64>, bool, bool)> = sqlx::query_as(
         r#"
-        SELECT us.created_at, us.last_used_at, u.bot
+        SELECT us.created_at, us.last_used_at, u.bot, u.deleted
         FROM user_sessions us
         INNER JOIN users u ON u.id = us.user_id
         WHERE us.id = ? AND us.user_id = ?
@@ -263,16 +263,25 @@ pub async fn is_session_active_fresh(
     .fetch_optional(&state.db)
     .await?;
 
-    let Some((created_at, last_used_at, is_bot)) = row else {
+    let Some((created_at, last_used_at, is_bot, is_deleted)) = row else {
         state.caches.sessions.invalidate_session(session_id);
         return Ok(None);
     };
+    if is_deleted {
+        state.caches.sessions.invalidate_session(session_id);
+        let _ = sqlx::query("DELETE FROM user_sessions WHERE id = ? AND user_id = ?")
+            .bind(session_id)
+            .bind(user_id)
+            .execute(&state.db)
+            .await;
+        return Ok(None);
+    }
 
     let last_active_ms = last_used_at.unwrap_or(created_at);
     let now_ms = Utc::now().timestamp_millis().max(0) as u64;
     let elapsed = now_ms.saturating_sub(last_active_ms);
 
-    if elapsed > SESSION_TTL_MS {
+    if !is_bot && elapsed > SESSION_TTL_MS {
         state.caches.sessions.invalidate_session(session_id);
         let _ = sqlx::query("DELETE FROM user_sessions WHERE id = ? AND user_id = ?")
             .bind(session_id)
@@ -304,6 +313,25 @@ pub async fn is_session_active_fresh(
     Ok(Some(is_bot))
 }
 
+pub(crate) async fn verify_password_against_hash(
+    password: String,
+    hash_owned: String,
+) -> Result<bool, AppError> {
+    let permit = acquire_argon2_permit().await?;
+    Ok(tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        PasswordHash::new(&hash_owned)
+            .map(|parsed| {
+                Argon2::default()
+                    .verify_password(password.as_bytes(), &parsed)
+                    .is_ok()
+            })
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false))
+}
+
 pub async fn is_username_available(state: &AppState, username: &str) -> Result<bool, AppError> {
     let trimmed = username.trim();
     validate_username(trimmed)?;
@@ -312,7 +340,7 @@ pub async fn is_username_available(state: &AppState, username: &str) -> Result<b
     match settings.auth.tag_style {
         TagStyle::None => {
             let existing: Option<(String,)> = sqlx::query_as(
-                "SELECT id FROM users WHERE username = ? AND discriminator = ? LIMIT 1",
+                "SELECT id FROM users WHERE username = ? AND discriminator = ? AND deleted = FALSE LIMIT 1",
             )
             .bind(trimmed)
             .bind(DEFAULT_DISCRIMINATOR)
@@ -322,7 +350,7 @@ pub async fn is_username_available(state: &AppState, username: &str) -> Result<b
         }
         TagStyle::Random => {
             let taken_count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM users WHERE username = ? AND discriminator != ?",
+                "SELECT COUNT(*) FROM users WHERE username = ? AND discriminator != ? AND deleted = FALSE",
             )
             .bind(trimmed)
             .bind(DEFAULT_DISCRIMINATOR)
@@ -369,7 +397,7 @@ pub async fn login(state: &AppState, payload: LoginRequest) -> Result<LoginRespo
 
     let user = if let Some(ref tag) = explicit_tag {
         sqlx::query_as::<_, UserRow>(&format!(
-            "SELECT {} FROM users WHERE username = ? AND discriminator = ? LIMIT 1",
+            "SELECT {} FROM users WHERE username = ? AND discriminator = ? AND deleted = FALSE LIMIT 1",
             UserRow::SELECT_COLS
         ))
         .bind(&normalized)
@@ -380,7 +408,7 @@ pub async fn login(state: &AppState, payload: LoginRequest) -> Result<LoginRespo
         match settings.auth.login_mode {
             LoginMode::Email => {
                 let by_email = sqlx::query_as::<_, UserRow>(&format!(
-                    "SELECT {} FROM users WHERE email = ? LIMIT 1",
+                    "SELECT {} FROM users WHERE email = ? AND deleted = FALSE LIMIT 1",
                     UserRow::SELECT_COLS
                 ))
                 .bind(raw_identifier)
@@ -390,7 +418,7 @@ pub async fn login(state: &AppState, payload: LoginRequest) -> Result<LoginRespo
                     by_email
                 } else {
                     let rows = sqlx::query_as::<_, UserRow>(&format!(
-                        "SELECT {} FROM users WHERE username = ? LIMIT 2",
+                        "SELECT {} FROM users WHERE username = ? AND deleted = FALSE LIMIT 2",
                         UserRow::SELECT_COLS
                     ))
                     .bind(&normalized)
@@ -405,7 +433,7 @@ pub async fn login(state: &AppState, payload: LoginRequest) -> Result<LoginRespo
             }
             LoginMode::Username => {
                 let rows = sqlx::query_as::<_, UserRow>(&format!(
-                    "SELECT {} FROM users WHERE username = ? OR username = ? LIMIT 2",
+                    "SELECT {} FROM users WHERE (username = ? OR username = ?) AND deleted = FALSE LIMIT 2",
                     UserRow::SELECT_COLS
                 ))
                 .bind(raw_identifier)
@@ -442,21 +470,7 @@ pub async fn login(state: &AppState, payload: LoginRequest) -> Result<LoginRespo
     };
 
     let password_owned = payload.password;
-    let valid = {
-        let permit = acquire_argon2_permit().await?;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            PasswordHash::new(&hash_owned)
-                .map(|parsed| {
-                    Argon2::default()
-                        .verify_password(password_owned.as_bytes(), &parsed)
-                        .is_ok()
-                })
-                .unwrap_or(false)
-        })
-        .await
-        .unwrap_or(false)
-    };
+    let valid = verify_password_against_hash(password_owned, hash_owned).await?;
 
     if !valid {
         return Err(AppError::validation(

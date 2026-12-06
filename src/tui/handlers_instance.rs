@@ -291,8 +291,9 @@ impl App {
             OverviewActionKind::CreateStaff => {
                 self.switch_tab(ActiveTab::Users);
                 let email_req = self.settings.auth.login_mode == LoginMode::Email;
-                self.modal = Some(ModalState::CreateUser(CreateUserModal::with_staff(
-                    email_req, true,
+                let owner_hint = admin::users::default_bot_owner_hint(&self.db).await;
+                self.modal = Some(ModalState::CreateUser(CreateUserModal::with_owner_hint(
+                    email_req, true, owner_hint,
                 )));
             }
             OverviewActionKind::ReviewDiscovery => {
@@ -757,8 +758,48 @@ impl App {
                 self.system_focus = SystemFocus::Sections;
             }
             KeyCode::Char('p') if self.system_section == SystemSection::Updates => {
-                self.include_prerelease = !self.include_prerelease;
-                self.set_ok(format!("Include pre-releases: {}", self.include_prerelease));
+                let next_val = !self.settings.updates.include_prerelease;
+                let next_str = if next_val { "true" } else { "false" };
+                match admin::settings::apply_setting_value(
+                    &self.store,
+                    &self.db,
+                    "updates.include_prerelease",
+                    Some(next_str),
+                )
+                .await
+                {
+                    Ok(updated) => {
+                        self.settings = updated;
+                        self.stats.settings_version = self.store.version();
+                        self.set_ok(format!(
+                            "Saved 'updates.include_prerelease' = {next_val} (settings v{}).",
+                            self.stats.settings_version
+                        ));
+                    }
+                    Err(err) => self.set_err(format!("Failed to save setting: {err}")),
+                }
+            }
+            KeyCode::Char('a') if self.system_section == SystemSection::Updates => {
+                let next_val = !self.settings.updates.auto_update;
+                let next_str = if next_val { "true" } else { "false" };
+                match admin::settings::apply_setting_value(
+                    &self.store,
+                    &self.db,
+                    "updates.auto_update",
+                    Some(next_str),
+                )
+                .await
+                {
+                    Ok(updated) => {
+                        self.settings = updated;
+                        self.stats.settings_version = self.store.version();
+                        self.set_ok(format!(
+                            "Saved 'updates.auto_update' = {next_val} (settings v{}).",
+                            self.stats.settings_version
+                        ));
+                    }
+                    Err(err) => self.set_err(format!("Failed to save setting: {err}")),
+                }
             }
             KeyCode::Char('p') if self.system_section == SystemSection::Storage => {
                 let default_days = self.settings.media.attachment_retention_days.max(30);
@@ -875,14 +916,14 @@ impl App {
                 self.switch_system_section(SystemSection::Updates);
                 self.update_checking = true;
                 self.set_ok("Checking GitHub Releases in background...");
-                let include_pre = self.include_prerelease;
+                let include_pre = self.settings.updates.include_prerelease;
                 let tx = self.event_tx.clone();
                 tokio::spawn(async move {
                     let res = updater_service::check_for_updates(include_pre).await;
                     let _ = tx.send(AppEvent::UpdateChecked(res));
                 });
             }
-            KeyCode::Char('u') => {
+            KeyCode::Char('u') if self.system_section == SystemSection::Updates => {
                 if self.update_checking || self.update_installing {
                     self.set_err("An update operation is already in progress.");
                     return;
@@ -923,7 +964,7 @@ impl App {
                     ),
                 });
             }
-            KeyCode::Char('i') => {
+            KeyCode::Char('i') if self.system_section == SystemSection::Database => {
                 let count = self
                     .system_snapshot
                     .as_ref()
@@ -936,11 +977,26 @@ impl App {
                     ),
                 });
             }
-            KeyCode::Char('e') => {
+            KeyCode::Char('e') if self.system_section == SystemSection::Database => {
                 self.modal = Some(ModalState::Confirm {
                     action: ConfirmAction::ResetEmojiCache,
                     title: "Reset Twemoji Cache".to_string(),
                     message: "Remove static/emoji/.ready so Twemoji SVGs re-download on the next server start?"
+                        .to_string(),
+                });
+            }
+            KeyCode::Char('i') if self.system_section == SystemSection::Service => {
+                self.modal = Some(ModalState::Confirm {
+                    action: ConfirmAction::InstallService,
+                    title: "Install OS Service".to_string(),
+                    message: "Register rigel-server as an OS startup service for the current executable and working directory?".to_string(),
+                });
+            }
+            KeyCode::Char('u') if self.system_section == SystemSection::Service => {
+                self.modal = Some(ModalState::Confirm {
+                    action: ConfirmAction::UninstallService,
+                    title: "Uninstall OS Service".to_string(),
+                    message: "Remove the registered rigel-server OS startup service configuration?"
                         .to_string(),
                 });
             }

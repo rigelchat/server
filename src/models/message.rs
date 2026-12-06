@@ -54,6 +54,7 @@ pub struct MessageRow {
     pub avatar: Option<String>,
     pub avatar_color: Option<u32>,
     pub bot: bool,
+    pub author_deleted: bool,
     pub public_flags: u32,
     pub premium_flags: u32,
 }
@@ -66,7 +67,7 @@ impl MessageRow {
             m.referenced_message_id, m.referenced_channel_id,
             m.referenced_guild_id, m.reference_type,
             u.id AS author_id, u.username, u.discriminator, u.global_name, u.avatar, u.avatar_color,
-            u.bot, u.public_flags, u.premium_flags
+            u.bot, u.deleted AS author_deleted, u.public_flags, u.premium_flags
         FROM messages m
         INNER JOIN users u ON u.id = m.author_id
     "#;
@@ -121,10 +122,10 @@ impl MessageRow {
             None
         };
 
-        Message {
-            id: self.id,
-            channel_id: self.channel_id,
-            author: PartialUser {
+        let author = if self.author_deleted {
+            PartialUser::deleted(self.author_id)
+        } else {
+            PartialUser {
                 id: self.author_id,
                 username: self.username,
                 discriminator: self.discriminator,
@@ -134,7 +135,13 @@ impl MessageRow {
                 bot: self.bot,
                 flags: self.public_flags,
             }
-            .with_visible_avatar(settings, self.premium_flags),
+            .with_visible_avatar(settings, self.premium_flags)
+        };
+
+        Message {
+            id: self.id,
+            channel_id: self.channel_id,
+            author,
             kind: self.kind,
             flags: self.flags,
             content: self.content.unwrap_or_default(),
@@ -181,6 +188,7 @@ mod tests {
             avatar: None,
             avatar_color: None,
             bot: false,
+            author_deleted: false,
             public_flags: 0,
             premium_flags: 0,
         }

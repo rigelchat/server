@@ -100,6 +100,11 @@ pub async fn handle(session_id: &str, state: &AppState, payload: IdentifyPayload
         }
     };
 
+    if user_row.deleted {
+        session.close(close_codes::AUTHENTICATION_FAILED);
+        return;
+    }
+
     let os: String = payload
         .properties
         .get("os")

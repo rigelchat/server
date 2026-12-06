@@ -287,17 +287,27 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("x", "Delete"),
             ],
             UsersFocus::Detail => match app.user_detail_tab {
-                UserDetailTab::Profile => vec![
-                    ("←", "List"),
-                    ("< >", "Sub-tab"),
-                    ("f", "Flags"),
-                    ("P", "Premium"),
-                    ("p", "Password"),
-                    ("v", "Verify"),
-                    ("c", "Clear Profile"),
-                    ("o", "Logout All"),
-                    ("x", "Delete"),
-                ],
+                UserDetailTab::Profile => {
+                    let is_bot = app.users.get(app.users_idx).is_some_and(|u| u.bot);
+                    let mut hints = vec![
+                        ("←", "List"),
+                        ("< >", "Sub-tab"),
+                        ("f", "Flags"),
+                        ("P", "Premium"),
+                        ("p", if is_bot { "Bot Token" } else { "Password" }),
+                    ];
+                    if is_bot {
+                        hints.push(("b", "Public"));
+                    } else {
+                        hints.push(("v", "Verify"));
+                    }
+                    hints.extend_from_slice(&[
+                        ("c", "Clear Profile"),
+                        ("o", "Logout All"),
+                        ("x", "Delete"),
+                    ]);
+                    hints
+                }
                 UserDetailTab::Sessions => vec![
                     ("←", "List"),
                     ("< >", "Sub-tab"),
@@ -310,6 +320,14 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                     ("< >", "Sub-tab"),
                     ("↑/↓", "Select"),
                     ("Enter", "Open Community"),
+                ],
+                UserDetailTab::Apps => vec![
+                    ("←", "List"),
+                    ("< >", "Sub-tab"),
+                    ("↑/↓", "Select"),
+                    ("Enter", "Open"),
+                    ("b", "Public"),
+                    ("x", "Delete App"),
                 ],
             },
         },
@@ -356,9 +374,12 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                     GuildDetailTab::Members => vec![
                         ("←", "List"),
                         ("< >", "Sub-tab"),
-                        ("↑/↓", "Select"),
-                        ("Enter", "Open User"),
-                        ("o", "Make Owner"),
+                        ("n", "Add"),
+                        ("N", "Nick"),
+                        ("R", "Roles"),
+                        ("T", "Timeout"),
+                        ("B", "Ban ID"),
+                        ("o", "Owner"),
                         ("b", "Ban"),
                         ("x", "Kick"),
                     ],
@@ -369,13 +390,20 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                         ("←", "List"),
                         ("< >", "Sub-tab"),
                         ("↑/↓", "Select"),
+                        ("n", "New Invite"),
                         ("x", "Revoke Invite"),
                     ],
                     GuildDetailTab::Bans => vec![
                         ("←", "List"),
                         ("< >", "Sub-tab"),
                         ("↑/↓", "Select"),
+                        ("B", "Ban ID"),
                         ("x", "Unban User"),
+                    ],
+                    GuildDetailTab::AuditLogs => vec![
+                        ("←", "List"),
+                        ("< >", "Sub-tab"),
+                        ("↑/↓", "Browse Audit Logs"),
                     ],
                 },
             }
@@ -386,6 +414,7 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("< >", "Section"),
                 ("c", "Check Releases"),
                 ("p", "Pre-releases"),
+                ("a", "Auto-Install"),
                 ("u", "Install Update"),
                 ("PgUp/Dn", "Scroll"),
             ],
@@ -415,7 +444,9 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             SystemSection::Service => vec![
                 ("←/→", "Pane"),
                 ("< >", "Section"),
-                ("c", "Check Status"),
+                ("c", "Status"),
+                ("i", "Install"),
+                ("u", "Uninstall"),
                 ("s", "Start"),
                 ("t", "Stop"),
                 ("x", "Restart"),

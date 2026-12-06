@@ -270,6 +270,87 @@ fn apply_message_attachments(pool: &MySqlPool) -> MigrationFuture<'_> {
     })
 }
 
+const V4_APPLICATIONS_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS applications (
+    id VARCHAR(20) NOT NULL PRIMARY KEY,
+    id_num BIGINT UNSIGNED GENERATED ALWAYS AS (CAST(id AS UNSIGNED)) VIRTUAL,
+    owner_id VARCHAR(20) NOT NULL,
+    name VARCHAR(100) NOT NULL,
+    redirect_uris_json TEXT DEFAULT NULL,
+    bot_public BOOLEAN NOT NULL DEFAULT TRUE,
+    bot_require_code_grant BOOLEAN NOT NULL DEFAULT FALSE,
+    bot_user_id VARCHAR(20) DEFAULT NULL,
+    client_secret_hash VARCHAR(128) DEFAULT NULL,
+    created_at BIGINT UNSIGNED NOT NULL,
+    INDEX idx_applications_owner_idnum (owner_id, id_num),
+    UNIQUE INDEX uq_applications_bot_user (bot_user_id),
+    FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (bot_user_id) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"#;
+
+const V4_CHECKSUM_INPUTS: &[&str] = &[
+    "ALTER TABLE users ADD COLUMN deleted BOOLEAN NOT NULL DEFAULT FALSE AFTER bot",
+    "ALTER TABLE users ADD INDEX idx_users_deleted (deleted)",
+    V4_APPLICATIONS_DDL,
+];
+
+fn build_v4_applications_table_ddl(
+    (users_cs, users_coll): (&str, &str),
+) -> Result<String, sqlx::Error> {
+    let users_cs = validate_sql_identifier(users_cs)?;
+    let users_coll = validate_sql_identifier(users_coll)?;
+
+    Ok(format!(
+        r#"
+CREATE TABLE IF NOT EXISTS applications (
+    id VARCHAR(20) NOT NULL PRIMARY KEY,
+    id_num BIGINT UNSIGNED GENERATED ALWAYS AS (CAST(id AS UNSIGNED)) VIRTUAL,
+    owner_id VARCHAR(20) CHARACTER SET {users_cs} COLLATE {users_coll} NOT NULL,
+    name VARCHAR(100) NOT NULL,
+    redirect_uris_json TEXT DEFAULT NULL,
+    bot_public BOOLEAN NOT NULL DEFAULT TRUE,
+    bot_require_code_grant BOOLEAN NOT NULL DEFAULT FALSE,
+    bot_user_id VARCHAR(20) CHARACTER SET {users_cs} COLLATE {users_coll} DEFAULT NULL,
+    client_secret_hash VARCHAR(128) DEFAULT NULL,
+    created_at BIGINT UNSIGNED NOT NULL,
+    INDEX idx_applications_owner_idnum (owner_id, id_num),
+    UNIQUE INDEX uq_applications_bot_user (bot_user_id),
+    FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (bot_user_id) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET={users_cs} COLLATE={users_coll}
+"#
+    ))
+}
+
+fn apply_applications_and_soft_delete_users(pool: &MySqlPool) -> MigrationFuture<'_> {
+    Box::pin(async move {
+        ensure_column(pool, "users", "deleted", V4_CHECKSUM_INPUTS[0]).await?;
+        ensure_index(pool, "users", "idx_users_deleted", V4_CHECKSUM_INPUTS[1]).await?;
+
+        let users_coll = column_charset_and_collation(pool, "users", "id").await?;
+        let ddl = build_v4_applications_table_ddl((&users_coll.0, &users_coll.1))?;
+        sqlx::query(&ddl).execute(pool).await?;
+        Ok(())
+    })
+}
+
+const V5_CHECKSUM_INPUTS: &[&str] =
+    &["ALTER TABLE user_profiles MODIFY COLUMN bio VARCHAR(1024) DEFAULT NULL"];
+
+fn apply_expand_user_profile_bio(pool: &MySqlPool) -> MigrationFuture<'_> {
+    Box::pin(async move {
+        let (cs, coll) = column_charset_and_collation(pool, "user_profiles", "bio").await?;
+        let cs = validate_sql_identifier(&cs)?;
+        let coll = validate_sql_identifier(&coll)?;
+        let sql = format!(
+            "ALTER TABLE user_profiles MODIFY COLUMN bio VARCHAR(1024) CHARACTER SET {cs} COLLATE {coll} DEFAULT NULL"
+        );
+        sqlx::query(&sql).execute(pool).await?;
+        Ok(())
+    })
+}
+
 pub(super) const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 0,
@@ -295,6 +376,18 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         checksum_inputs: V3_CHECKSUM_INPUTS,
         apply: apply_message_attachments,
     },
+    Migration {
+        version: 4,
+        name: "applications_and_soft_delete_users",
+        checksum_inputs: V4_CHECKSUM_INPUTS,
+        apply: apply_applications_and_soft_delete_users,
+    },
+    Migration {
+        version: 5,
+        name: "expand_user_profile_bio",
+        checksum_inputs: V5_CHECKSUM_INPUTS,
+        apply: apply_expand_user_profile_bio,
+    },
 ];
 
 #[cfg(test)]
@@ -306,7 +399,7 @@ mod tests {
 
     #[test]
     fn registry_starts_at_v0_with_valid_checksum_and_metadata() {
-        assert_eq!(MIGRATIONS.len(), 4);
+        assert_eq!(MIGRATIONS.len(), 6);
         assert_eq!(MIGRATIONS[0].version, 0);
         assert_eq!(MIGRATIONS[0].name, "initial_schema");
         assert_eq!(MIGRATIONS[1].version, 1);
@@ -318,12 +411,29 @@ mod tests {
         );
         assert_eq!(MIGRATIONS[3].version, 3);
         assert_eq!(MIGRATIONS[3].name, "message_attachments");
+        assert_eq!(MIGRATIONS[4].version, 4);
+        assert_eq!(MIGRATIONS[4].name, "applications_and_soft_delete_users");
+        assert_eq!(MIGRATIONS[5].version, 5);
+        assert_eq!(MIGRATIONS[5].name, "expand_user_profile_bio");
         let plan = validate_and_plan(MIGRATIONS, &BTreeMap::new()).unwrap();
-        assert_eq!(plan.len(), 4);
+        assert_eq!(plan.len(), 6);
         for (idx, m) in plan.iter().enumerate() {
             assert_eq!(m.version, idx as u32);
             assert_eq!(m.checksum().len(), 64);
         }
+    }
+
+    #[test]
+    fn v4_applications_ddl_matches_users_pk_collation() {
+        let ddl = build_v4_applications_table_ddl(("utf8mb4", "utf8mb4_0900_ai_ci")).unwrap();
+        assert!(ddl.contains(
+            "owner_id VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL"
+        ));
+        assert!(ddl.contains(
+            "bot_user_id VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci DEFAULT NULL"
+        ));
+        assert!(ddl.contains("COLLATE=utf8mb4_0900_ai_ci"));
+        assert!(build_v4_applications_table_ddl(("utf8mb4", "bad;coll")).is_err());
     }
 
     #[test]

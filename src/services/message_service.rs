@@ -51,6 +51,7 @@ struct MessageMentionUserRow {
     avatar: Option<String>,
     avatar_color: Option<u32>,
     bot: bool,
+    deleted: bool,
     public_flags: u32,
     premium_flags: u32,
 }
@@ -228,7 +229,7 @@ pub async fn hydrate_messages(
             r#"
             SELECT
                 mm.message_id, u.id, u.username, u.discriminator, u.global_name,
-                u.avatar, u.avatar_color, u.bot, u.public_flags, u.premium_flags
+                u.avatar, u.avatar_color, u.bot, u.deleted, u.public_flags, u.premium_flags
             FROM message_mentions mm
             INNER JOIN users u ON u.id = mm.user_id
             WHERE mm.message_id IN (
@@ -246,7 +247,9 @@ pub async fn hydrate_messages(
             .fetch_all(&state.db)
             .await?;
         for r in m_rows {
-            mentions_by_msg.entry(r.message_id).or_default().push(
+            let user = if r.deleted {
+                PartialUser::deleted(r.id)
+            } else {
                 PartialUser {
                     id: r.id,
                     username: r.username,
@@ -257,8 +260,9 @@ pub async fn hydrate_messages(
                     bot: r.bot,
                     flags: r.public_flags,
                 }
-                .with_visible_avatar(&settings, r.premium_flags),
-            );
+                .with_visible_avatar(&settings, r.premium_flags)
+            };
+            mentions_by_msg.entry(r.message_id).or_default().push(user);
         }
         for users in mentions_by_msg.values_mut() {
             users.sort_unstable_by_key(|u| u.id.parse::<u64>().unwrap_or(0));

@@ -43,6 +43,7 @@ pub struct DashboardStats {
     pub human_users: i64,
     pub bot_users: i64,
     pub staff_users: i64,
+    pub deleted_users: i64,
     pub guilds: i64,
     pub discoverable_guilds: i64,
     pub channels: i64,
@@ -61,6 +62,7 @@ struct DashboardCountsRow {
     human_users: i64,
     bot_users: i64,
     staff_users: i64,
+    deleted_users: i64,
     guilds: i64,
     discoverable_guilds: i64,
     channels: i64,
@@ -83,15 +85,16 @@ pub async fn fetch_dashboard_stats(
     let counts = sqlx::query_as::<_, DashboardCountsRow>(
         r#"
         SELECT
-            (SELECT COUNT(*) FROM users WHERE bot = FALSE) AS human_users,
-            (SELECT COUNT(*) FROM users WHERE bot = TRUE) AS bot_users,
-            (SELECT COUNT(*) FROM users WHERE bot = FALSE AND (public_flags & 1) != 0) AS staff_users,
+            (SELECT COUNT(*) FROM users WHERE bot = FALSE AND deleted = FALSE) AS human_users,
+            (SELECT COUNT(*) FROM users WHERE bot = TRUE AND deleted = FALSE) AS bot_users,
+            (SELECT COUNT(*) FROM users WHERE bot = FALSE AND deleted = FALSE AND (public_flags & 1) != 0) AS staff_users,
+            (SELECT COUNT(*) FROM users WHERE deleted = TRUE) AS deleted_users,
             (SELECT COUNT(*) FROM guilds) AS guilds,
             (SELECT COUNT(*) FROM guilds WHERE discoverable = TRUE) AS discoverable_guilds,
             (SELECT COUNT(*) FROM channels) AS channels,
             (SELECT COUNT(*) FROM messages) AS messages,
-            (SELECT COUNT(*) FROM user_sessions WHERE COALESCE(last_used_at, created_at) >= ?) AS active_sessions,
-            (SELECT COUNT(*) FROM user_sessions WHERE COALESCE(last_used_at, created_at) < ?) AS expired_sessions,
+            (SELECT COUNT(*) FROM user_sessions us INNER JOIN users u ON u.id = us.user_id WHERE u.deleted = FALSE AND (u.bot = TRUE OR COALESCE(us.last_used_at, us.created_at) >= ?)) AS active_sessions,
+            (SELECT COUNT(*) FROM user_sessions us INNER JOIN users u ON u.id = us.user_id WHERE u.bot = FALSE AND COALESCE(us.last_used_at, us.created_at) < ?) AS expired_sessions,
             (SELECT COUNT(*) FROM discovery_applications WHERE status = 'pending') AS pending_discovery_apps
         "#,
     )
@@ -101,7 +104,7 @@ pub async fn fetch_dashboard_stats(
     .await?;
 
     let recent_users = sqlx::query_as::<_, RecentUserSummary>(
-        "SELECT id, username, bot, public_flags, created_at FROM users ORDER BY created_at DESC LIMIT 5",
+        "SELECT id, username, bot, public_flags, created_at FROM users WHERE deleted = FALSE ORDER BY created_at DESC LIMIT 5",
     )
     .fetch_all(db)
     .await?;
@@ -125,6 +128,7 @@ pub async fn fetch_dashboard_stats(
         human_users: counts.human_users,
         bot_users: counts.bot_users,
         staff_users: counts.staff_users,
+        deleted_users: counts.deleted_users,
         guilds: counts.guilds,
         discoverable_guilds: counts.discoverable_guilds,
         channels: counts.channels,
@@ -140,18 +144,25 @@ pub async fn fetch_dashboard_stats(
 }
 
 pub async fn has_human_accounts(db: &MySqlPool) -> Result<bool, AppError> {
-    let exists: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM users WHERE bot = FALSE LIMIT 1")
-        .fetch_optional(db)
-        .await?;
+    let exists: Option<(i32,)> =
+        sqlx::query_as("SELECT 1 FROM users WHERE bot = FALSE AND deleted = FALSE LIMIT 1")
+            .fetch_optional(db)
+            .await?;
     Ok(exists.is_some())
 }
 
 pub async fn cleanup_expired_sessions(db: &MySqlPool) -> Result<u64, AppError> {
     let cutoff = (Utc::now().timestamp_millis().max(0) as u64).saturating_sub(SESSION_TTL_MS);
-    let res = sqlx::query("DELETE FROM user_sessions WHERE COALESCE(last_used_at, created_at) < ?")
-        .bind(cutoff)
-        .execute(db)
-        .await?;
+    let res = sqlx::query(
+        r#"
+        DELETE us FROM user_sessions us
+        INNER JOIN users u ON u.id = us.user_id
+        WHERE u.bot = FALSE AND COALESCE(us.last_used_at, us.created_at) < ?
+        "#,
+    )
+    .bind(cutoff)
+    .execute(db)
+    .await?;
     Ok(res.rows_affected())
 }
 

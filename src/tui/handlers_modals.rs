@@ -1,9 +1,11 @@
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::services::admin::{self, live_sync::AdminSyncEvent, system::format_bytes};
+use crate::services::startup_service::{self, ScopeChoice};
 use crate::services::{storage_service, updater_service};
 use crate::tui::app::{App, AppEvent};
 use crate::tui::modals::{ConfirmAction, InputPurpose, ModalState, TextInputModal};
+use crate::tui::theme;
 
 impl App {
     pub async fn handle_modal_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
@@ -93,6 +95,222 @@ impl App {
                     self.modal = Some(ModalState::GuildFeatures(gf_modal));
                 }
             },
+            Some(ModalState::MemberRoles(mut roles_modal)) => match code {
+                KeyCode::Esc => self.set_ok("Member roles edit cancelled."),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    roles_modal.move_up();
+                    self.modal = Some(ModalState::MemberRoles(roles_modal));
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    roles_modal.move_down();
+                    self.modal = Some(ModalState::MemberRoles(roles_modal));
+                }
+                KeyCode::Char(' ') => {
+                    roles_modal.toggle_selected();
+                    self.modal = Some(ModalState::MemberRoles(roles_modal));
+                }
+                KeyCode::Enter => {
+                    let selected_ids = roles_modal.selected_role_ids();
+                    match admin::guilds::update_member_roles(
+                        &self.db,
+                        &roles_modal.guild_id,
+                        &roles_modal.user_id,
+                        &selected_ids,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            self.live_sync.notify(AdminSyncEvent::GuildMemberUpdated {
+                                guild_id: roles_modal.guild_id,
+                                user_id: roles_modal.user_id,
+                            });
+                            self.reload_guilds_and_discovery().await;
+                            self.set_ok(format!("Updated roles for '{}'.", roles_modal.username));
+                        }
+                        Err(err) => {
+                            let msg = format!("Failed to update roles: {err}");
+                            self.set_err(&msg);
+                            roles_modal.error = Some(msg);
+                            self.modal = Some(ModalState::MemberRoles(roles_modal));
+                        }
+                    }
+                }
+                _ => {
+                    self.modal = Some(ModalState::MemberRoles(roles_modal));
+                }
+            },
+            Some(ModalState::AddGuildMember(mut add_modal)) => match code {
+                KeyCode::Esc => self.set_ok("Add member cancelled."),
+                KeyCode::Up | KeyCode::BackTab => {
+                    add_modal.move_up();
+                    self.modal = Some(ModalState::AddGuildMember(add_modal));
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    add_modal.move_down();
+                    self.modal = Some(ModalState::AddGuildMember(add_modal));
+                }
+                KeyCode::Char(' ') if !add_modal.is_text_field() => {
+                    add_modal.toggle_current();
+                    self.modal = Some(ModalState::AddGuildMember(add_modal));
+                }
+                KeyCode::Backspace if add_modal.is_text_field() => {
+                    add_modal.backspace();
+                    self.modal = Some(ModalState::AddGuildMember(add_modal));
+                }
+                KeyCode::Char('u')
+                    if add_modal.is_text_field() && modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    add_modal.clear_field();
+                    self.modal = Some(ModalState::AddGuildMember(add_modal));
+                }
+                KeyCode::Char(ch)
+                    if add_modal.is_text_field()
+                        && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    add_modal.insert_char(ch);
+                    self.modal = Some(ModalState::AddGuildMember(add_modal));
+                }
+                KeyCode::Enter => {
+                    let perms = match add_modal.parse_bot_role_perms() {
+                        Ok(p) => p,
+                        Err(msg) => {
+                            self.set_err(&msg);
+                            add_modal.error = Some(msg);
+                            self.modal = Some(ModalState::AddGuildMember(add_modal));
+                            return;
+                        }
+                    };
+                    match admin::guilds::add_member_or_bot(
+                        &self.db,
+                        &self.store,
+                        &add_modal.guild_id,
+                        &add_modal.target,
+                        perms,
+                    )
+                    .await
+                    {
+                        Ok(added) => {
+                            if added.created_role_id.is_some() {
+                                self.live_sync.notify(AdminSyncEvent::GuildRolesUpdated {
+                                    guild_id: add_modal.guild_id.clone(),
+                                });
+                            }
+                            self.live_sync.notify(AdminSyncEvent::GuildMemberAdded {
+                                guild_id: add_modal.guild_id,
+                                user_id: added.user_id,
+                            });
+                            self.reload_guilds_and_discovery().await;
+                            self.reload_users().await;
+                            self.spawn_stats_refresh();
+                            let kind = if added.is_bot { "bot" } else { "user" };
+                            self.set_ok(format!(
+                                "Added {kind} '{}' to '{}'.",
+                                added.username, add_modal.guild_name
+                            ));
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            self.set_err(&msg);
+                            add_modal.error = Some(msg);
+                            self.modal = Some(ModalState::AddGuildMember(add_modal));
+                        }
+                    }
+                }
+                _ => {
+                    self.modal = Some(ModalState::AddGuildMember(add_modal));
+                }
+            },
+            Some(ModalState::CreateInvite(mut inv_modal)) => match code {
+                KeyCode::Esc => self.set_ok("Invite creation cancelled."),
+                KeyCode::Up | KeyCode::BackTab => {
+                    inv_modal.move_up();
+                    self.modal = Some(ModalState::CreateInvite(inv_modal));
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    inv_modal.move_down();
+                    self.modal = Some(ModalState::CreateInvite(inv_modal));
+                }
+                KeyCode::Backspace => {
+                    inv_modal.backspace();
+                    self.modal = Some(ModalState::CreateInvite(inv_modal));
+                }
+                KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
+                    inv_modal.clear_field();
+                    self.modal = Some(ModalState::CreateInvite(inv_modal));
+                }
+                KeyCode::Char(ch)
+                    if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    inv_modal.insert_char(ch);
+                    self.modal = Some(ModalState::CreateInvite(inv_modal));
+                }
+                KeyCode::Enter => {
+                    let max_uses = match inv_modal.parse_max_uses() {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            self.set_err(&msg);
+                            inv_modal.error = Some(msg);
+                            self.modal = Some(ModalState::CreateInvite(inv_modal));
+                            return;
+                        }
+                    };
+                    let max_age = match inv_modal.parse_max_age_secs() {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            self.set_err(&msg);
+                            inv_modal.error = Some(msg);
+                            self.modal = Some(ModalState::CreateInvite(inv_modal));
+                            return;
+                        }
+                    };
+                    let ch_opt = (!inv_modal.channel.trim().is_empty())
+                        .then_some(inv_modal.channel.as_str());
+                    match admin::guilds::create_invite(
+                        &self.db,
+                        &inv_modal.guild_id,
+                        ch_opt,
+                        max_uses,
+                        max_age,
+                    )
+                    .await
+                    {
+                        Ok(created) => {
+                            self.reload_guilds_and_discovery().await;
+                            self.set_ok(format!(
+                                "Created invite '{}' for #{}.",
+                                created.code, created.channel_name
+                            ));
+                            let uses_label = if created.max_uses == 0 {
+                                "0/∞".to_string()
+                            } else {
+                                format!("0/{}", created.max_uses)
+                            };
+                            let exp_label = created
+                                .expires_at
+                                .map(theme::short_iso)
+                                .unwrap_or_else(|| "never".to_string());
+                            self.modal = Some(ModalState::Notice {
+                                title: format!("Invite Created: {}", created.code),
+                                lines: vec![
+                                    format!("Code    : {}", created.code),
+                                    format!("Channel : #{}", created.channel_name),
+                                    format!("Uses    : {uses_label}"),
+                                    format!("Expires : {exp_label}"),
+                                ],
+                            });
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            self.set_err(&msg);
+                            inv_modal.error = Some(msg);
+                            self.modal = Some(ModalState::CreateInvite(inv_modal));
+                        }
+                    }
+                }
+                _ => {
+                    self.modal = Some(ModalState::CreateInvite(inv_modal));
+                }
+            },
             Some(ModalState::Notice { title, lines }) => {
                 if !matches!(code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' ')) {
                     self.modal = Some(ModalState::Notice { title, lines });
@@ -177,45 +395,89 @@ impl App {
                     self.modal = Some(ModalState::CreateUser(create_modal));
                 }
                 KeyCode::Enter => {
-                    let email_opt = (!create_modal.email.trim().is_empty())
-                        .then_some(create_modal.email.as_str());
-                    let pw_opt = (!create_modal.password.trim().is_empty())
-                        .then_some(create_modal.password.as_str());
-                    match admin::users::create_user(
-                        &self.db,
-                        &self.store,
-                        &create_modal.username,
-                        email_opt,
-                        pw_opt,
-                        create_modal.is_bot,
-                        create_modal.is_staff,
-                    )
-                    .await
-                    {
-                        Ok((username, plain_pw)) => {
-                            self.users_page = 0;
-                            self.users_idx = 0;
-                            self.reload_users().await;
-                            self.spawn_stats_refresh();
-                            self.set_ok(format!("Created user '{username}'."));
-                            if let Some(pw) = plain_pw {
+                    if create_modal.is_bot {
+                        let owner_opt = (!create_modal.owner.trim().is_empty())
+                            .then_some(create_modal.owner.as_str());
+                        match admin::users::create_bot_application(
+                            &self.db,
+                            &self.config.auth_secret,
+                            &create_modal.username,
+                            owner_opt,
+                        )
+                        .await
+                        {
+                            Ok((tag, token, owner_name)) => {
+                                self.users_page = 0;
+                                self.users_idx = 0;
+                                self.reload_users().await;
+                                self.spawn_stats_refresh();
+                                self.set_ok(format!("Created bot '{tag}'."));
+                                let owner_line = owner_name
+                                    .map(|o| format!("Owner     : {o}"))
+                                    .unwrap_or_else(|| {
+                                        "Owner     : (standalone — no human account yet)"
+                                            .to_string()
+                                    });
                                 self.modal = Some(ModalState::Notice {
-                                    title: format!("User Created: {username}"),
+                                    title: format!("Bot Created: {tag}"),
                                     lines: vec![
-                                        format!("Username : {username}"),
-                                        format!("Password : {pw}"),
+                                        format!("Bot       : {tag}"),
+                                        owner_line,
+                                        format!("Bot Token : {token}"),
                                         String::new(),
-                                        "Save this password now — it will not be shown again."
+                                        "Save this bot token now — it will not be shown again."
                                             .to_string(),
                                     ],
                                 });
                             }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                self.set_err(&msg);
+                                create_modal.error = Some(msg);
+                                self.modal = Some(ModalState::CreateUser(create_modal));
+                            }
                         }
-                        Err(err) => {
-                            let msg = err.to_string();
-                            self.set_err(&msg);
-                            create_modal.error = Some(msg);
-                            self.modal = Some(ModalState::CreateUser(create_modal));
+                    } else {
+                        let email_opt = (!create_modal.email.trim().is_empty())
+                            .then_some(create_modal.email.as_str());
+                        let pw_opt = (!create_modal.password.trim().is_empty())
+                            .then_some(create_modal.password.as_str());
+                        match admin::users::create_user(
+                            &self.db,
+                            &self.store,
+                            &create_modal.username,
+                            email_opt,
+                            pw_opt,
+                            false,
+                            create_modal.is_staff,
+                        )
+                        .await
+                        {
+                            Ok((username, plain_pw)) => {
+                                self.users_page = 0;
+                                self.users_idx = 0;
+                                self.reload_users().await;
+                                self.spawn_stats_refresh();
+                                self.set_ok(format!("Created user '{username}'."));
+                                if let Some(pw) = plain_pw {
+                                    self.modal = Some(ModalState::Notice {
+                                        title: format!("User Created: {username}"),
+                                        lines: vec![
+                                            format!("Username : {username}"),
+                                            format!("Password : {pw}"),
+                                            String::new(),
+                                            "Save this password now — it will not be shown again."
+                                                .to_string(),
+                                        ],
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                self.set_err(&msg);
+                                create_modal.error = Some(msg);
+                                self.modal = Some(ModalState::CreateUser(create_modal));
+                            }
                         }
                     }
                 }
@@ -230,7 +492,7 @@ impl App {
                     self.modal = Some(ModalState::Help { scroll });
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    scroll = scroll.saturating_add(1).min(20);
+                    scroll = scroll.saturating_add(1).min(25);
                     self.modal = Some(ModalState::Help { scroll });
                 }
                 KeyCode::PageUp => {
@@ -238,7 +500,7 @@ impl App {
                     self.modal = Some(ModalState::Help { scroll });
                 }
                 KeyCode::PageDown => {
-                    scroll = scroll.saturating_add(5).min(20);
+                    scroll = scroll.saturating_add(5).min(25);
                     self.modal = Some(ModalState::Help { scroll });
                 }
                 _ => {
@@ -407,8 +669,15 @@ impl App {
             .await
             {
                 Ok(()) => {
-                    self.live_sync
-                        .notify(AdminSyncEvent::GuildMemberRemoved { guild_id, user_id });
+                    self.live_sync.notify(AdminSyncEvent::GuildMemberRemoved {
+                        guild_id: guild_id.clone(),
+                        user_id: user_id.clone(),
+                    });
+                    self.live_sync.notify(AdminSyncEvent::GuildBanUpdated {
+                        guild_id,
+                        user_id,
+                        banned: true,
+                    });
                     self.live_sync.notify(AdminSyncEvent::RefreshStorageStats);
                     self.reload_guilds_and_discovery().await;
                     self.spawn_storage_report_load();
@@ -416,6 +685,122 @@ impl App {
                 }
                 Err(err) => self.set_err(format!("Ban failed: {err}")),
             },
+            InputPurpose::BanUserById {
+                guild_id,
+                guild_name,
+            } => {
+                let Some((raw_uid, raw_reason)) = opt.map(|s| {
+                    s.split_once(char::is_whitespace)
+                        .map_or((s, None), |(u, r)| (u.trim(), Some(r.trim())))
+                }) else {
+                    let msg = "User ID is required.".to_string();
+                    self.set_err(&msg);
+                    modal.error = Some(msg);
+                    self.modal = Some(ModalState::Input(modal));
+                    return;
+                };
+                match admin::guilds::ban_member(
+                    &self.db,
+                    &self.config.media_dir,
+                    &guild_id,
+                    raw_uid,
+                    raw_reason,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        let uid = raw_uid.to_string();
+                        self.live_sync.notify(AdminSyncEvent::GuildMemberRemoved {
+                            guild_id: guild_id.clone(),
+                            user_id: uid.clone(),
+                        });
+                        self.live_sync.notify(AdminSyncEvent::GuildBanUpdated {
+                            guild_id,
+                            user_id: uid,
+                            banned: true,
+                        });
+                        self.live_sync.notify(AdminSyncEvent::RefreshStorageStats);
+                        self.reload_guilds_and_discovery().await;
+                        self.spawn_storage_report_load();
+                        self.set_ok(format!("Banned user '{raw_uid}' from '{guild_name}'."));
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.set_err(&msg);
+                        modal.error = Some(msg);
+                        self.modal = Some(ModalState::Input(modal));
+                    }
+                }
+            }
+            InputPurpose::EditMemberNick {
+                guild_id,
+                user_id,
+                username,
+            } => {
+                match admin::guilds::update_member_nick(&self.db, &guild_id, &user_id, opt).await {
+                    Ok(next_nick) => {
+                        self.live_sync
+                            .notify(AdminSyncEvent::GuildMemberUpdated { guild_id, user_id });
+                        self.reload_guilds_and_discovery().await;
+                        match next_nick {
+                            Some(n) => {
+                                self.set_ok(format!("Set nickname for '{username}' to '{n}'."))
+                            }
+                            None => self.set_ok(format!("Cleared nickname for '{username}'.")),
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.set_err(&msg);
+                        modal.error = Some(msg);
+                        self.modal = Some(ModalState::Input(modal));
+                    }
+                }
+            }
+            InputPurpose::SetMemberTimeout {
+                guild_id,
+                user_id,
+                username,
+            } => {
+                let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                let until_ms = match admin::guilds::parse_timeout_duration_input(&trimmed, now_ms) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.set_err(&msg);
+                        modal.error = Some(msg);
+                        self.modal = Some(ModalState::Input(modal));
+                        return;
+                    }
+                };
+                match admin::guilds::update_member_timeout(
+                    &self.db, &guild_id, &user_id, until_ms, None,
+                )
+                .await
+                {
+                    Ok(Some(ts)) => {
+                        self.live_sync
+                            .notify(AdminSyncEvent::GuildMemberUpdated { guild_id, user_id });
+                        self.reload_guilds_and_discovery().await;
+                        self.set_ok(format!(
+                            "Timed out '{username}' until {}.",
+                            theme::short_iso(ts)
+                        ));
+                    }
+                    Ok(None) => {
+                        self.live_sync
+                            .notify(AdminSyncEvent::GuildMemberUpdated { guild_id, user_id });
+                        self.reload_guilds_and_discovery().await;
+                        self.set_ok(format!("Cleared timeout for '{username}'."));
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.set_err(&msg);
+                        modal.error = Some(msg);
+                        self.modal = Some(ModalState::Input(modal));
+                    }
+                }
+            }
             InputPurpose::PurgeOldAttachments => {
                 let Some(days) = opt
                     .and_then(|s| s.parse::<u64>().ok())
@@ -492,16 +877,56 @@ impl App {
             }
             ConfirmAction::DeleteUser { user_id, username } => {
                 match admin::users::delete_user(&self.db, &self.config.media_dir, &user_id).await {
-                    Ok(()) => {
-                        self.live_sync
-                            .notify(AdminSyncEvent::CloseUserSessions { user_id });
-                        self.live_sync.notify(AdminSyncEvent::RefreshStorageStats);
+                    Ok(deleted_targets) => {
+                        self.notify_deleted_user_targets(deleted_targets);
                         self.reload_users().await;
+                        self.reload_guilds_and_discovery().await;
                         self.spawn_stats_refresh();
                         self.spawn_storage_report_load();
                         self.set_ok(format!("Deleted user '{username}'."));
                     }
                     Err(err) => self.set_err(format!("{err}")),
+                }
+            }
+            ConfirmAction::ResetBotToken { user_id, username } => {
+                match admin::users::reset_bot_token(&self.db, &self.config.auth_secret, &user_id)
+                    .await
+                {
+                    Ok(token) => {
+                        self.live_sync.notify(AdminSyncEvent::CloseUserSessions {
+                            user_id: user_id.clone(),
+                        });
+                        self.reload_users().await;
+                        self.spawn_stats_refresh();
+                        self.set_ok(format!(
+                            "Bot token reset for '{username}' (Gateway disconnected)."
+                        ));
+                        self.modal = Some(ModalState::Notice {
+                            title: format!("Bot Token Reset: {username}"),
+                            lines: vec![
+                                format!("Bot Token : {token}"),
+                                String::new(),
+                                "Active Gateway sessions for this bot were closed.".to_string(),
+                                "Save this token now — it will not be shown again.".to_string(),
+                            ],
+                        });
+                    }
+                    Err(err) => self.set_err(format!("Token reset failed: {err}")),
+                }
+            }
+            ConfirmAction::DeleteApplication { app_id, app_name } => {
+                match admin::users::delete_application(&self.db, &self.config.media_dir, &app_id)
+                    .await
+                {
+                    Ok(deleted_targets) => {
+                        self.notify_deleted_user_targets(deleted_targets);
+                        self.reload_users().await;
+                        self.reload_guilds_and_discovery().await;
+                        self.spawn_stats_refresh();
+                        self.spawn_storage_report_load();
+                        self.set_ok(format!("Deleted application '{app_name}'."));
+                    }
+                    Err(err) => self.set_err(format!("Delete application failed: {err}")),
                 }
             }
             ConfirmAction::DeleteGuild { guild_id, name } => {
@@ -565,6 +990,11 @@ impl App {
                 username,
             } => match admin::guilds::unban_user(&self.db, &guild_id, &user_id).await {
                 Ok(true) => {
+                    self.live_sync.notify(AdminSyncEvent::GuildBanUpdated {
+                        guild_id,
+                        user_id,
+                        banned: false,
+                    });
                     self.reload_guilds_and_discovery().await;
                     self.set_ok(format!("Unbanned '{username}'."));
                 }
@@ -746,10 +1176,68 @@ impl App {
                     let _ = tx.send(AppEvent::UpdateApplied { tag_name, result });
                 });
             }
+            ConfirmAction::InstallService => {
+                if self.service_in_flight {
+                    self.set_err("A service command is already running.");
+                    return;
+                }
+                self.service_in_flight = true;
+                self.set_ok("Installing OS startup service...");
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(|| {
+                        startup_service::install_startup(ScopeChoice::Auto, None, false)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Service install worker failed: {e}")));
+                    let _ = tx.send(AppEvent::ServiceSetupFinished {
+                        installed: true,
+                        result,
+                    });
+                });
+            }
+            ConfirmAction::UninstallService => {
+                if self.service_in_flight {
+                    self.set_err("A service command is already running.");
+                    return;
+                }
+                self.service_in_flight = true;
+                self.set_ok("Uninstalling OS startup service...");
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(|| {
+                        startup_service::uninstall_startup(ScopeChoice::Auto)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Service uninstall worker failed: {e}")));
+                    let _ = tx.send(AppEvent::ServiceSetupFinished {
+                        installed: false,
+                        result,
+                    });
+                });
+            }
             ConfirmAction::ControlService { action } => {
                 self.set_ok(format!("Executing service {}...", action.verb()));
                 self.spawn_service_action(action);
             }
         }
+    }
+
+    fn notify_deleted_user_targets(
+        &self,
+        deleted_targets: Vec<crate::services::member_service::DeletedUserTarget>,
+    ) {
+        for target in deleted_targets {
+            for (guild_id, _) in target.guild_removals {
+                self.live_sync.notify(AdminSyncEvent::GuildMemberRemoved {
+                    guild_id,
+                    user_id: target.user_id.clone(),
+                });
+            }
+            self.live_sync.notify(AdminSyncEvent::CloseUserSessions {
+                user_id: target.user_id,
+            });
+        }
+        self.live_sync.notify(AdminSyncEvent::RefreshStorageStats);
     }
 }

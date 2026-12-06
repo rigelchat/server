@@ -1416,4 +1416,11 @@ mod tests {
             .is_ok()
         );
     }
+
+    #[test]
+    fn default_guild_list_limit_includes_permissions() {
+        const {
+            assert!(GUILD_LIST_PERMISSION_LIMIT >= MAX_GUILDS_PAGE_LIMIT);
+        }
+    }
 }

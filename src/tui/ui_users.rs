@@ -177,10 +177,19 @@ fn render_user_detail(frame: &mut Frame, area: Rect, app: &mut App) {
         .as_ref()
         .map_or(user.guild_count as usize, |s| s.guilds.len());
 
+    let app_cnt = snap.as_ref().map_or(0, |s| {
+        if !s.owned_applications.is_empty() {
+            s.owned_applications.len()
+        } else {
+            usize::from(s.bot_application.is_some())
+        }
+    });
+
     let tabs = [
         (UserDetailTab::Profile, "Profile".to_string()),
         (UserDetailTab::Sessions, format!("Sessions ({sess_cnt})")),
         (UserDetailTab::Guilds, format!("Guilds ({guild_cnt})")),
+        (UserDetailTab::Apps, format!("Apps ({app_cnt})")),
     ];
 
     let mut sub_spans: Vec<Span<'static>> = Vec::new();
@@ -225,6 +234,7 @@ fn render_user_detail(frame: &mut Frame, area: Rect, app: &mut App) {
             render_user_sessions_subtab(frame, layout[1], app, snap.as_ref())
         }
         UserDetailTab::Guilds => render_user_guilds_subtab(frame, layout[1], app, snap.as_ref()),
+        UserDetailTab::Apps => render_user_apps_subtab(frame, layout[1], app, &user, snap.as_ref()),
     }
 }
 
@@ -333,6 +343,32 @@ fn render_user_profile_subtab(
                     ),
                     Style::default().fg(theme::WARN),
                 )));
+            }
+            if user.bot {
+                if let Some(ref bot_app) = s.bot_application {
+                    lines.push(Line::from(""));
+                    lines.push(theme::kv_line(
+                        "Application",
+                        11,
+                        Span::raw(format!(
+                            "{} ({}) · owner: {} · public: {}",
+                            bot_app.name,
+                            bot_app.id,
+                            bot_app.owner_username,
+                            if bot_app.bot_public { "yes" } else { "no" }
+                        )),
+                    ));
+                }
+            } else if !s.owned_applications.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(theme::kv_line(
+                    "Apps",
+                    11,
+                    Span::raw(format!(
+                        "{} application(s) — see Apps sub-tab.",
+                        s.owned_applications.len()
+                    )),
+                ));
             }
         }
         None => {
@@ -501,4 +537,107 @@ fn render_user_guilds_subtab(
     .row_highlight_style(theme::table_highlight_style(focused));
 
     frame.render_stateful_widget(table, area, &mut app.users_detail_state);
+}
+
+fn render_user_apps_subtab(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    user: &crate::services::admin::users::AdminUserItem,
+    snap: Option<&crate::services::admin::users::UserSnapshot>,
+) {
+    let Some(s) = snap else {
+        app.hit_map.users_detail_rows = TableHitArea::default();
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "Loading applications...",
+                Style::default().fg(theme::TEXT_DIM),
+            )),
+            area,
+        );
+        return;
+    };
+
+    let apps: Vec<&crate::services::admin::users::AdminApplicationPreview> = if user.bot {
+        s.bot_application.iter().collect()
+    } else {
+        s.owned_applications.iter().collect()
+    };
+
+    if apps.is_empty() {
+        app.hit_map.users_detail_rows = TableHitArea::default();
+        let empty_msg = if user.bot {
+            "Standalone bot account (no linked OAuth2 application)."
+        } else {
+            "This user does not own any applications."
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                empty_msg,
+                Style::default().fg(theme::TEXT_DIM),
+            )),
+            area,
+        );
+        return;
+    }
+
+    let focused = app.users_focus == UsersFocus::Detail;
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    app.hit_map.users_detail_rows = TableHitArea { outer: area, body };
+
+    let rows: Vec<Row> = apps
+        .iter()
+        .map(|a| {
+            let related = if user.bot {
+                a.owner_username.clone()
+            } else if let (Some(bname), Some(bdisc)) = (&a.bot_username, &a.bot_discriminator) {
+                format!("{bname}#{bdisc}")
+            } else {
+                "(no bot)".to_string()
+            };
+            let public_cell = if a.bot_public {
+                Cell::from("yes").style(Style::default().fg(theme::OK))
+            } else {
+                Cell::from("private").style(Style::default().fg(theme::WARN))
+            };
+            Row::new([
+                Cell::from(a.name.clone()),
+                Cell::from(related),
+                public_cell,
+                Cell::from(a.guild_count.to_string()),
+                Cell::from(theme::short_iso(a.created_at)),
+            ])
+        })
+        .collect();
+
+    let selected = focused.then(|| app.user_detail_idx.min(apps.len() - 1));
+    app.users_detail_state.select(selected);
+
+    let related_col = if user.bot { "Owner" } else { "Bot Account" };
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Percentage(28),
+            Constraint::Percentage(28),
+            Constraint::Length(9),
+            Constraint::Length(8),
+            Constraint::Min(15),
+        ],
+    )
+    .header(
+        Row::new(["Application", related_col, "Public", "Guilds", "Created"])
+            .style(theme::table_header_style()),
+    )
+    .highlight_symbol(theme::HIGHLIGHT_SYMBOL)
+    .row_highlight_style(theme::table_highlight_style(focused));
+
+    frame.render_stateful_widget(table, area, &mut app.users_detail_state);
+    if apps.len() > body.height as usize {
+        theme::render_scrollbar(frame, area, apps.len(), selected.unwrap_or(0));
+    }
 }

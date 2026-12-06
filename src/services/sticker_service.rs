@@ -208,7 +208,7 @@ pub async fn list_guild_stickers(
         SELECT
             gs.id, gs.guild_id, gs.name, gs.description, gs.tags_json, gs.animated, gs.creator_id,
             u.username, u.discriminator, u.global_name, u.avatar, u.avatar_color,
-            u.bot, u.public_flags, u.premium_flags
+            u.bot, u.deleted AS creator_deleted, u.public_flags, u.premium_flags
         FROM guild_stickers gs
         LEFT JOIN users u ON u.id = gs.creator_id
         WHERE gs.guild_id = ?

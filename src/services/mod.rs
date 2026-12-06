@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod application_service;
 pub mod attachment_service;
 pub mod audit_log_service;
 pub mod auth_service;
