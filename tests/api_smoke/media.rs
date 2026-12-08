@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use reqwest::StatusCode;
+use rigel_server::services::entitlement_service::{BADGE_ASSET_PREMIUM, BADGE_ASSET_STAFF};
 use rigel_server::services::media_service::{
     self, MediaStorageTarget, MediaUploadKind, decode_and_validate_upload,
 };
@@ -207,7 +208,7 @@ async fn well_known_exposes_targeted_and_global_premium_limits_and_badges() {
     assert_eq!(min_defaults["max_guild_stickers_more"], 0);
 
     // 3. Built-in static badge icons are served from /static/badges/
-    for badge_name in ["staff", "premium"] {
+    for badge_name in [BADGE_ASSET_STAFF, BADGE_ASSET_PREMIUM] {
         let badge_res = client
             .get(format!("{base}/static/badges/{badge_name}.webp"))
             .send()
