@@ -365,7 +365,20 @@ pub fn ensure_media_dirs(media_dir: &str) -> std::io::Result<()> {
     ] {
         std::fs::create_dir_all(root.join(sub))?;
     }
-    cleanup_stale_tmp_dir(&root.join("tmp"));
+    let tmp_dir = root.join("tmp");
+    verify_dir_writable(&tmp_dir)?;
+    cleanup_stale_tmp_dir(&tmp_dir);
+    Ok(())
+}
+
+fn verify_dir_writable(dir: &Path) -> std::io::Result<()> {
+    let probe = dir.join(format!(".write-probe-{}", uuid::Uuid::new_v4().simple()));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    drop(file);
+    let _ = std::fs::remove_file(&probe);
     Ok(())
 }
 
@@ -1862,6 +1875,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("rigel_new_media_{}", uuid::Uuid::new_v4()));
         let media_dir = tmp.to_string_lossy().into_owned();
         ensure_media_dirs(&media_dir).unwrap();
+        assert_eq!(std::fs::read_dir(tmp.join("tmp")).unwrap().count(), 0);
 
         let p_sticker = storage_path(
             &media_dir,

@@ -84,12 +84,13 @@ openssl rand -base64 32
 | `TRUSTED_PROXIES` | No | *(empty)* | Comma-separated reverse proxy IPs or CIDRs (e.g. `127.0.0.1,::1` or `172.16.0.0/12`). Forwarded headers are ignored unless the direct peer matches this list. |
 | `RUST_LOG` | No | `info` | Log level filter (`error`, `warn`, `info`, `debug`, `trace`). |
 
-### Database
+### Database & Storage
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `DATABASE_URL` | **Yes** | — | MySQL connection string (`mysql://user:password@host:3306/rigel`). |
 | `DB_MAX_CONNECTIONS` | No | `32` | Maximum number of pooled MySQL connections. |
+| `MEDIA_DIR` | No | `static/media` | Directory for uploaded media (avatars, banners, icons, emojis, stickers, attachments). Can point outside the working directory (e.g. `/var/lib/rigel-media`). |
 
 ### Security
 
@@ -161,7 +162,7 @@ sudo ./rigel-server service install --system --dir /opt/rigel --now
 ./rigel-server service uninstall
 ```
 
-On Linux, system-wide `systemd` units automatically apply sandboxing directives (`NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectSystem=strict`, `ReadWritePaths=<work_dir>`).
+On Linux, system-wide `systemd` units automatically apply sandboxing directives (`NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectSystem=strict`, `ProtectHome=read-only`, `ReadWritePaths=<work_dir> [<media_dir>]`). When `MEDIA_DIR` in `.env` (or a `static/media` symlink) points outside `<work_dir>`, `service install`, `service start`, and `service restart` automatically allow-list it in `ReadWritePaths`.
 
 ## 7. Administration and Updates
 

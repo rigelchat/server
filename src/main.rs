@@ -47,8 +47,25 @@ async fn run_server() {
         .init();
 
     let config = Arc::new(AppConfig::from_env());
-    rigel_server::services::media_service::ensure_media_dirs(&config.media_dir)
-        .expect("Failed to initialize media storage directories");
+    if let Err(err) = rigel_server::services::media_service::ensure_media_dirs(&config.media_dir) {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::ReadOnlyFilesystem | std::io::ErrorKind::PermissionDenied
+        ) {
+            tracing::error!(
+                media_dir = %config.media_dir,
+                error = %err,
+                "Media storage directory is not writable. If running via systemd with ProtectSystem=strict, allow-list MEDIA_DIR in ReadWritePaths= (or run `sudo rigel-server service install` / `sudo rigel-server service restart`)."
+            );
+        } else {
+            tracing::error!(
+                media_dir = %config.media_dir,
+                error = %err,
+                "Failed to initialize media storage directories"
+            );
+        }
+        std::process::exit(1);
+    }
 
     utils::assets::ensure_builtin_badges();
     utils::assets::spawn_emoji_sync();
