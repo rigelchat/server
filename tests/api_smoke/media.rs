@@ -3,6 +3,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use reqwest::StatusCode;
 use rigel_server::services::entitlement_service::{BADGE_ASSET_PREMIUM, BADGE_ASSET_STAFF};
+use rigel_server::services::external_media_service;
 use rigel_server::services::media_service::{
     self, MediaStorageTarget, MediaUploadKind, decode_and_validate_upload,
 };
@@ -837,4 +838,101 @@ async fn media_attachment_routes_stream_range_sanitize_and_transform() {
     assert_eq!(unauth_res.status(), StatusCode::UNAUTHORIZED);
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn well_known_gif_service_and_external_media_proxy_enforce_toggles_hmac_and_ssrf() {
+    let client = reqwest::Client::new();
+
+    // 1. Default config (KLIPY_API_KEY unset): gif_enabled = false
+    let cfg_no_key = crate::test_config(vec!["*".to_string()]);
+    let (base_off, _store_off) =
+        spawn_test_server_with_config(cfg_no_key, test_settings(RegistrationMode::Open)).await;
+    let res_off: Value = serde_json::from_slice(
+        &client
+            .get(format!("{base_off}/.well-known/fluxer"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res_off["gif"]["provider"], "klipy");
+    assert_eq!(res_off["services"]["gif_enabled"], false);
+
+    // 2. With KLIPY_API_KEY set: gif_enabled follows RuntimeSettings::gif.enabled live
+    let mut cfg_with_key = crate::test_config(vec!["*".to_string()]);
+    cfg_with_key.klipy_api_key = Some("klipy_test_key".to_string());
+    let (base_on, store_on) =
+        spawn_test_server_with_config(cfg_with_key.clone(), test_settings(RegistrationMode::Open))
+            .await;
+
+    let res_on: Value = serde_json::from_slice(
+        &client
+            .get(format!("{base_on}/.well-known/fluxer"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res_on["services"]["gif_enabled"], true);
+
+    let mut disabled_settings = store_on.get().as_ref().clone();
+    disabled_settings.gif.enabled = false;
+    store_on.replace(2, disabled_settings);
+
+    let res_toggled_off: Value = serde_json::from_slice(
+        &client
+            .get(format!("{base_on}/.well-known/fluxer"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res_toggled_off["services"]["gif_enabled"], false);
+
+    // 3. Signed external proxy rejects tampered HMAC and private/metadata SSRF URLs
+    let public_proxied = external_media_service::build_external_media_proxy_url(
+        &base_on,
+        &cfg_with_key.auth_secret,
+        "https://img.klipy.com/sample.gif",
+    )
+    .unwrap();
+    let tampered = format!("{public_proxied}tampered");
+    let tampered_res = client.get(&tampered).send().await.unwrap();
+    assert_eq!(tampered_res.status(), StatusCode::FORBIDDEN);
+
+    let bad_format_res = client
+        .get(format!("{public_proxied}?format=svg"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_format_res.status(), StatusCode::NOT_FOUND);
+
+    for ssrf_url in [
+        "http://127.0.0.1/secret.gif",
+        "http://169.254.169.254/latest/meta-data",
+        "http://10.0.0.1/internal.png",
+    ] {
+        let signed_ssrf = external_media_service::build_external_media_proxy_url(
+            &base_on,
+            &cfg_with_key.auth_secret,
+            ssrf_url,
+        )
+        .unwrap();
+        let ssrf_res = client.get(&signed_ssrf).send().await.unwrap();
+        assert_eq!(
+            ssrf_res.status(),
+            StatusCode::FORBIDDEN,
+            "ssrf_url={ssrf_url}"
+        );
+    }
 }

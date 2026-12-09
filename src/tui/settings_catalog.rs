@@ -149,6 +149,13 @@ pub const SETTINGS_CATALOG: &[SettingSpec] = &[
         kind: SettingKind::U64,
     },
     SettingSpec {
+        key: "gif.enabled",
+        category: SettingCategory::Media,
+        label: "GIF Picker & Klipy",
+        description: "Enable Klipy GIF search, trending, and GIF embeds (requires KLIPY_API_KEY in .env).",
+        kind: SettingKind::Bool,
+    },
+    SettingSpec {
         key: "branding.name",
         category: SettingCategory::Branding,
         label: "Instance Name",

@@ -190,3 +190,10 @@ pub const MAX_APPLICATION_REDIRECT_URI_LENGTH: usize = 256;
 pub const MAX_BOT_BIO_LENGTH: usize = 1024;
 pub const MAX_BOT_USERNAME_CHANGES_PER_WINDOW: usize = 5;
 pub const BOT_USERNAME_CHANGE_WINDOW_MS: u64 = 3 * 60 * 60 * 1000;
+
+pub const MAX_EMBEDS_PER_MESSAGE: usize = 5;
+pub const MAX_FAVORITE_GIF_RESOLVE_URLS: usize = 200;
+pub const MAX_GIF_QUERY_LENGTH: usize = 256;
+pub const MAX_GIF_REGISTER_SHARE_ID_LENGTH: usize = 300;
+pub const MAX_GIF_LOCALE_LENGTH: usize = 35;
+pub const MAX_EXTERNAL_URL_LENGTH: usize = 2048;

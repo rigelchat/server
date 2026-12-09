@@ -4,7 +4,7 @@ use axum::{
     Router,
     body::Body,
     extract::{Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -15,11 +15,11 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use crate::AppState;
 use crate::constants::limits::MAX_ASSET_BODY_DUAL_BYTES;
 use crate::error::AppError;
-use crate::services::attachment_service;
 use crate::services::media_service::{
     self, MediaAssetKind, MediaImageFormat, MediaStorageTarget, MediaTransformOptions,
     is_valid_storage_hash, strip_animation_prefix,
 };
+use crate::services::{attachment_service, external_media_service};
 use crate::utils::snowflake::validate_snowflake;
 
 pub fn router() -> Router<AppState> {
@@ -44,6 +44,7 @@ pub fn router() -> Router<AppState> {
             "/attachments/{channel_id}/{attachment_id}/{filename}",
             get(get_attachment),
         )
+        .route("/external/{sig}/{*path}", get(get_external_media))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -67,7 +68,7 @@ impl MediaQuery {
         }
     }
 
-    fn reject_invalid_explicit_format(&self) -> Result<(), AppError> {
+    pub(crate) fn reject_invalid_explicit_format(&self) -> Result<(), AppError> {
         if let Some(raw) = self.format.as_deref().or(self.fmt.as_deref())
             && MediaImageFormat::from_name(raw).is_none()
         {
@@ -76,7 +77,7 @@ impl MediaQuery {
         Ok(())
     }
 
-    fn parse_quality(&self) -> Option<u8> {
+    pub(crate) fn parse_quality(&self) -> Option<u8> {
         let raw = self.quality.as_deref()?.trim();
         match raw.to_ascii_lowercase().as_str() {
             "low" => Some(70),
@@ -86,7 +87,7 @@ impl MediaQuery {
         }
     }
 
-    fn parse_bool(raw: Option<&str>) -> Option<bool> {
+    pub(crate) fn parse_bool(raw: Option<&str>) -> Option<bool> {
         let val = raw?.trim().to_ascii_lowercase();
         match val.as_str() {
             "1" | "true" | "yes" => Some(true),
@@ -640,6 +641,32 @@ async fn get_attachment(
     Ok(resp)
 }
 
+async fn get_external_media(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    Path((sig, path)): Path<(String, String)>,
+    Query(query): Query<MediaQuery>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let raw_proxy_path = uri
+        .path()
+        .strip_prefix("/external/")
+        .or_else(|| uri.path().split_once("/external/").map(|(_, tail)| tail))
+        .and_then(|tail| tail.split_once('/').map(|(_, rest)| rest))
+        .unwrap_or(&path);
+
+    external_media_service::serve_external_media(
+        &state,
+        method,
+        &sig,
+        raw_proxy_path,
+        &query,
+        &headers,
+    )
+    .await
+}
+
 async fn serve_asset(
     state: &AppState,
     kind: MediaAssetKind,
@@ -705,7 +732,7 @@ async fn serve_asset(
     Ok(resp)
 }
 
-fn matches_if_none_match(headers: &HeaderMap, current_etag: &str) -> bool {
+pub(crate) fn matches_if_none_match(headers: &HeaderMap, current_etag: &str) -> bool {
     let Some(raw) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())

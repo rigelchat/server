@@ -439,11 +439,7 @@ pub async fn transfer_ownership(
         return Err(AppError::unknown_member());
     };
     if is_bot {
-        return Err(AppError::validation(
-            "owner_id",
-            ValidationCode::InvalidFormat,
-            "Cannot transfer community ownership to a bot account.",
-        ));
+        return Err(AppError::cannot_transfer_ownership_to_bot());
     }
 
     sqlx::query("UPDATE guilds SET owner_id = ? WHERE id = ?")

@@ -19,7 +19,7 @@ use crate::models::rest::discovery::{
     EditDiscoveryApplicationRequest,
 };
 use crate::models::rest::guilds::{
-    CreateGuildRequest, GuildMemberSearchRequest, UpdateGuildRequest,
+    CreateGuildRequest, GuildMemberSearchRequest, TransferGuildOwnershipRequest, UpdateGuildRequest,
 };
 use crate::models::rest::threads::ThreadListResponse;
 use crate::services::{
@@ -47,6 +47,10 @@ pub fn router() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(MAX_GUILD_UPDATE_BODY_BYTES)),
         )
         .route("/{guild_id}/delete", post(delete_guild))
+        .route(
+            "/{guild_id}/transfer-ownership",
+            post(transfer_guild_ownership),
+        )
         .nest("/{guild_id}/roles", roles::router())
         .nest("/{guild_id}/emojis", emojis::router())
         .nest("/{guild_id}/stickers", stickers::router())
@@ -116,6 +120,25 @@ async fn delete_guild(
 ) -> Result<StatusCode, AppError> {
     guild::delete_guild(&state, &guild_id, &auth.user_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn transfer_guild_ownership(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    audit_reason: AuditReason,
+    Path(guild_id): Path<String>,
+    AppJson(payload): AppJson<TransferGuildOwnershipRequest>,
+) -> Result<Json<Guild>, AppError> {
+    let guild = guild::transfer_ownership(
+        &state,
+        &guild_id,
+        &auth.user_id,
+        auth.is_bot,
+        payload,
+        audit_reason.as_deref(),
+    )
+    .await?;
+    Ok(Json(guild))
 }
 
 async fn list_guild_invites(

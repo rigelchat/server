@@ -7,6 +7,7 @@ pub mod discoverable_guilds;
 pub mod discovery;
 pub mod forums;
 pub mod gateway;
+pub mod gifs;
 pub mod guilds;
 pub mod invites;
 pub mod messages;

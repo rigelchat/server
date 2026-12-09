@@ -16,8 +16,7 @@ use crate::constants::gateway::{close_codes, events};
 use crate::constants::limits::{
     BOT_USERNAME_CHANGE_WINDOW_MS, MAX_APPLICATION_NAME_LENGTH,
     MAX_APPLICATION_REDIRECT_URI_LENGTH, MAX_APPLICATION_REDIRECT_URIS, MAX_APPLICATIONS_PER_USER,
-    MAX_BOT_BIO_LENGTH, MAX_BOT_USERNAME_CHANGES_PER_WINDOW, MAX_GUILD_ROLES, MAX_PASSWORD_LENGTH,
-    MAX_ROLE_NAME_LENGTH,
+    MAX_BOT_BIO_LENGTH, MAX_BOT_USERNAME_CHANGES_PER_WINDOW, MAX_GUILD_ROLES, MAX_ROLE_NAME_LENGTH,
 };
 use crate::error::{AppError, ValidationCode};
 use crate::models::application::{
@@ -540,50 +539,6 @@ pub async fn get_sudo_mfa_methods(
     })
 }
 
-async fn verify_sudo_password(
-    state: &AppState,
-    user_id: &str,
-    password_opt: Option<&str>,
-) -> Result<(), AppError> {
-    let row: Option<(Option<String>, bool)> =
-        sqlx::query_as("SELECT password_hash, deleted FROM users WHERE id = ? LIMIT 1")
-            .bind(user_id)
-            .fetch_optional(&state.db)
-            .await?;
-    let Some((pw_hash_opt, deleted)) = row else {
-        return Err(AppError::unauthorized());
-    };
-    if deleted {
-        return Err(AppError::unauthorized());
-    }
-
-    let Some(pw_hash) = pw_hash_opt else {
-        return Ok(());
-    };
-
-    let Some(raw_pw) = password_opt.filter(|s| !s.is_empty()) else {
-        return Err(AppError::sudo_mode_required(true));
-    };
-
-    if raw_pw.len() > MAX_PASSWORD_LENGTH * 4 || raw_pw.chars().count() > MAX_PASSWORD_LENGTH {
-        return Err(AppError::validation(
-            "password",
-            ValidationCode::InvalidPassword,
-            "Invalid password.",
-        ));
-    }
-
-    let valid = auth_service::verify_password_against_hash(raw_pw.to_string(), pw_hash).await?;
-    if !valid {
-        return Err(AppError::validation(
-            "password",
-            ValidationCode::InvalidPassword,
-            "Invalid password.",
-        ));
-    }
-    Ok(())
-}
-
 pub async fn reset_bot_token(
     state: &AppState,
     owner_id: &str,
@@ -613,7 +568,7 @@ pub async fn reset_bot_token(
         return Err(AppError::bot_user_not_found());
     }
 
-    verify_sudo_password(state, owner_id, payload.password.as_deref()).await?;
+    auth_service::verify_sudo_password(state, owner_id, payload.password.as_deref()).await?;
 
     let mut tx = state.db.begin().await?;
 
@@ -708,7 +663,7 @@ pub async fn delete_application(
         return Err(AppError::access_denied());
     }
 
-    verify_sudo_password(state, owner_id, payload.password.as_deref()).await?;
+    auth_service::verify_sudo_password(state, owner_id, payload.password.as_deref()).await?;
 
     let mut tx = state.db.begin().await?;
 

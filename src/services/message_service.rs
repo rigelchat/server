@@ -28,8 +28,8 @@ use crate::models::sticker::{GuildSticker, serialize_tags_json};
 use crate::models::user::PartialUser;
 use crate::services::{
     attachment_service::{self, EditAttachmentsPlan},
-    audit_log_service, entitlement_service, member_service, mention_service, permission_service,
-    sticker_service, storage_service, thread, user,
+    audit_log_service, embed_service, entitlement_service, member_service, mention_service,
+    permission_service, sticker_service, storage_service, thread, user,
 };
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
 
@@ -66,6 +66,7 @@ struct EditTargetRow {
     edited_timestamp: Option<u64>,
     referenced_message_id: Option<String>,
     content: Option<String>,
+    embeds_json: Option<String>,
 }
 
 fn validate_message_control_chars(content: &str) -> Result<(), AppError> {
@@ -710,21 +711,32 @@ pub async fn create_message(
     let persisted_targets = prepared_attachments.persisted_targets;
     let attachment_items = prepared_attachments.items;
 
+    let can_embed = sender_perms.contains(PermissionFlags::EMBED_LINKS);
+    let suppress_embeds = (msg_flags & MessageFlags::SUPPRESS_EMBEDS.bits()) != 0;
+    let (initial_embeds, has_uncached_embeds) =
+        embed_service::prepare_initial_gif_embeds(state, &content, can_embed, suppress_embeds);
+    let initial_embeds_json = if initial_embeds.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&initial_embeds).ok()
+    };
+
     let tx_res: Result<_, AppError> = async {
         let mut tx = state.db.begin().await?;
 
         sqlx::query(
             r#"
             INSERT INTO messages (
-                id, channel_id, author_id, content, timestamp, type, flags, mention_everyone,
+                id, channel_id, author_id, content, embeds_json, timestamp, type, flags, mention_everyone,
                 referenced_message_id, referenced_channel_id, referenced_guild_id, reference_type
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&message_id)
         .bind(channel_id)
         .bind(user_id)
         .bind(&content)
+        .bind(&initial_embeds_json)
         .bind(timestamp)
         .bind(msg_kind)
         .bind(msg_flags)
@@ -863,7 +875,7 @@ pub async fn create_message(
         tts: false,
         mentions: resolved.mentions,
         mention_roles: resolved.mention_roles,
-        embeds: vec![],
+        embeds: initial_embeds,
         attachments,
         stickers,
         message_reference,
@@ -919,8 +931,23 @@ pub async fn create_message(
         .await;
     }
 
+    let parent_id_for_embeds = thread_ctx.as_ref().map(|ctx| ctx.row.parent_id.clone());
     if let (Some(ctx), Some((unarchived, added_info))) = (thread_ctx, thread_post_effects) {
         thread::dispatch_thread_after_message(state, &ctx, user_id, unarchived, added_info).await;
+    }
+
+    if has_uncached_embeds {
+        embed_service::spawn_deferred_gif_embeds(
+            state.clone(),
+            channel_id.to_string(),
+            meta.guild_id,
+            meta.channel_type,
+            parent_id_for_embeds,
+            msg.id.clone(),
+            msg.content.clone(),
+            user_id.to_string(),
+            can_use_threads,
+        );
     }
 
     Ok(msg)
@@ -970,7 +997,7 @@ pub async fn edit_message(
     };
 
     let target = sqlx::query_as::<_, EditTargetRow>(
-        "SELECT author_id, type, flags, mention_everyone, edited_timestamp, referenced_message_id, content FROM messages WHERE id = ? AND channel_id = ?",
+        "SELECT author_id, type, flags, mention_everyone, edited_timestamp, referenced_message_id, content, embeds_json FROM messages WHERE id = ? AND channel_id = ?",
     )
     .bind(message_id)
     .bind(channel_id)
@@ -1125,16 +1152,54 @@ pub async fn edit_message(
         .as_ref()
         .map_or(target.mention_everyone, |r| r.mention_everyone);
 
+    let suppress_mask = MessageFlags::SUPPRESS_EMBEDS.bits();
+    let was_suppressed = (target.flags & suppress_mask) != 0;
+    let is_suppressed = (next_flags & suppress_mask) != 0;
+    let (next_embeds_json, has_uncached_embeds) = if is_suppressed {
+        (None, false)
+    } else if content_changed || (was_suppressed && !is_suppressed) {
+        let author_can_embed = if target.author_id == user_id {
+            perms.contains(PermissionFlags::EMBED_LINKS)
+        } else if is_thread {
+            true
+        } else {
+            permission_service::require_channel_permission_with_ctx(
+                state,
+                &meta.guild_id,
+                channel_id,
+                &target.author_id,
+                PermissionFlags::EMBED_LINKS,
+            )
+            .await
+            .is_ok()
+        };
+        let (initial, has_uncached) = embed_service::prepare_initial_gif_embeds(
+            state,
+            &next_content,
+            author_can_embed,
+            false,
+        );
+        let serialized = if initial.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&initial).ok()
+        };
+        (serialized, has_uncached)
+    } else {
+        (target.embeds_json, false)
+    };
+
     let tx_res: Result<(), AppError> = async {
         let mut tx = state.db.begin().await?;
 
         sqlx::query(
-            "UPDATE messages SET content = ?, flags = ?, mention_everyone = ?, edited_timestamp = ? WHERE id = ?",
+            "UPDATE messages SET content = ?, flags = ?, mention_everyone = ?, edited_timestamp = ?, embeds_json = ? WHERE id = ?",
         )
         .bind(&next_content)
         .bind(next_flags)
         .bind(next_mention_everyone)
         .bind(next_edited_timestamp)
+        .bind(&next_embeds_json)
         .bind(message_id)
         .execute(&mut *tx)
         .await?;
@@ -1196,6 +1261,7 @@ pub async fn edit_message(
         member,
     };
 
+    let parent_id_for_embeds = thread_ctx.as_ref().map(|ctx| ctx.row.parent_id.clone());
     if let Some(ref ctx) = thread_ctx {
         permission_service::dispatch_thread_with_ctx(
             state,
@@ -1218,6 +1284,20 @@ pub async fn edit_message(
             &event,
         )
         .await;
+    }
+
+    if has_uncached_embeds {
+        embed_service::spawn_deferred_gif_embeds(
+            state.clone(),
+            channel_id.to_string(),
+            meta.guild_id,
+            meta.channel_type,
+            parent_id_for_embeds,
+            updated.id.clone(),
+            updated.content.clone(),
+            user_id.to_string(),
+            can_use_threads,
+        );
     }
 
     Ok(updated)

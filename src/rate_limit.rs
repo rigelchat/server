@@ -48,6 +48,7 @@ pub enum BucketKind {
     InviteLookup,
     InviteJoin,
     GuildCreate,
+    GuildUpdate,
     GuildDelete,
     ReadStateAckBulk,
     ChannelMessageCreate,
@@ -90,6 +91,12 @@ pub enum BucketKind {
     OauthAuthorize,
     SudoMfaMethods,
     UserChannels,
+    GifSearch,
+    GifFeatured,
+    GifTrending,
+    GifSuggest,
+    GifRegisterShare,
+    FavoriteGifResolve,
     ApiWrite,
     ApiRead,
 }
@@ -105,6 +112,7 @@ impl BucketKind {
             Self::InviteLookup => (30, Duration::from_secs(60)),
             Self::InviteJoin => (10, Duration::from_secs(60)),
             Self::GuildCreate => (5, Duration::from_secs(60)),
+            Self::GuildUpdate => (20, Duration::from_secs(10)),
             Self::GuildDelete => (5, Duration::from_secs(60)),
             Self::ReadStateAckBulk => (20, Duration::from_secs(10)),
             Self::ChannelMessageCreate => (30, Duration::from_secs(10)),
@@ -149,6 +157,12 @@ impl BucketKind {
             Self::OauthAuthorize => (60, Duration::from_secs(60)),
             Self::SudoMfaMethods => (20, Duration::from_secs(60)),
             Self::UserChannels => (40, Duration::from_secs(10)),
+            Self::GifSearch => (40, Duration::from_secs(10)),
+            Self::GifFeatured => (40, Duration::from_secs(10)),
+            Self::GifTrending => (40, Duration::from_secs(10)),
+            Self::GifSuggest => (40, Duration::from_secs(10)),
+            Self::GifRegisterShare => (60, Duration::from_secs(10)),
+            Self::FavoriteGifResolve => (30, Duration::from_secs(60)),
             Self::ApiWrite => (60, Duration::from_secs(10)),
             Self::ApiRead => (120, Duration::from_secs(10)),
         }
@@ -208,6 +222,13 @@ impl BucketKind {
             Self::OauthDevUpdate => "0000000000000032",
             Self::OauthAuthorize => "0000000000000033",
             Self::UserChannels => "0000000000000034",
+            Self::GuildUpdate => "0000000000000035",
+            Self::GifSearch => "0000000000000036",
+            Self::GifFeatured => "0000000000000037",
+            Self::GifTrending => "0000000000000038",
+            Self::GifSuggest => "0000000000000039",
+            Self::GifRegisterShare => "000000000000003a",
+            Self::FavoriteGifResolve => "000000000000003b",
         }
     }
 }
@@ -633,6 +654,10 @@ fn classify_route<'a>(method: &Method, path: &'a str) -> Option<(BucketKind, Opt
         (&Method::POST, ["guilds"]) => {
             return Some((BucketKind::GuildCreate, None));
         }
+        (&Method::PATCH, ["guilds", guild_id])
+        | (&Method::POST, ["guilds", guild_id, "transfer-ownership"]) => {
+            return Some((BucketKind::GuildUpdate, Some(guild_id)));
+        }
         (&Method::POST, ["guilds", guild_id, "delete"]) => {
             return Some((BucketKind::GuildDelete, Some(guild_id)));
         }
@@ -763,6 +788,25 @@ fn classify_route<'a>(method: &Method, path: &'a str) -> Option<(BucketKind, Opt
         }
         (&Method::GET, ["users", "@me", "sudo", "mfa-methods"]) => {
             return Some((BucketKind::SudoMfaMethods, None));
+        }
+        (&Method::POST, ["users", "@me", "favorite-gifs", "resolve"]) => {
+            return Some((BucketKind::FavoriteGifResolve, None));
+        }
+        (&Method::GET, ["gifs" | "klipy" | "tenor", "search"]) => {
+            return Some((BucketKind::GifSearch, None));
+        }
+        (&Method::GET, ["gifs" | "klipy" | "tenor", "featured"]) => {
+            return Some((BucketKind::GifFeatured, None));
+        }
+        (&Method::GET, ["gifs", "trending"])
+        | (&Method::GET, ["klipy" | "tenor", "trending-gifs"]) => {
+            return Some((BucketKind::GifTrending, None));
+        }
+        (&Method::GET, ["gifs" | "klipy" | "tenor", "suggest"]) => {
+            return Some((BucketKind::GifSuggest, None));
+        }
+        (&Method::POST, ["gifs" | "klipy" | "tenor", "register-share"]) => {
+            return Some((BucketKind::GifRegisterShare, None));
         }
         (&Method::POST, ["oauth2", "applications"]) => {
             return Some((BucketKind::OauthDevCreate, None));
@@ -994,6 +1038,7 @@ mod tests {
             db_max_connections: 1,
             media_dir: String::new(),
             auth_secret: String::new(),
+            klipy_api_key: None,
         }
     }
 
@@ -1042,6 +1087,42 @@ mod tests {
         assert_eq!(
             classify_route(&Method::PATCH, "/api/users/@me/settings"),
             Some((BucketKind::UserSelfUpdate, None))
+        );
+        assert_eq!(
+            classify_route(&Method::PATCH, "/api/guilds/123"),
+            Some((BucketKind::GuildUpdate, Some("123")))
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/v9/guilds/123/transfer-ownership"),
+            Some((BucketKind::GuildUpdate, Some("123")))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/gifs/search"),
+            Some((BucketKind::GifSearch, None))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/klipy/featured"),
+            Some((BucketKind::GifFeatured, None))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/gifs/trending"),
+            Some((BucketKind::GifTrending, None))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/tenor/trending-gifs"),
+            Some((BucketKind::GifTrending, None))
+        );
+        assert_eq!(
+            classify_route(&Method::GET, "/api/gifs/suggest"),
+            Some((BucketKind::GifSuggest, None))
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/gifs/register-share"),
+            Some((BucketKind::GifRegisterShare, None))
+        );
+        assert_eq!(
+            classify_route(&Method::POST, "/api/users/@me/favorite-gifs/resolve"),
+            Some((BucketKind::FavoriteGifResolve, None))
         );
         assert_eq!(
             classify_route(&Method::GET, "/api/channels/123/threads/search"),

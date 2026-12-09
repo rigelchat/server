@@ -98,6 +98,12 @@ openssl rand -base64 32
 | --- | --- | --- | --- |
 | `AUTH_SECRET` | **Yes** | — | Secret key (>= 32 chars) used to sign session tokens (HMAC-SHA256) and internal admin/metrics tokens. Rotating it invalidates all existing sessions; sessions expire after 30 days of inactivity. |
 
+### External Integrations
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `KLIPY_API_KEY` | No | *(empty)* | Klipy API key enabling GIF picker endpoints (`/api/gifs/*`), favorite GIF resolution, and Klipy link embeds (also requires `gif.enabled = true` in runtime settings). Leave empty to disable GIF services. |
+
 ### Runtime Instance Settings (Database)
 
 Mutable instance policy (login mode, tag style, registration mode, guild creation policy, discovery rules, and branding) is stored in the MySQL `instance_settings` table with built-in defaults (`username` login, open registration, `staff` guild creation, discovery enabled with a 1-member minimum and auto-approve). Settings hot-reload without restarting and can be edited live via `rigel-server admin`.

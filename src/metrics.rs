@@ -390,6 +390,7 @@ mod tests {
             db_max_connections: 1,
             media_dir: String::new(),
             auth_secret: String::new(),
+            klipy_api_key: None,
         };
         assert_eq!(
             local_metrics_url(&mk("0.0.0.0")),

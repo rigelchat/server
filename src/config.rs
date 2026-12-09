@@ -83,6 +83,7 @@ pub struct AppConfig {
     pub db_max_connections: u32,
     pub media_dir: String,
     pub auth_secret: String,
+    pub klipy_api_key: Option<String>,
 }
 
 impl fmt::Debug for AppConfig {
@@ -98,6 +99,10 @@ impl fmt::Debug for AppConfig {
             .field("db_max_connections", &self.db_max_connections)
             .field("media_dir", &self.media_dir)
             .field("auth_secret", &"[REDACTED]")
+            .field(
+                "klipy_api_key",
+                &self.klipy_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -159,6 +164,9 @@ impl AppConfig {
                 .map(|raw| raw.trim().to_string())
                 .unwrap_or_else(|| "static/media".to_string()),
             auth_secret,
+            klipy_api_key: optional_env("KLIPY_API_KEY")
+                .map(|raw| raw.trim().to_string())
+                .filter(|raw| !raw.is_empty()),
         }
     }
 }
@@ -211,10 +219,12 @@ mod tests {
             db_max_connections: 32,
             media_dir: "static/media".to_string(),
             auth_secret: "my_top_secret_key_that_must_not_leak_in_debug".to_string(),
+            klipy_api_key: Some("klipy_secret_token_should_not_leak".to_string()),
         };
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("supersecret"));
         assert!(!dbg.contains("my_top_secret_key"));
+        assert!(!dbg.contains("klipy_secret_token"));
         assert!(dbg.contains("[REDACTED]"));
     }
 }

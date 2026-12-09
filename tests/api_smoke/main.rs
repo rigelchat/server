@@ -38,6 +38,7 @@ pub(crate) fn test_config_with_media_dir(
         db_max_connections: 1,
         media_dir,
         auth_secret: "test_secret_with_at_least_32_characters_for_hmac".to_string(),
+        klipy_api_key: None,
     }
 }
 

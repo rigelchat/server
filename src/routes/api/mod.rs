@@ -5,6 +5,7 @@ mod discoverable_guilds;
 mod discovery;
 mod emojis;
 mod gateway;
+mod gifs;
 mod guilds;
 mod invites;
 mod oauth2;
@@ -27,6 +28,9 @@ pub fn router() -> Router<AppState> {
         .nest("/discovery", discovery::router())
         .nest("/emojis", emojis::router())
         .nest("/stickers", stickers::router())
+        .nest("/gifs", gifs::router())
+        .nest("/klipy", gifs::deprecated_router())
+        .nest("/tenor", gifs::deprecated_router())
         .nest("/gateway", gateway::router())
         .nest("/guilds", guilds::router())
         .nest("/ping", ping::router())

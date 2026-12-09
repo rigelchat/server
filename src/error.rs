@@ -88,6 +88,8 @@ pub enum ApiErrorCode {
     SudoModeRequired,
     ResourceLocked,
     StorageQuotaExceeded,
+    CannotTransferOwnershipToBot,
+    FeatureTemporarilyDisabled,
     ServiceUnavailable,
     InternalServerError,
 }
@@ -175,6 +177,8 @@ impl ApiErrorCode {
             Self::SudoModeRequired => "SUDO_MODE_REQUIRED",
             Self::ResourceLocked => "RESOURCE_LOCKED",
             Self::StorageQuotaExceeded => "STORAGE_QUOTA_EXCEEDED",
+            Self::CannotTransferOwnershipToBot => "CANNOT_TRANSFER_OWNERSHIP_TO_BOT",
+            Self::FeatureTemporarilyDisabled => "FEATURE_TEMPORARILY_DISABLED",
             Self::ServiceUnavailable => "SERVICE_UNAVAILABLE",
             Self::InternalServerError => "INTERNAL_SERVER_ERROR",
         }
@@ -997,6 +1001,22 @@ impl AppError {
             StatusCode::FORBIDDEN,
             ApiErrorCode::BotIsPrivate,
             "This bot is private and can only be installed by its owner.",
+        )
+    }
+
+    pub fn cannot_transfer_ownership_to_bot() -> Self {
+        Self::coded(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::CannotTransferOwnershipToBot,
+            "Cannot transfer community ownership to a bot account.",
+        )
+    }
+
+    pub fn feature_temporarily_disabled(message: impl Into<String>) -> Self {
+        Self::coded(
+            StatusCode::FORBIDDEN,
+            ApiErrorCode::FeatureTemporarilyDisabled,
+            message,
         )
     }
 

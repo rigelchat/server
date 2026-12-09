@@ -7,10 +7,9 @@ use crate::spawn_test_server;
 
 #[tokio::test]
 async fn auth_rejection_validation_and_closed_registration_work_deterministically() {
-    let base = spawn_test_server(RegistrationMode::Closed, vec!["*".to_string()]).await;
     let client = reqwest::Client::new();
 
-    for (method, path) in [
+    let unauth_routes = [
         (reqwest::Method::GET, "/api/users/@me"),
         (reqwest::Method::GET, "/api/users/check-tag?username=alice"),
         (
@@ -95,15 +94,22 @@ async fn auth_rejection_validation_and_closed_registration_work_deterministicall
             reqwest::Method::POST,
             "/api/v9/oauth2/applications/123456/bot/reset-token",
         ),
-    ] {
-        let res = client
-            .request(method, format!("{base}{path}"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-        let body: Value = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
-        assert_eq!(body["code"], "MISSING_AUTHORIZATION");
+    ];
+
+    // Chunk below the 50 req/s global rate limit so fast test runs stay deterministic.
+    let mut base = String::new();
+    for chunk in unauth_routes.chunks(40) {
+        base = spawn_test_server(RegistrationMode::Closed, vec!["*".to_string()]).await;
+        for (method, path) in chunk {
+            let res = client
+                .request(method.clone(), format!("{base}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            let body: Value = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
+            assert_eq!(body["code"], "MISSING_AUTHORIZATION");
+        }
     }
 
     let bad_token = client
@@ -275,6 +281,8 @@ async fn application_endpoints_enforce_dedicated_rate_limits() {
         .unwrap();
     assert_eq!(bad_public_auth.status(), StatusCode::UNAUTHORIZED);
 
+    // Use a dedicated test server so the 31 update checks stay below the 50 req/s global limit.
+    let update_base = spawn_test_server(RegistrationMode::Open, vec!["*".to_string()]).await;
     for idx in 0..30 {
         let path = if idx % 2 == 0 {
             "/api/oauth2/applications/123456"
@@ -282,7 +290,7 @@ async fn application_endpoints_enforce_dedicated_rate_limits() {
             "/api/v9/oauth2/applications/123456/bot"
         };
         let res = client
-            .patch(format!("{base}{path}"))
+            .patch(format!("{update_base}{path}"))
             .header("content-type", "application/json")
             .body("{}")
             .send()
@@ -292,11 +300,76 @@ async fn application_endpoints_enforce_dedicated_rate_limits() {
     }
 
     let update_throttled = client
-        .patch(format!("{base}/api/oauth2/applications/123456"))
+        .patch(format!("{update_base}/api/oauth2/applications/123456"))
         .header("content-type", "application/json")
         .body("{}")
         .send()
         .await
         .unwrap();
     assert_eq!(update_throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn ownership_transfer_gifs_and_favorite_resolve_require_auth_and_enforce_rate_limits() {
+    let base = spawn_test_server(RegistrationMode::Open, vec!["*".to_string()]).await;
+    let client = reqwest::Client::new();
+
+    for (method, path) in [
+        (reqwest::Method::GET, "/api/gifs/search?q=cat"),
+        (reqwest::Method::GET, "/api/gifs/featured"),
+        (reqwest::Method::GET, "/api/gifs/trending"),
+        (reqwest::Method::GET, "/api/gifs/suggest?q=cat"),
+        (reqwest::Method::POST, "/api/gifs/register-share"),
+        (reqwest::Method::GET, "/api/klipy/search?q=cat"),
+        (reqwest::Method::GET, "/api/klipy/featured"),
+        (reqwest::Method::GET, "/api/klipy/trending-gifs"),
+        (reqwest::Method::GET, "/api/tenor/trending-gifs"),
+        (
+            reqwest::Method::POST,
+            "/api/users/@me/favorite-gifs/resolve",
+        ),
+        (
+            reqwest::Method::POST,
+            "/api/v9/guilds/123456/transfer-ownership",
+        ),
+    ] {
+        let res = client
+            .request(method, format!("{base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "path={path}");
+        let body: Value = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["code"], "MISSING_AUTHORIZATION");
+    }
+
+    // Verify GuildUpdate bucket limit (20 req / 10s, scoped per guild_id)
+    for idx in 0..20 {
+        let path = if idx % 2 == 0 {
+            "/api/guilds/999888/transfer-ownership"
+        } else {
+            "/api/v9/guilds/999888"
+        };
+        let method = if idx % 2 == 0 {
+            reqwest::Method::POST
+        } else {
+            reqwest::Method::PATCH
+        };
+        let res = client
+            .request(method, format!("{base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let throttled = client
+        .post(format!("{base}/api/guilds/999888/transfer-ownership"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body: Value = serde_json::from_slice(&throttled.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["code"], "RATE_LIMITED");
+    assert_eq!(body["global"], false);
 }

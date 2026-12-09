@@ -149,6 +149,18 @@ pub struct RuntimeCommunitySettings {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct RuntimeGifSettings {
+    pub enabled: bool,
+}
+
+impl Default for RuntimeGifSettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RuntimeMediaSettings {
     pub uploads_enabled: bool,
     pub max_storage_mib: u64,
@@ -257,6 +269,7 @@ pub struct RuntimeSettings {
     pub discovery: RuntimeDiscoverySettings,
     pub community: RuntimeCommunitySettings,
     pub media: RuntimeMediaSettings,
+    pub gif: RuntimeGifSettings,
     pub branding: RuntimeBrandingSettings,
     pub updates: RuntimeUpdateSettings,
 }
@@ -392,6 +405,7 @@ impl RuntimeSettings {
                 "media.attachment_retention_days",
                 Some(self.media.attachment_retention_days.to_string()),
             ),
+            ("gif.enabled", Some(self.gif.enabled.to_string())),
             ("branding.name", Some(self.branding.name.clone())),
             ("branding.description", self.branding.description.clone()),
             ("branding.image", self.branding.image.clone()),
@@ -505,6 +519,11 @@ impl RuntimeSettings {
                 "media.attachment_retention_days" => {
                     if let Some(n) = val.and_then(|v| v.parse::<u64>().ok()) {
                         s.media.attachment_retention_days = n;
+                    }
+                }
+                "gif.enabled" => {
+                    if let Some(b) = val.and_then(parse_bool_str) {
+                        s.gif.enabled = b;
                     }
                 }
                 "branding.name" => {
@@ -628,6 +647,7 @@ mod tests {
         );
         assert!(!s.community.premium_everyone);
         assert!(s.media.uploads_enabled);
+        assert!(s.gif.enabled);
 
         s.branding.name = "   ".to_string();
         s.branding.country_code = "invalid".to_string();
@@ -658,6 +678,7 @@ mod tests {
         orig.media.attachment_max_size_mib = 50;
         orig.media.attachment_premium_max_size_mib = 250;
         orig.media.attachment_retention_days = 90;
+        orig.gif.enabled = false;
         orig.branding.name = "Test Instance".to_string();
         orig.branding.description = Some("Hello".to_string());
         orig.branding.color = Some("#112233".to_string());

@@ -20,17 +20,20 @@ use crate::constants::limits::{
     MAX_GUILDS_PAGE_LIMIT, MAX_SPLASH_CARD_ALIGNMENT, MAX_VERIFICATION_LEVEL, MIN_AFK_TIMEOUT,
 };
 use crate::error::{AppError, ValidationCode};
-use crate::models::audit_log::AuditLogOptions;
+use crate::models::audit_log::{AuditLogChange, AuditLogOptions};
 use crate::models::gateway::events::GuildDeleteEvent;
 use crate::models::guild::{Guild, GuildRow};
-use crate::models::rest::guilds::{CreateGuildRequest, ListGuildsQuery, UpdateGuildRequest};
+use crate::models::rest::guilds::{
+    CreateGuildRequest, ListGuildsQuery, TransferGuildOwnershipRequest, UpdateGuildRequest,
+};
 use crate::models::role::RolePerm;
 use crate::services::media_service::{
     self, MediaPatch, MediaStorageTarget, MediaUploadKind, strip_animation_prefix,
 };
 use crate::services::{
-    attachment_service, audit_log_service, channel, emoji_service, entitlement_service,
-    member_service, permission_service, queries, role, sticker_service, storage_service,
+    attachment_service, audit_log_service, auth_service, channel, emoji_service,
+    entitlement_service, member_service, permission_service, queries, role, sticker_service,
+    storage_service,
 };
 use crate::settings::GuildCreationPolicy;
 use crate::utils::snowflake::{DISCORD_SNOWFLAKE, validate_snowflake};
@@ -1099,6 +1102,268 @@ fn guild_audit_snapshot(guild: &Guild) -> Vec<(&'static str, Value)> {
         ("afk_channel_id", opt_str(&guild.afk_channel_id)),
         ("afk_timeout", Value::from(guild.afk_timeout)),
     ]
+}
+
+pub async fn transfer_ownership(
+    state: &AppState,
+    guild_id: &str,
+    actor_id: &str,
+    actor_is_bot: bool,
+    payload: TransferGuildOwnershipRequest,
+    audit_reason: Option<&str>,
+) -> Result<Guild, AppError> {
+    if validate_snowflake("guild_id", guild_id).is_err() {
+        return Err(AppError::unknown_guild());
+    }
+    let new_owner_id = payload.new_owner_id.trim();
+    validate_snowflake("new_owner_id", new_owner_id)?;
+
+    let pre_owner: String = sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = ?")
+        .bind(guild_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(AppError::unknown_guild)?;
+
+    if pre_owner != actor_id {
+        member_service::require_member(state, guild_id, actor_id).await?;
+        return Err(AppError::missing_permissions());
+    }
+    if new_owner_id == actor_id {
+        return Err(AppError::validation(
+            "new_owner_id",
+            ValidationCode::InvalidFormat,
+            "Selected member is already the owner of this community.",
+        ));
+    }
+
+    if !actor_is_bot {
+        auth_service::verify_sudo_password(state, actor_id, payload.password.as_deref()).await?;
+    }
+
+    let mut tx = state.db.begin().await?;
+    let current = sqlx::query_as::<_, GuildRow>("SELECT * FROM guilds WHERE id = ? FOR UPDATE")
+        .bind(guild_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(AppError::unknown_guild)?;
+
+    if current.owner_id != actor_id {
+        return Err(AppError::missing_permissions());
+    }
+    if new_owner_id == current.owner_id {
+        return Err(AppError::validation(
+            "new_owner_id",
+            ValidationCode::InvalidFormat,
+            "Selected member is already the owner of this community.",
+        ));
+    }
+
+    let target: Option<(bool, bool)> = sqlx::query_as(
+        r#"
+        SELECT u.bot, u.deleted
+        FROM guild_members gm
+        INNER JOIN users u ON u.id = gm.user_id
+        WHERE gm.guild_id = ? AND gm.user_id = ?
+        LIMIT 1
+        "#,
+    )
+    .bind(guild_id)
+    .bind(new_owner_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((target_is_bot, target_deleted)) = target else {
+        return Err(AppError::unknown_member());
+    };
+    if target_deleted {
+        return Err(AppError::unknown_member());
+    }
+    if target_is_bot {
+        return Err(AppError::cannot_transfer_ownership_to_bot());
+    }
+
+    sqlx::query("UPDATE guilds SET owner_id = ? WHERE id = ?")
+        .bind(new_owner_id)
+        .bind(guild_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+
+    let mut updated_row = current;
+    let old_owner_id = std::mem::replace(&mut updated_row.owner_id, new_owner_id.to_string());
+
+    let settings = state.settings();
+    let updated = Guild::from_row_with_settings(&settings, updated_row);
+    state
+        .dispatch_guild(events::GUILD_UPDATE, &updated, guild_id)
+        .await;
+    crate::gateway::handlers::lazy_request::refresh_guild_member_lists(state, guild_id).await;
+    sync_owner_channel_visibility(state, guild_id, &old_owner_id, new_owner_id).await;
+
+    audit_log_service::record_best_effort(
+        state,
+        audit_log_service::RecordAuditLog {
+            guild_id,
+            actor_id,
+            action: AuditLogActionType::GuildUpdate,
+            target_id: Some(guild_id),
+            reason: audit_reason,
+            options: AuditLogOptions::default(),
+            changes: vec![AuditLogChange {
+                key: "owner_id".to_string(),
+                old_value: Some(Value::String(old_owner_id)),
+                new_value: Some(Value::String(new_owner_id.to_string())),
+            }],
+        },
+    )
+    .await;
+
+    Ok(updated)
+}
+
+#[derive(serde::Serialize)]
+struct MinimalChannelDelete<'a> {
+    id: &'a str,
+    guild_id: &'a str,
+    #[serde(rename = "type")]
+    kind: u32,
+}
+
+async fn sync_owner_channel_visibility(
+    state: &AppState,
+    guild_id: &str,
+    old_owner_id: &str,
+    new_owner_id: &str,
+) {
+    let guild_sessions = state.hub.sessions_for_guild(guild_id);
+    if guild_sessions.is_empty() {
+        return;
+    }
+
+    let mut old_owner_sessions = Vec::new();
+    let mut new_owner_sessions = Vec::new();
+    for session in guild_sessions {
+        match session.user_id().as_deref() {
+            Some(uid) if uid == old_owner_id => old_owner_sessions.push(session),
+            Some(uid) if uid == new_owner_id => new_owner_sessions.push(session),
+            _ => {}
+        }
+    }
+    if old_owner_sessions.is_empty() && new_owner_sessions.is_empty() {
+        return;
+    }
+
+    let Ok(roles) = role::fetch_guild_roles(state, guild_id).await else {
+        return;
+    };
+    let role_perms: Vec<RolePerm> = roles
+        .iter()
+        .map(|r| RolePerm {
+            id: r.id.clone(),
+            permissions: r.permissions,
+        })
+        .collect();
+    let Ok(channels) = channel::fetch_guild_channels(state, guild_id).await else {
+        return;
+    };
+
+    let (old_roles, old_base) = if !old_owner_sessions.is_empty() {
+        let r = queries::fetch_member_roles(&state.db, guild_id, old_owner_id)
+            .await
+            .unwrap_or_default();
+        let base = permission_service::compute_base_permissions(
+            new_owner_id,
+            guild_id,
+            old_owner_id,
+            &role_perms,
+            &r,
+        );
+        (r, base)
+    } else {
+        (Vec::new(), PermissionFlags::empty())
+    };
+
+    let (new_roles, prev_new_base) = if !new_owner_sessions.is_empty() {
+        let r = queries::fetch_member_roles(&state.db, guild_id, new_owner_id)
+            .await
+            .unwrap_or_default();
+        let base = permission_service::compute_base_permissions(
+            old_owner_id,
+            guild_id,
+            new_owner_id,
+            &role_perms,
+            &r,
+        );
+        (r, base)
+    } else {
+        (Vec::new(), PermissionFlags::empty())
+    };
+
+    for ch in channels {
+        let is_forum_like = ChannelType::is_forum_like(ch.base.kind);
+        let requires_threads = ChannelType::requires_channel_threads_capability(ch.base.kind);
+
+        if !old_owner_sessions.is_empty() && !old_base.contains(PermissionFlags::ADMINISTRATOR) {
+            let perms = permission_service::compute_channel_permissions(
+                old_base,
+                guild_id,
+                old_owner_id,
+                &old_roles,
+                &ch.permission_overwrites,
+            );
+            if !perms.contains(PermissionFlags::VIEW_CHANNEL) {
+                let payload = MinimalChannelDelete {
+                    id: &ch.base.id,
+                    guild_id,
+                    kind: ch.base.kind,
+                };
+                for session in &old_owner_sessions {
+                    if !requires_threads || session.has_channel_threads() {
+                        state.dispatch_to_sessions(
+                            std::slice::from_ref(session),
+                            events::CHANNEL_DELETE,
+                            &payload,
+                        );
+                    }
+                }
+            }
+        }
+
+        if !new_owner_sessions.is_empty() && !prev_new_base.contains(PermissionFlags::ADMINISTRATOR)
+        {
+            let prev_perms = permission_service::compute_channel_permissions(
+                prev_new_base,
+                guild_id,
+                new_owner_id,
+                &new_roles,
+                &ch.permission_overwrites,
+            );
+            if !prev_perms.contains(PermissionFlags::VIEW_CHANNEL) {
+                let mut stripped = None;
+                for session in &new_owner_sessions {
+                    if session.has_channel_threads() {
+                        state.dispatch_to_sessions(
+                            std::slice::from_ref(session),
+                            events::CHANNEL_CREATE,
+                            &ch,
+                        );
+                    } else if !is_forum_like {
+                        let clean = stripped.get_or_insert_with(|| {
+                            let mut c = ch.clone();
+                            c.strip_thread_fields();
+                            c
+                        });
+                        state.dispatch_to_sessions(
+                            std::slice::from_ref(session),
+                            events::CHANNEL_CREATE,
+                            clean,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub async fn delete_guild(state: &AppState, guild_id: &str, user_id: &str) -> Result<(), AppError> {

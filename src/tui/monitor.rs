@@ -363,6 +363,7 @@ mod tests {
             db_max_connections: 1,
             media_dir: String::new(),
             auth_secret: "secret".into(),
+            klipy_api_key: None,
         };
         let mut m = MonitorState::new(&cfg);
         let t0 = Instant::now();

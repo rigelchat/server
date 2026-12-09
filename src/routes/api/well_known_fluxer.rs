@@ -132,7 +132,7 @@ async fn get_config(State(state): State<AppState>) -> Json<fluxer::InstanceRespo
                 == GuildCreationPolicy::Everyone,
         },
         services: fluxer::Services {
-            gif_enabled: false,
+            gif_enabled: settings.gif.enabled && cfg.klipy_api_key.is_some(),
             youtube_enabled: false,
             bluesky_enabled: false,
             connection_providers: vec![],

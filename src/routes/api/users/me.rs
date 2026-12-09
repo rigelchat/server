@@ -14,13 +14,14 @@ use crate::models::channel::ChannelResponse;
 use crate::models::guild::Guild;
 use crate::models::guild_member::GuildMemberResponse;
 use crate::models::rest::applications::SudoMfaMethodsResponse;
+use crate::models::rest::gifs::{ResolveGifUrlsRequest, ResolveGifUrlsResponse};
 use crate::models::rest::guilds::ListGuildsQuery;
 use crate::models::rest::users::{
     ProfileBadgePreviewRequest, ProfileBadgePreviewResponse, UpdateProfileRequest,
     UpdateSettingsRequest, UpdateUserRequest, UserProfileResponse,
 };
 use crate::models::user::{CurrentUser, UserSettings};
-use crate::services::{application_service, guild, member_service, user};
+use crate::services::{application_service, gif_service, guild, member_service, user};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -38,6 +39,7 @@ pub fn router() -> Router<AppState> {
         .route("/guilds/{guild_id}/member", get(get_current_guild_member))
         .route("/channels", get(get_private_channels))
         .route("/applications", get(list_applications))
+        .route("/favorite-gifs/resolve", post(resolve_favorite_gifs))
         .route("/sudo/mfa-methods", get(get_sudo_mfa_methods))
         .route("/mobile-devices", post(no_content))
         .route("/mobile-devices/unregister", post(no_content))
@@ -153,4 +155,14 @@ async fn get_guilds(
     )
     .await?;
     Ok(Json(guilds))
+}
+
+async fn resolve_favorite_gifs(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    AppJson(payload): AppJson<ResolveGifUrlsRequest>,
+) -> Result<Json<ResolveGifUrlsResponse>, AppError> {
+    let resolved =
+        gif_service::resolve_favorite_gifs(&state, &auth.user_id, auth.is_bot, payload).await?;
+    Ok(Json(resolved))
 }

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
+use crate::constants::flags::MessageFlags;
 use crate::constants::message::MessageType;
 use crate::models::attachment::MessageAttachment;
 use crate::models::serde_helpers::{serialize_millis_iso, serialize_millis_iso_opt};
@@ -33,11 +34,109 @@ pub struct MessageReference {
     pub kind: u8,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbedFooter {
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_icon_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbedAuthor {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_icon_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbedProvider {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbedField {
+    pub name: String,
+    pub value: String,
+    #[serde(default)]
+    pub inline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbedMedia {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flags: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MessageEmbed {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<EmbedAuthor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<EmbedMedia>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<EmbedMedia>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub footer: Option<EmbedFooter>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub fields: Vec<EmbedField>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<EmbedProvider>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video: Option<EmbedMedia>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<EmbedMedia>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nsfw: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flags: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub children: Option<Vec<MessageEmbed>>,
+}
+
 #[derive(Debug, Clone, FromRow)]
 pub struct MessageRow {
     pub id: String,
     pub channel_id: String,
     pub content: Option<String>,
+    pub embeds_json: Option<String>,
     pub timestamp: u64,
     pub edited_timestamp: Option<u64>,
     pub kind: u32,
@@ -62,7 +161,7 @@ pub struct MessageRow {
 impl MessageRow {
     pub const SELECT_FROM: &'static str = r#"
         SELECT
-            m.id, m.channel_id, m.content, m.timestamp, m.edited_timestamp,
+            m.id, m.channel_id, m.content, m.embeds_json, m.timestamp, m.edited_timestamp,
             m.type AS kind, m.flags, m.mention_everyone,
             m.referenced_message_id, m.referenced_channel_id,
             m.referenced_guild_id, m.reference_type,
@@ -91,7 +190,7 @@ pub struct Message {
     pub tts: bool,
     pub mentions: Vec<PartialUser>,
     pub mention_roles: Vec<String>,
-    pub embeds: Vec<serde_json::Value>,
+    pub embeds: Vec<MessageEmbed>,
     pub attachments: Vec<MessageAttachment>,
     pub stickers: Vec<GuildSticker>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,6 +237,15 @@ impl MessageRow {
             .with_visible_avatar(settings, self.premium_flags)
         };
 
+        let embeds = if (self.flags & MessageFlags::SUPPRESS_EMBEDS.bits()) != 0 {
+            Vec::new()
+        } else {
+            self.embeds_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Vec<MessageEmbed>>(raw).ok())
+                .unwrap_or_default()
+        };
+
         Message {
             id: self.id,
             channel_id: self.channel_id,
@@ -152,7 +260,7 @@ impl MessageRow {
             tts: false,
             mentions: vec![],
             mention_roles: vec![],
-            embeds: vec![],
+            embeds,
             attachments: vec![],
             stickers: vec![],
             message_reference,
@@ -172,6 +280,7 @@ mod tests {
             id: "100".to_string(),
             channel_id: "200".to_string(),
             content: Some("hello".to_string()),
+            embeds_json: None,
             timestamp: 1_700_000_000_000,
             edited_timestamp: None,
             kind,
@@ -228,5 +337,34 @@ mod tests {
         )));
         let hydrated_val = serde_json::to_value(hydrated_reply).unwrap();
         assert_eq!(hydrated_val["referenced_message"]["id"], "100");
+    }
+
+    #[test]
+    fn message_row_deserializes_embeds_and_respects_suppress_embeds_flag() {
+        let settings = RuntimeSettings::default();
+        let embed_json = serde_json::json!([{
+            "type": "gifv",
+            "url": "https://klipy.com/gifs/happy-cat",
+            "provider": { "name": "KLIPY", "url": "https://klipy.com" },
+            "thumbnail": { "url": "https://cdn.klipy.com/a.webp", "width": 320, "height": 180 },
+            "video": { "url": "https://cdn.klipy.com/a.webm", "width": 320, "height": 180 }
+        }])
+        .to_string();
+
+        let mut row = sample_row(0, None);
+        row.embeds_json = Some(embed_json);
+
+        let visible = row.clone().into_message_with_settings(&settings);
+        assert_eq!(visible.embeds.len(), 1);
+        assert_eq!(visible.embeds[0].kind, "gifv");
+        assert_eq!(
+            visible.embeds[0].video.as_ref().unwrap().url,
+            "https://cdn.klipy.com/a.webm"
+        );
+
+        let mut suppressed_row = row;
+        suppressed_row.flags = MessageFlags::SUPPRESS_EMBEDS.bits();
+        let suppressed = suppressed_row.into_message_with_settings(&settings);
+        assert!(suppressed.embeds.is_empty());
     }
 }

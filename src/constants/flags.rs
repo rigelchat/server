@@ -166,6 +166,15 @@ impl MessageAttachmentFlags {
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(transparent)]
+    pub struct EmbedMediaFlags: u32 {
+        const CONTAINS_EXPLICIT_MEDIA = 1 << 4;
+        const IS_ANIMATED = 1 << 5;
+    }
+}
+
+bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(transparent)]
     pub struct SessionFlags: u32 {
         const DEBOUNCE_MESSAGE_REACTIONS = 1 << 1;
         const CHANNEL_THREADS = 1 << 2;

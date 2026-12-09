@@ -1458,6 +1458,7 @@ mod tests {
             db_max_connections: 8,
             media_dir: "static/media".into(),
             auth_secret: "secret_key_for_testing_purposes_only_32b".into(),
+            klipy_api_key: None,
         }
     }
 

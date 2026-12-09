@@ -861,6 +861,50 @@ pub async fn register(
     })
 }
 
+pub(crate) async fn verify_sudo_password(
+    state: &AppState,
+    user_id: &str,
+    password_opt: Option<&str>,
+) -> Result<(), AppError> {
+    let row: Option<(Option<String>, bool)> =
+        sqlx::query_as("SELECT password_hash, deleted FROM users WHERE id = ? LIMIT 1")
+            .bind(user_id)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some((pw_hash_opt, deleted)) = row else {
+        return Err(AppError::unauthorized());
+    };
+    if deleted {
+        return Err(AppError::unauthorized());
+    }
+
+    let Some(pw_hash) = pw_hash_opt else {
+        return Ok(());
+    };
+
+    let Some(raw_pw) = password_opt.filter(|s| !s.is_empty()) else {
+        return Err(AppError::sudo_mode_required(true));
+    };
+
+    if raw_pw.len() > MAX_PASSWORD_LENGTH * 4 || raw_pw.chars().count() > MAX_PASSWORD_LENGTH {
+        return Err(AppError::validation(
+            "password",
+            ValidationCode::InvalidPassword,
+            "Invalid password.",
+        ));
+    }
+
+    let valid = verify_password_against_hash(raw_pw.to_string(), pw_hash).await?;
+    if !valid {
+        return Err(AppError::validation(
+            "password",
+            ValidationCode::InvalidPassword,
+            "Invalid password.",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

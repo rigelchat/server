@@ -233,6 +233,9 @@ pub fn apply_setting_to_struct(
             settings.media.attachment_retention_days =
                 parse_bounded_u64(key, raw_value, 0, MAX_ATTACHMENT_RETENTION_DAYS)?;
         }
+        "gif.enabled" => {
+            settings.gif.enabled = parse_strict_bool(key, raw_value)?;
+        }
         "branding.name" => {
             let trimmed = raw_value.map(str::trim).unwrap_or("");
             if trimmed.is_empty() || trimmed.chars().count() > 100 {

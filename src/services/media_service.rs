@@ -1456,6 +1456,92 @@ pub async fn serve_media(
         .map_err(|err| AppError::internal(format!("Media transform task panicked: {err}")))?
 }
 
+/// Transforms already-buffered image bytes (PNG/JPEG/GIF/WebP) using the bounded media CPU semaphore.
+pub async fn transform_media_bytes(
+    bytes: Vec<u8>,
+    kind: MediaAssetKind,
+    opts: MediaTransformOptions,
+) -> Result<ServedMedia, AppError> {
+    let _permit = MEDIA_CPU_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|_| AppError::internal("Media semaphore closed"))?;
+
+    tokio::task::spawn_blocking(move || serve_media_bytes_sync(bytes, kind, opts))
+        .await
+        .map_err(|err| AppError::internal(format!("Media transform task panicked: {err}")))?
+}
+
+/// Probes buffered image bytes for `(format, width, height, animated)` under bounded decode limits.
+pub async fn probe_image_bytes(bytes: Vec<u8>) -> Option<(MediaImageFormat, u32, u32, bool)> {
+    const MAX_HEADER_DIM: u32 = 16_384;
+    const MAX_ANIMATION_PROBE_BYTES: usize = 16 * 1024 * 1024;
+    if bytes.is_empty() || bytes.len() > MAX_ANIMATION_PROBE_BYTES {
+        return None;
+    }
+    let _permit = MEDIA_CPU_SEMAPHORE.acquire().await.ok()?;
+    tokio::task::spawn_blocking(move || {
+        let format = sniff_image_format_bytes(&bytes)?;
+        let img_fmt = match format {
+            MediaImageFormat::Png => ImageFormat::Png,
+            MediaImageFormat::Jpeg => ImageFormat::Jpeg,
+            MediaImageFormat::Gif => ImageFormat::Gif,
+            MediaImageFormat::Webp => ImageFormat::WebP,
+        };
+
+        let mut reader = ImageReader::new(Cursor::new(&bytes));
+        reader.set_format(img_fmt);
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_HEADER_DIM);
+        limits.max_image_height = Some(MAX_HEADER_DIM);
+        limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
+        reader.limits(limits);
+
+        let (raw_w, raw_h) = reader.into_dimensions().ok()?;
+        if raw_w == 0 || raw_h == 0 {
+            return None;
+        }
+
+        let (width, height) = if matches!(format, MediaImageFormat::Jpeg | MediaImageFormat::Webp)
+            && let Ok(mut dec) = {
+                let mut r = ImageReader::new(Cursor::new(&bytes));
+                r.set_format(img_fmt);
+                r.into_decoder()
+            } {
+            match dec.orientation().unwrap_or(Orientation::NoTransforms) {
+                Orientation::Rotate90
+                | Orientation::Rotate270
+                | Orientation::Rotate90FlipH
+                | Orientation::Rotate270FlipH => (raw_h, raw_w),
+                _ => (raw_w, raw_h),
+            }
+        } else {
+            (raw_w, raw_h)
+        };
+
+        let animated = match format {
+            MediaImageFormat::Png | MediaImageFormat::Jpeg => false,
+            MediaImageFormat::Gif => GifDecoder::new(Cursor::new(&bytes))
+                .ok()
+                .map(|dec| {
+                    let mut frames = dec.into_frames();
+                    let _ = frames.next();
+                    matches!(frames.next(), Some(Ok(_)))
+                })
+                .unwrap_or(false),
+            MediaImageFormat::Webp => WebPDecoder::new(Cursor::new(&bytes))
+                .ok()
+                .map(|dec| dec.has_animation())
+                .unwrap_or(false),
+        };
+
+        Some((format, width, height, animated))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 fn clamp_dim(kind: MediaAssetKind, raw: u32) -> u32 {
     raw.clamp(MEDIA_MIN_LADDER_SIZE, kind.max_dimension())
 }
@@ -1502,7 +1588,14 @@ fn serve_media_sync(
             AppError::internal(format!("Failed to read media file: {err}"))
         }
     })?;
+    serve_media_bytes_sync(bytes, kind, opts)
+}
 
+fn serve_media_bytes_sync(
+    bytes: Vec<u8>,
+    kind: MediaAssetKind,
+    opts: MediaTransformOptions,
+) -> Result<ServedMedia, AppError> {
     let src_format = sniff_supported_format("media", &bytes).map_err(|_| AppError::not_found())?;
 
     let (first_frame, src_animated, src_w, src_h) = match src_format {

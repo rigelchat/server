@@ -15,6 +15,14 @@ pub struct CreateGuildRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct TransferGuildOwnershipRequest {
+    #[serde(deserialize_with = "deserialize_string_or_int")]
+    pub new_owner_id: String,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct GuildCreationTemplate {
     pub verification_level: Option<i64>,
     pub default_message_notifications: Option<i64>,
