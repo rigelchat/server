@@ -1,5 +1,4 @@
 mod migrations;
-mod schema;
 
 use std::time::Duration;
 
