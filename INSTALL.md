@@ -66,10 +66,16 @@ cargo build --release
 
 ## 4. Environment Configuration
 
-Generate a strong `AUTH_SECRET` before starting (the server refuses to start if `AUTH_SECRET` still uses the example placeholder or is shorter than 32 characters):
+Generate a strong `AUTH_SECRET` before starting (the server refuses to start if `AUTH_SECRET` still uses the example placeholder or is shorter than 32 characters).
 
+**Linux / macOS:**
 ```bash
 openssl rand -base64 32
+```
+
+**Windows PowerShell:**
+```powershell
+$b=New-Object byte[] 32;$r=[Security.Cryptography.RandomNumberGenerator]::Create();$r.GetBytes($b);[Convert]::ToBase64String($b);$r.Dispose()
 ```
 
 ### Network & Proxy
