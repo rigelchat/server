@@ -912,6 +912,7 @@ ReadWritePaths="/srv/cache"
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "requires Unix path semantics")]
     fn resolves_media_dir_from_dotenv_and_symlinks() {
         let base = std::env::temp_dir().join(format!(
             "rigel-systemd-media-test-{}",
@@ -972,6 +973,7 @@ ReadWritePaths="/srv/cache"
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "requires Unix path semantics")]
     fn computes_media_dropin_for_existing_strict_units() {
         let base = std::env::temp_dir().join(format!(
             "rigel-systemd-dropin-test-{}",

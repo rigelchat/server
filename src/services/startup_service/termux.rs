@@ -547,6 +547,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "requires Unix path semantics")]
     fn resolves_termux_prefix_and_svdir() {
         assert_eq!(termux_prefix_from(None), DEFAULT_TERMUX_PREFIX);
         assert_eq!(termux_prefix_from(Some("  ")), DEFAULT_TERMUX_PREFIX);
