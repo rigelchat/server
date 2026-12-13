@@ -217,8 +217,8 @@ pub(super) const INITIAL_SCHEMA_STATEMENTS: &[&str] = &[
         type INT UNSIGNED NOT NULL,
         channel_id VARCHAR(20) NOT NULL,
         target_id VARCHAR(20) NOT NULL,
-        allow BIGINT UNSIGNED NOT NULL DEFAULT 0,
-        deny BIGINT UNSIGNED NOT NULL DEFAULT 0,
+        `allow` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+        `deny` BIGINT UNSIGNED NOT NULL DEFAULT 0,
         PRIMARY KEY (channel_id, target_id),
         FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
